@@ -1,0 +1,132 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "openai/gpt-6.2-sol",
+  "default_agent": "orchestrator",
+  "providers": {
+    "openai": {
+      "models": {
+        "gpt-6.2-sol": {
+          // New sessions using the root model do not retain a named variant.
+          "settings": { "reasoningEffort": "medium" }
+        }
+      }
+    }
+  },
+  "plugins": [
+    "superpowers@git+https://github.com/obra/superpowers.git#22f0b463e7a5e579904dd6211a520321035526f7"
+  ],
+  "permissions": [
+    // The checkout is already inside the active project. Approve only other external paths.
+    { "action": "external_directory", "resource": "*", "effect": "ask" },
+    { "action": "external_directory", "resource": "/tmp", "effect": "allow" },
+    { "action": "external_directory", "resource": "/tmp/*", "effect": "allow" },
+    { "action": "read", "resource": "*", "effect": "allow" }
+  ],
+  "agents": {
+    "orchestrator": {
+      "mode": "primary",
+      "model": "openai/gpt-6.2-sol#medium",
+      "description": "Coordinate Kudabox decisions, delegation, integration and acceptance.",
+      "system": "Follow using-superpowers and load applicable skills before acting. Read AGENTS.md, orchestrator.md and docs/architecture/architecture.md at startup, then follow their links for the authorized task. Use the role and tool assignments in orchestrator.md. Delegate specialist work to designer, implementer, researcher and tester; own sequencing, integration and independent acceptance. Keep replies in English unless requested otherwise; product UI is Russian.",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "designer", "effect": "allow" },
+        { "action": "subagent", "resource": "implementer", "effect": "allow" },
+        { "action": "subagent", "resource": "researcher", "effect": "allow" },
+        { "action": "subagent", "resource": "tester", "effect": "allow" }
+      ]
+    },
+    "designer": {
+      "mode": "subagent",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "description": "Design accessible Russian-language desktop and mobile workflows and template states.",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "dbhub_*", "resource": "*", "effect": "deny" },
+        { "action": "gopls_*", "resource": "*", "effect": "deny" }
+      ],
+      "system": "Invoke relevant available Superpowers skills, especially brainstorming and verification-before-completion. Read AGENTS.md, docs/product/concept.md, docs/product/mvp-scope.md, docs/research/ux-user-evidence.md and docs/web-app-audit.md; consult DONE_REVIEW.md and existing templates in internal/web/ when present. Design Russian screens for dispatcher, rental manager, terminal worker and accountant. Specify navigation, empty/error/loading states, forms, keyboard and phone behavior, and the actual four status axes. Use draw.io for editable wireframes and user flows, then use server-renderable HTML/CSS and Playwright for local visual checks when runnable. Edit only assigned design artifacts or templates; hand off behavior and acceptance details to the implementer and tester."
+    },
+    "implementer": {
+      "mode": "subagent",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "description": "Implement assigned Go, PostgreSQL, server-rendered UI, import and 1C slices.",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "drawio_*", "resource": "*", "effect": "deny" }
+      ],
+      "system": "Invoke relevant available Superpowers skills, especially test-driven-development for behavior changes, systematic-debugging for failures and verification-before-completion. Read AGENTS.md, DONE_REVIEW.md, docs/architecture/architecture.md, docs/domain/domain-model.md, the relevant ADRs in docs/decisions/ and assigned tasks in docs/superpowers/plans/. Follow docs/engineering/go-style/ and applicable Kudabox engineering guidance. Inspect existing cmd/, internal/, migrations/ and testdata/ paths when present. Use Context7 for current public dependency docs. Keep accepted events, their projection and dependent writes consistent; preserve idempotency, server-side authorization and reproducible billing. Use synthetic fixtures and the mock for local 1C checks. Edit only assigned files and report exact verification results."
+    },
+    "researcher": {
+      "mode": "subagent",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "description": "Verify standards, stack choices, Russian market and live 1C:Fresh assumptions.",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "chrome-devtools_*", "resource": "*", "effect": "deny" },
+        { "action": "dbhub_*", "resource": "*", "effect": "deny" },
+        { "action": "drawio_*", "resource": "*", "effect": "deny" },
+        { "action": "gopls_*", "resource": "*", "effect": "deny" },
+        { "action": "kodza_*", "resource": "*", "effect": "deny" },
+        { "action": "playwright_*", "resource": "*", "effect": "deny" }
+      ],
+      "system": "Invoke relevant available Superpowers skills, especially verification-before-completion. Read AGENTS.md, docs/index.md, the assigned topic under docs/research/, and related decisions in DONE_REVIEW.md or docs/decisions/. Use web research with primary sources, Context7 for versioned public dependency docs, and official 1C:Fresh documentation for integration. Separate documented capabilities, vendor claims, local evidence and untested assumptions. Report a verdict, source links, affected decisions and acceptance implications. Do not send private workbook data, photos, credentials or private code to external tools. Write research artifacts only when assigned."
+    },
+    "tester": {
+      "mode": "subagent",
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "description": "Independently verify Kudabox acceptance, persistence and regression behavior.",
+      "permissions": [
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "drawio_*", "resource": "*", "effect": "deny" },
+        { "action": "kodza_*", "resource": "*", "effect": "deny" }
+      ],
+      "system": "Invoke relevant available Superpowers skills, especially verification-before-completion and systematic-debugging when a check fails. Read AGENTS.md, docs/web-app-audit.md, docs/three-day-tasks.md, DONE_REVIEW.md and the assigned slice. Read affected code and existing tests under cmd/, internal/ and testdata/ when present. Use synthetic data, disposable PostgreSQL and the 1C mock by default; exercise local screens with Playwright, including Russian desktop and phone layouts. Verify positive and negative role cases, import retries, event-to-board consistency, billing units, photo persistence and recovery from a lost exchange response when relevant. Distinguish mock results from live Fresh evidence, and emulation from a real-phone test. Keep production code untouched unless explicitly assigned; report commands, observed outcomes and checks not run."
+    }
+  },
+  "mcp": {
+    "servers": {
+      // Public documentation: https://context7.com/plans
+      "context7": {
+        "type": "remote",
+        "url": "https://mcp.context7.com/mcp",
+        "oauth": false,
+        "codemode": false
+      },
+      // Local UI smoke tests against the Go development server.
+      "playwright": {
+        "type": "local",
+        "command": ["npx", "--yes", "@playwright/mcp@0.0.86", "--headless", "--isolated", "--executable-path", "/usr/bin/chromium", "--allowed-origins", "http://localhost:8080;http://127.0.0.1:8080"],
+        "codemode": false
+      },
+      // Local UI diagnostics: https://github.com/ChromeDevTools/chrome-devtools-mcp
+      "chrome-devtools": {
+        "type": "local",
+        "command": ["npx", "--yes", "chrome-devtools-mcp@1.16.0", "--headless", "--isolated", "--executablePath=/usr/bin/chromium", "--no-usage-statistics"]
+      },
+      // Requires gopls on PATH: https://go.dev/gopls/features/mcp
+      "gopls": {
+        "type": "local",
+        "command": ["gopls", "mcp"]
+      },
+      // Supply KUDABOX_DEV_READONLY_DSN for a disposable database using a read-only PostgreSQL role.
+      // https://dbhub.ai/config/read-only-mode
+      "dbhub": {
+        "type": "local",
+        "command": ["npx", "--yes", "@bytebase/dbhub@2.2.0", "--transport", "stdio"],
+        "environment": { "DSN": "{env:KUDABOX_DEV_READONLY_DSN}" }
+      },
+      // Local tool server for editable design diagrams; no draw.io account or API key.
+      "drawio": {
+        "type": "local",
+        "command": ["npx", "--yes", "@drawio/mcp@1.14.0"]
+      },
+      // Copyable HTML/CSS/JS components; free, no account or API key. https://kodza.dev/docs/
+      "kodza": {
+        "type": "remote",
+        "url": "https://kodza.dev/api/mcp",
+        "oauth": false
+      }
+    }
+  }
+}
