@@ -1,10 +1,12 @@
+> **Адаптация к Kudabox (15.12.2026):** этот документ перенесён из проекта korobochka как инженерная политика. Применяется к Kudabox; упоминания другого проекта (ExerciseRun, OpenStack, `docs/references/`, три архитектурных файла) заменены ссылками на актуальные документы Kudabox: `docs/index.md`, `docs/decisions/`, `docs/domain/domain-model.md`, `docs/architecture/architecture.md`, `docs/research/`.
+
 # Testing, evidence, and review policy
 
 ## Source-first engineering
 
-The local literature corpus under `docs/references/` is part of engineering work.
+The project research and engineering corpus under `docs/research/`, `docs/engineering/` and `docs/decisions/` is part of engineering work.
 
-Start with `docs/references/INDEX.md` and read only sources relevant to the current decision/review.
+Start with `docs/index.md` and read only sources relevant to the current decision/review.
 
 For substantial engineering claims, keep this chain explicit:
 
@@ -12,7 +14,7 @@ For substantial engineering claims, keep this chain explicit:
 
 A source does not become a project decision.
 
-Do not state that NIST, OWASP, a book, or a paper requires a korobochka-specific choice unless it actually does.
+Do not state that NIST, OWASP, a book, or a paper requires a Kudabox-specific choice unless it actually does.
 
 ## Requirement traceability
 
@@ -143,7 +145,7 @@ After a substantial security-relevant implementation, review in this order:
 
 1. boundary escape / physical-host compromise;
 2. management-plane exposure;
-3. cross-ExerciseRun access;
+3. cross-container/cross-role access;
 4. secrets and credentials;
 5. excessive privilege;
 6. broken authorization;
@@ -158,7 +160,7 @@ For each finding record severity, location, consequence, reasoning, correction, 
 
 Verify that implementation:
 
-- conforms to the three canonical accepted production architecture documents (`docs/architecture/PLATFORM_ARCHITECTURE.md`, `docs/architecture/DOMAIN_MODEL.md`, `docs/architecture/SECURITY_MODEL.md`), `AGENTS.md`, applicable current `docs/agent/` policies, and the owner-designated active workstream where relevant;
+- conforms to the accepted documents: `docs/superpowers/specs/2026-12-14-kudabox-mvp-design.md`, `docs/decisions/ADR-0001..0004`, `docs/domain/domain-model.md`, `docs/architecture/architecture.md`, and `docs/engineering/policy/`;
 - does not silently create new architecture;
 - preserves host/workload separation;
 - preserves trust boundaries;

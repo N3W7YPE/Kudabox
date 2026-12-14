@@ -2,54 +2,57 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Веб-приложение Kudabox: реестр контейнеров с ISO 6346, журнал событий + проекция состояния, аренда/начисления, осмотр с фото, обмен с заглушкой 1С:Фреш, сводка, 4 роли - полный MVP за 3 дня.
+**Goal:** Веб-приложение Kudabox: реестр контейнеров с ISO 6346, журнал событий + проекция состояния, аренда/начисления, осмотр с фото, обмен с 1С:Фреш (mock для демо, live-адаптер в архитектуре), сводка, 4 роли - полный MVP за 3 дня.
 
-**Architecture:** Один Go-сервис, PostgreSQL, серверные страницы + htmx; журнал событий и проекция-строка обновляются одной транзакцией (ADR-0003); вызов 1С - только после durable записи ExchangeRecord (DESIGN_GUIDELINES №9-10).
+**Architecture:** Один Go-сервис, PostgreSQL, серверные страницы + htmx; журнал событий и проекция-строка обновляются одной транзакцией командного gateway (ADR-0003, R-04); вызов 1С - только после durable записи ExchangeRecord (DESIGN_GUIDELINES №9-10).
 
-**Tech Stack:** Go 1.27, net/http ServeMux, html/template, htmx 2.x, PostgreSQL + pgx v5 + sqlc, goose, Excelize v2.11, testcontainers-go, docker-compose.
+**Tech Stack:** Go 1.27.5, net/http ServeMux, html/template, htmx 2.0.x, PostgreSQL + pgx v5 + sqlc, goose, Excelize v2.11.1, testcontainers-go, docker-compose.
 
-**Spec:** `docs/superpowers/specs/2026-12-14-kudabox-mvp-design.md` (читать вместе с планом; домен - `docs/domain/domain-model.md`, приёмка - `docs/web-app-audit.md §1`).
+**Spec:** `docs/superpowers/specs/2026-12-14-kudabox-mvp-design.md`, `DONE_REVIEW.md` (контракты R-01..R-16), `docs/domain/domain-model.md`, `docs/architecture/architecture.md`, приёмка - `docs/web-app-audit.md §1`.
 
-## Global Constraints (копируются дословно из спеки; входят в каждую задачу)
+## Global Constraints (входят в каждую задачу)
 
-- Go module: `kudabox`; версии: pgx v5, Excelize v2.11.1, goose, htmx 2.0.x (локальный файл в `internal/web/static/`), testcontainers-go.
-- Сервер: `net/http` ServeMux (Go 1.22+ паттерны), `html/template`; без SPA, без ORM, без casbin.
-- Деньги: `int64` копейки (`*_minor`). Пример-эталон: ставка 120000, 5 платных дней = 600000 (= 6 000 rub). НДС: `vat_rate` из конфига (0.22), `vat_amount_minor = round(amount_minor * vat_rate)`; в демо `amount_minor` - без НДС.
-- Правило дней аренды: конфиг `day_rule`: `return_day_free` (default, demo assumption) | `both_edge_days` (ADR-0004).
-- Типы событий (machine-readable, английские): `GATE_IN, GATE_OUT, TRIP_ASSIGNED, TRIP_RELEASED, LEASE_ISSUED, LEASE_RETURNED, SURVEY_COMPLETED, REPAIR_DISPATCHED, REPAIR_COMPLETED, INVENTORY_CONFIRMED, CORRECTION`; поле `planned_or_actual` in {planned, actual}.
-- Роли: `dispatcher, lease_manager, terminal_worker, accountant`; право проверяется на сервере для каждой операции и записи.
-- Идемпотентность: реестр - нормализованный номер (upper, без пробелов); события - пара `(source, external_id)`; файл - SHA-256. Повтор с теми же данными = SKIP, тот же ID с другими данными = конфликт (needs_review).
-- Спорные события: `needs_review=true` не меняют проекцию до подтверждения диспетчером (domain-model §2).
-- Лимиты: фото <= 10 MB (JPEG/HEIC), XLSX <= 10 MB и <= 10000 строк; превышение - понятная ошибка по строке/полю.
-- Коммиты: `<type>: <imperative summary>` (docs/feat/test/fix), только логические чекпоинты (policy/OPERATING_MODEL.md). Типографика проектных текстов - ASCII (policy/STYLE.md §6).
-- Конфиг: `config.yaml` (в корне, для разработки) + env: `DATABASE_URL`, `LISTEN_ADDR` (default `:8080`), `PHOTO_DIR` (default `./data/photos`).
+- Go module `kudabox`; версии: Go 1.27.5, pgx v5, Excelize v2.11.1, goose, htmx 2.0.x (закреплённый файл + checksum в репо), testcontainers-go.
+- Сервер: `net/http` ServeMux (Go 1.22+ паттерны), `html/template`; без SPA, без ORM, без casbin; один путь миграций `internal/db/migrations/` (goose embed).
+- Деньги: `int64` копейки (`*_minor`). Эталон: ставка 120000, 5 платных дней = base 600000. НДС: `taxMode` `vat_on_top` (600000 + vat 132000 = total 732000 при 22%) | `vat_included` (total 600000 → vat 108197, net 491803 при 22/122, округление по итогу документа); округление целочисленное в копейках; `vatRateBps` = 2200 из конфига.
+- Правило дней: `day_rule`: `return_day_free` (default, demo assumption) | `both_edge_days`; `elapsed = returnedOn - issuedOn` в календарных днях timezone оператора (`Europe/Kaliningrad`); `periodDays = elapsed` для `return_day_free` (same-day = 0) и `elapsed + 1` для `both_edge_days` (same-day = 1); `freeApplied = min(freeDays, periodDays)` (первые N дней от выдачи); `paidDays = periodDays - freeApplied`; `baseMinor = paidDays * rateMinor`; возврат раньше выдачи - ошибка.
+- Условия аренды фиксируются снапшотом при создании (rule, timezone, vat mode/rate, rounding, rate, freeDays, terms_version, ID событий). Конфиг после создания аренду не меняет.
+- Типы событий: `GATE_IN, GATE_OUT, TRIP_ASSIGNED, TRIP_RELEASED, LEASE_ISSUED, LEASE_RETURNED, SURVEY_COMPLETED, REPAIR_DISPATCHED, REPAIR_COMPLETED, INVENTORY_CONFIRMED, CORRECTION`; `planned_or_actual` in {planned, actual}; `append_seq` монотонный per-container, выдаётся под блокировкой строки `containers`.
+- Спорные входящие записи: immutable payload + `event_reviews` (pending/accepted/rejected, reviewed_by/at/reason); pending не меняет проекцию/аренду/начисление/1С; accept/reject один раз под блокировкой, идемпотентно на повторе; принятое событие уникально по `(source, external_id)` (непустой); диспетчер не подтверждает сырые финансовые факты.
+- Роли: `dispatcher, lease_manager, terminal_worker, accountant`; RBAC command + record + field на сервере; `view_money` - lease_manager + accountant; подтверждение доли ремонта и 1С send/refresh - только accountant; сессия/роль перечитываются из БД; CSRF и optimistic version/operation token на мутирующих формах.
+- Идемпотентность: реестр - нормализованный номер (upper, без пробелов, `[A-Z]{3}U[0-9]{7}` + checksum); события - `(source, external_id)` + `payload_hash`; файл - SHA-256 (не идентичность события); фото - `operation_id` + hash payload.
+- Лимиты: фото ≤ 10 MB (JPEG/PNG; HEIC без проверенного конвейера - явный отказ), XLSX ≤ 10 MB, ≤ 10 000 строк, ≤ лимита листов; превышение - понятная ошибка.
+- Режимы 1С: `INTEGRATION_MODE=live|mock` явно, fail-closed; mock видимо помечен; live-фейл не падает в mock; mock и live хранят mode и correlation_id.
+- Коммиты: `<type>: <imperative summary>` (docs/feat/test/fix), логические чекпоинты. Типографика - ASCII в новых текстах.
+- Конфиг: `config.yaml` + env `DATABASE_URL`, `LISTEN_ADDR` (`:8080`), `PHOTO_DIR` (`./data/photos`), `INTEGRATION_MODE`, `MOCK1C_URL`, `LEGACY_1C_*`.
 
-## Review Focus (непроверенные входы; каждый получает тест в своей задаче)
+## Review Focus (каждый получает тест в своей задаче)
 
-1. Две одновременные выдачи аренды на один контейнер -> ровно одна аренда, вторая 409 (тест: T10).
-2. Повторная загрузка того же XLSX -> ноль новых записей, отчёт "уже существуют" (тесты: T7, T8).
-3. Событие с тем же `(source, external_id)` и другими данными -> конфликт, состояние не меняется (тест: T8).
-4. Ответ 1С потерян, повторный запрос статуса -> тот же номер счёта, без второго счёта (тест: T13).
-5. Обрыв загрузки фото -> записи осмотра без успешно сохранённого файла не существует (тест: T11).
-6. Номер с контрольной цифрой 10, записанной как 0, и опечатка, дающая валидный номер -> валидатор отклоняет дубль реестра по номеру, тест случай 10->0 (тест: T2).
+1. Две одновременные выдачи аренды на один контейнер -> ровно одна аренда (тест T10); последовательные валидные операции обе успешны.
+2. Повторная загрузка того же XLSX -> ноль новых записей (T7, T8); перепутанный профиль B/C падает на валидации раскладки, не потоком ошибок строк (T7).
+3. Тот же `(source, external_id)` с другим payload -> `event_reviews` pending, состояние не меняется; accept/reject дважды применяется один раз (T5, T8).
+4. Потеря ответа 1С / restart mock между send и refresh -> тот же счёт, без второго; first-observed номер не перезаписывается (T13).
+5. Обрыв загрузки фото / потеря успешного ответа -> завершённый осмотр без файла невозможен, replay по `operation_id` возвращает существующее (T11).
+6. Опечатка с остатком КЦ 10->0 и кириллический омоглиф -> отклонение/явная ошибка (T2); дубль по нормализованному номеру (T7).
+7. Поздний факт, меняющий более новую ось -> pending (T3, T5); rebuild проекции совпадает (T5).
 
 ---
 
-### Task 1: Скелет сервиса, БД, docker-compose [В]
+### Task 1: Скелет сервиса, БД, режимы, docker-compose [В]
 
 **Files:**
-- Create: `go.mod`, `cmd/kudabox/main.go`, `internal/config/config.go`, `internal/db/db.go`, `internal/db/migrations/0001_schema.sql` (пустой placeholder schema, тело в T5), `internal/web/server.go` (только `/healthz`), `internal/web/templates/layout.html`, `internal/web/static/htmx.min.js`, `docker-compose.yml`, `config.yaml`, `Dockerfile`
-- Test: `internal/db/db_test.go`
+- Create: `go.mod`, `cmd/kudabox/main.go`, `internal/config/config.go`, `internal/db/db.go`, `internal/db/migrations/0001_schema.sql` (реальная начальная схема: users, sessions, facilities, containers, container_events, event_reviews, container_state, leases, accruals, exchange_records, surveys, photos, repair_jobs, import_batches, import_rows), `internal/db/migrations/0002_seed_users_facilities.sql` (4 пользователя demo + demo-площадки; БЕЗ контейнеров), `internal/web/server.go` (`/healthz`, `/readyz`), `internal/web/templates/layout.html`, `internal/web/static/htmx.min.js` (+ sha256 в `internal/web/static/htmx.sha256`), `docker-compose.yml` (app + postgres:16 + mock-1c, healthchecks, named volumes pgdata/photos/mockdata), `config.yaml`, `Dockerfile`, `.env.example`
+- Test: `internal/db/db_test.go`, `internal/config/config_test.go`
 
 **Interfaces:**
-- Produces: `config.Load(path string) (Config, error)`; `db.Connect(ctx, url) (*pgxpool.Pool, error)`; `db.Migrate(pool) error` (goose, embed `migrations`); `web.New(deps) *http.Server` с маршрутом `GET /healthz` -> 200 `{"status":"ok"}`.
+- Produces: `config.Load(path string) (Config, error)` (env override; валидация: `INTEGRATION_MODE` in {live, mock}; live требует непустых `LEGACY_1C_*` и не стартует иначе; mock требует `MOCK1C_URL`); `db.Connect(ctx, url) (*pgxpool.Pool, error)`; `db.Migrate(pool) error`; `web.New(deps) *http.Server` с `GET /healthz` (liveness, 200 always `{"status":"ok"}`) и `GET /readyz` (DB ping + goose version = last, 200/503).
 - Consumes: ничего.
 
-- [ ] **Step 1: failing test** - `db_test.go`: testcontainers postgres; `Connect` + `Migrate` проходят, `SELECT count(*) FROM goose_db_version >= 1`; запрос `GET /healthz` на `httptest.Server` -> 200.
-- [ ] **Step 2: run** `go test ./internal/db/ -v` -> FAIL (нет функций).
-- [ ] **Step 3: implement** config (yaml + env override), pgxpool, goose embed up, server с healthz; docker-compose: postgres:16-alpine + app (build) + mock-1c placeholder (пока stub-контейнер с http 404).
-- [ ] **Step 4: run** -> PASS; `docker compose up -d && curl localhost:8080/healthz` -> ok.
-- [ ] **Step 5: commit** `feat: service skeleton with migrations, config and compose`
+- [ ] **Step 1: failing tests** - config: `INTEGRATION_MODE=live` без LEGACY_1C_* -> ошибка старта; `mock` без MOCK1C_URL -> ошибка; `mock` валиден -> ok. db: testcontainers postgres; Connect+Migrate; `SELECT count(*) FROM goose_db_version >= 2`; `/readyz` при живом DB 200; при остановленном DB (закрыть pool) `/readyz` 503, `/healthz` 200.
+- [ ] **Step 2: run** `go test ./internal/db/ ./internal/config/ -v` -> FAIL.
+- [ ] **Step 3: implement** config, pgxpool, goose embed up, server healthz/readyz; compose с healthcheck postgres (`pg_isready`), `depends_on: condition: service_healthy`, named volumes, app `restart: unless-stopped`.
+- [ ] **Step 4: run** -> PASS; `docker compose up -d --build && curl localhost:8080/healthz && curl localhost:8080/readyz` -> ok.
+- [ ] **Step 5: commit** `feat: service skeleton with migrations, modes, readiness and compose`
 
 ### Task 2: Валидатор ISO 6346 [А]
 
@@ -58,121 +61,115 @@
 - Test: `internal/domain/iso6346_test.go`
 
 **Interfaces:**
-- Produces: `ValidateContainerNumber(raw string) (Normalized, error)`; `type Normalized struct { Number, OwnerCode, SizeType string }`; `Normalize(raw string) string` (upper, trim, без пробелов); ошибки: `ErrFormat`, `ErrCheckDigit` (с полем `expected int`), `ErrCategory` (J/Z).
-- Consumes: ничего.
+- Produces: `ValidateContainerNumber(raw string) (Normalized, error)`; `type Normalized struct { Number, OwnerCode, Category, Serial string }` (без поля size: коды размера/типа приходят отдельной колонкой); `Normalize(raw string) string`; `NormalizeForSearch(raw string) string` (частичный поиск без требования полной КЦ); ошибки `ErrFormat`, `ErrCheckDigit{Expected int}`, `ErrCategory`.
+- Consumes: ничего. Consumed by: T7, T9.
 
-- [ ] **Step 1: failing tests** - table-driven: `CSQU3054383` ok (owner `CSQU`, size `3054`); `csqu 3054383` -> normalize ok; `CSQU3054384` -> ErrCheckDigit expected 3; номер с остатком 10 -> КЦ `0` валидна; категория `J`/`Z` -> ErrCategory; слишком короткий -> ErrFormat. Явный тест: два разных номера, дающие одинаковый валидный вид при опечатке КЦ=10->0, не должны оба проходить сверку реестра (дубль ловит T7 по нормализованному номеру).
+- [ ] **Step 1: failing tests** - table: `CSQU3054383` ok (owner `CSQU`, category `U`, serial `305438`); `csqu 3054383` normalize ok; `CSQU3054384` -> ErrCheckDigit expected 3; remainder-10 case `CSQU3050080` -> valid (КЦ `0`); категория `J`/`Z` -> ErrCategory; кириллические омоглифы (`СSQU...` с кириллической С) -> ErrFormat; короткий -> ErrFormat; `[A-Z]{3}U[0-9]{7}` shape проверяется отдельно от checksum.
 - [ ] **Step 2: run** -> FAIL.
-- [ ] **Step 3: implement** алгоритм: буквы A=10..Z=38 с пропуском кратных 11, веса 2^0..2^9, mod 11, остаток 10 -> 0. One-liner: сверь по тестам, не по памяти.
+- [ ] **Step 3: implement** алгоритм (буквы A=10..Z=38 с пропуском кратных 11, веса 2^0..2^9, mod 11, остаток 10 -> 0), нормализация ASCII upper/trim/space.
 - [ ] **Step 4: run** -> PASS.
 - [ ] **Step 5: commit** `feat: iso6346 validator with check digit and category rules`
 
-### Task 3: Типы событий и валидатор переходов [А]
+### Task 3: Типы событий, reducer переходов, классификация сводки [А]
 
 **Files:**
-- Create: `internal/domain/events.go`, `internal/domain/state.go`
-- Test: `internal/domain/state_test.go`
+- Create: `internal/domain/events.go`, `internal/domain/state.go`, `internal/domain/classify.go`
+- Test: `internal/domain/state_test.go`, `internal/domain/classify_test.go`
 
 **Interfaces:**
 - Produces:
-  - `type EventType string` (константы из Global Constraints); `type PlannedActual string` (planned|actual);
-  - `type Event struct { Type EventType; Planned PlannedActual; FactTime time.Time; Precision string /*date|datetime*/; Reason string; Payload json.RawMessage }`;
-  - payload-типы: `GatePayload{Facility string; LoadStatus string /*full|empty|unknown*/}`, `TripPayload{TripNumber string}`, `LeasePayload{LeaseID int64}`, `SurveyPayload{SurveyID int64; Condition string /*ok|damaged*/}`, `RepairPayload{RepairID int64; CostMinor, ShareMinor int64; Condition string}`, `InventoryPayload{Facility, LoadStatus, Condition string; TripNumber string}`, `CorrectionPayload{TargetEventID int64; Fields map[string]any}`;
-  - `type AxisState struct { Facility string; FacilityAt *time.Time; LoadStatus string; LoadAt *time.Time; TripNumber string; TripStatus string /*none|assigned|in_transit*/; TechCondition string; TechAt *time.Time }`;
-  - `ValidateTransition(cur AxisState, ev Event, flags Flags) (AxisState, error)`; `type Flags struct { HasActiveLease bool; HasActiveRepair bool; AwaitingSurvey bool }`;
-  - ошибки: `ErrTransition` с человекочитаемой причиной.
-- Rules (domain-model §3, демо-допущения): `GATE_IN` -> facility+load, отдельным `GATE_OUT` -> facility пусто, facility сохраняется как last known; `TRIP_ASSIGNED` запрещён если `HasActiveLease || HasActiveRepair || AwaitingSurvey`; `TRIP_RELEASED` -> trip none; `LEASE_ISSUED/RETURNED/SURVEY/REPAIR_*` валидируются по Flags + типу (выдача запрещена при повреждении/ремонте/ожидании осмотра/активной аренде); `REPAIR_DISPATCHED` не меняет facility; `GATE_IN` при active lease меняет только facility (аренда продолжается); `CORRECTION` = пере-вызов `ValidateTransition` на снапшоте до target-события с новыми значениями (проверяется при подтверждении, T9).
-- Consumes: Task 2 (номер уже нормализован выше по стеку).
-- Consumed by: T5, T7-T10, T12.
+  - `type EventType string`; `type PlannedActual string`; `type Event struct { Type EventType; Planned PlannedActual; FactDate time.Time; DateOnly bool; Reason string; Payload json.RawMessage }`; payload-типы из `domain-model.md §2`; `type AxisState struct { LocationMode string /*unknown|at_facility|in_transit*/; FacilityID *int64; LastFacilityID *int64; LoadStatus string; TripStatus string /*none|active*/; TripNumber string; TechCondition string }`;
+  - `type Flags struct { HasActiveLease bool; HasActiveRepair bool; AwaitingSurvey bool }`;
+  - `Reduce(cur AxisState, ev Event, flags Flags) (AxisState, error)` - чистый детерминированный reducer; ошибки `ErrTransition{Reason string}`; правила: TRIP_ASSIGNED запрещён при lease/repair/awaiting; GATE_IN при active lease меняет только location; REPAIR_DISPATCHED не меняет location; REPAIR_COMPLETED не меняет location; TRIP_RELEASED не отменяет in_transit; GATE_IN не снимает trip; SURVEY_COMPLETED wear->ok, damage|bad_repair->damaged; LEASE_RETURNED -> awaiting_survey + facility/load; INVENTORY_CONFIRMED -> все оси; CORRECTION -> явные новые значения осей.
+  - `Classify(state AxisState, flags Flags, hasPendingReview bool) Bucket` - приоритет: `on_review` (hasPendingReview | unknown axis/conflict) > `in_repair` > `in_use` (trip active | in_transit | active lease) > `idle` (ok + at_facility on operator site + no ops) > `unavailable` (awaiting_survey, unknown location/condition); `BucketSum(states) == len(states)`.
+- Consumes: T2 (нормализация выше по стеку). Consumed by: T5, T9, T12.
 
-- [ ] **Step 1: failing tests** - таблица: (cur, event, flags) -> expected AxisState/err; минимум 12 кейсов включая все запрещённые комбинации из правил выше; кейс `GATE_IN` у арендованного.
+- [ ] **Step 1: failing tests** - таблица (cur, ev, flags) -> AxisState/ErrTransition: минимум 15 кейсов, включая все запрещённые комбинации, GATE_IN у арендованного, in_transit без trip, RELEASE в пути; classify: матрица 8 состояний, проверка `sum==fleet`, приоритет on_review > in_repair > in_use > idle > unavailable.
 - [ ] **Step 2: run** -> FAIL. **Step 3: implement**. **Step 4: run** -> PASS.
-- [ ] **Step 5: commit** `feat: event types and transition validator with demo assumptions`
+- [ ] **Step 5: commit** `feat: pure event reducer and fleet classification`
 
-### Task 4: Расчёт аренды [В]
+### Task 4: Расчёт аренды, НДС, интервалы [В]
 
 **Files:**
 - Create: `internal/domain/lease.go`
 - Test: `internal/domain/lease_test.go`
 
 **Interfaces:**
-- Produces: `type DayRule string` (return_day_free | both_edge_days); `CalcRent(issued, returned time.Time, freeDays int, rateMinor int64, rule DayRule) (PaidDays int, AmountMinor int64, err error)`.
+- Produces: `type DayRule string` (`return_day_free` | `both_edge_days`); `type TaxMode string` (`vat_on_top` | `vat_included`); `type Terms struct { DayRule DayRule; Timezone string; TaxMode TaxMode; VatRateBps int; Rounding string /*total|per_day*/; RateMinor int64; FreeDays int; Version string }`;
+  `CalcRent(issued, returned time.Time, t Terms, loc *time.Location) (RentResult, error)`; `type RentResult struct { PeriodDays, FreeApplied, PaidDays int; BaseMinor, VatMinor, TotalMinor int64 }`; `IntervalsOverlap(aStart, aEndExclusive, bStart, bEndExclusive time.Time, rule DayRule) bool`; ошибки `ErrBadPeriod`.
 - Consumes: ничего. Consumed by: T10.
-- Values: issued 2026-12-03, returned 2026-12-10, free 2, rate 120000, return_day_free -> PaidDays 5, Amount 600000; both_edge_days -> 6, 720000; same-day -> 0 (начисление сохраняется, без отправки); returned<issued -> error; freeDays >= period -> 0 платных.
+- Values: 3-10 Dec 2026, return_day_free, free 2, rate 120000 -> Period 7, Paid 5, Base 600000; both_edge_days -> Period 8? (elapsed 7 + 1 = 8, free 2, paid 6, base 720000); same-day: return_day_free -> 0, both_edge_days -> 1; vat_on_top 22% -> 600000/132000/732000; vat_included 22/122 total rounding -> 600000/108197/491803; per-day rounding -> 108195; returned<issued -> ErrBadPeriod; overlap backdated rejected; adjacency allowed only non-overlapping; config change after issue amounts unchanged (snapshot).
+- [ ] Steps: failing tests (8 кейсов) -> FAIL -> implement -> PASS -> commit `feat: rent calculation with rule, VAT, rounding and interval checks`
 
-- [ ] Steps: failing tests (5 кейсов выше) -> FAIL -> implement (календарные даты, никакого времени суток) -> PASS -> commit `feat: rent calculation with configurable day rule`
-
-### Task 5: Схема БД, sqlc, запись события транзакцией [А]
+### Task 5: Командный gateway, схема БД, sqlc, журнал и reviews [А]
 
 **Files:**
-- Modify: `internal/db/migrations/0001_schema.sql` (тело), Create: `internal/db/migrations/0002_seed.sql` (4 пользователя + demo facilities + контейнер CSQU3054383), `internal/db/queries/*.sql` (sqlc), `internal/containers/store.go`, `sqlc.yaml`
+- Modify: `internal/db/migrations/0001_schema.sql` (доработать по контрактам), Create: `internal/db/queries/*.sql`, `internal/containers/store.go`, `internal/containers/gateway.go`, `sqlc.yaml`
 - Test: `internal/containers/store_test.go` (testcontainers)
 
 **Interfaces:**
-- Schema (0001): `users(id, login unique, password_hash, role)`, `sessions(token pk, user_id fk, created_at)`, `facilities(id, name_normalized unique, name_display, type, unlocode, facility_code)`, `containers(id, container_number unique, size_type_code, owner_code)`, `container_events(id, container_id fk, event_type, planned_or_actual, fact_time, time_precision, recorded_at, author_id, source, source_ref, external_id, reason, needs_review bool, payload jsonb, dedup_hash text)` + index `(container_id, recorded_at)` + index `(source, external_id)`; `container_state(container_id pk fk, facility_id, facility_at, load_status, load_at, trip_number, trip_status, trip_event_id, tech_condition, tech_at, availability_reason)`; `leases(id, container_id fk, lessee, issued_on, returned_on, daily_rate_minor, free_days, day_rule, vat_rate, status, issued_by)` + partial unique `(container_id) WHERE status='active'`; `accruals(id, lease_id unique fk, date_from, date_to_exclusive, paid_days, free_days_applied, rate_minor, vat_rate, amount_minor, vat_amount_minor, seq_no unique, created_at)`; `exchange_records(id, accrual_id fk, external_id unique, status, invoice_number, invoice_status, ref_key, updated_at)`; `surveys(id, container_id, return_event_id, verdict, damage_type, cedex_code, description, author_id)`; `photos(id, survey_id fk, stored_path, status, mime, size_bytes)`; `repair_jobs(id, container_id, contractor_facility_id, dispatched_at, completed_at, cost_minor, company_share_minor, result_condition)` + partial unique active; `import_batches(id, kind, filename, sha256 unique, created_by, created_at)`; `import_rows(id, batch_id, row_no, status, error, payload jsonb)`.
-- Produces: `containers.Store`: `AppendEvent(ctx, tx-внутри метода, containerID int64, authorID int64, source string, sourceRef string, externalID string, ev domain.Event) (eventID int64, err error)` - внутри: `SELECT ... FROM container_state WHERE container_id FOR UPDATE`; facilities: `UpsertFacility(name string, typ string) (id int64, err error)` (name_normalized); `GetState(containerID) (domain.AxisState, flags, err)`; `ListStates(filter Filter) ([]Row, counts, error)` (номер ILIKE, facility, tech_condition, availability_reason); `ConfirmNeedsReview(eventID, authorID) error` (подтверждение диспетчером -> применить к проекции повторным `ValidateTransition`).
-- Dedup: перед вставкой SELECT по `(source, external_id)`: есть и `dedup_hash` совпал -> `ErrDuplicate` (SKIP); есть и hash другой -> `ErrConflict` (создаётся needs_review событие c `external_id=''`, reason='conflict').
+- Schema additions surface (см. `domain-model.md §1`): `containers(id, container_number unique, size_type_code, owner_code)`; `container_events(id, container_id, append_seq, event_type, planned_or_actual, fact_date, date_only, recorded_at, author_id, source, source_ref, external_id, reason, payload jsonb, payload_hash, UNIQUE(container_id, append_seq), UNIQUE(source, external_id) WHERE external_id <> '')`; `event_reviews(id, container_id, candidate_payload jsonb, source, external_id, status, reviewed_by, reviewed_at, reason, accepted_event_id)`; `container_state(container_id pk, location_mode, facility_id, last_facility_id, location_event_id, load_status, load_event_id, trip_status, trip_number, trip_event_id, tech_condition, tech_event_id, availability_reason)`; `leases` (partial unique active по container_id, CHECK interval); `accruals(kind, adjusts_accrual_id, ... )` + `UNIQUE(lease_id) WHERE kind='ORIGINAL'`; `exchange_records(...)`, `surveys`, `photos(survey_id unique, operation_id unique, ...)`, `repair_jobs` (partial unique active, CHECK 0<=share<=cost), `import_batches`, `import_rows`.
+- Produces: `containers.Gateway.WithCommand(ctx, containerID, actor Actor, fn func(tx *Tx, locked Container) error) error` - одна транзакция: `SELECT ... FROM containers WHERE id=$1 FOR UPDATE`, authorize (callback), validate (callback), внутри вызываются `AppendEvent`, затем domain-записи; `containers.Store.AppendEvent(ctx, tx, containerID, authorID, source, sourceRef, externalID, ev domain.Event) (eventID int64, nextSeq int, err error)`: seq = `coalesce(max(append_seq),0)+1` для контейнера, hash payload; при занятом `(source, external_id)` и совпавшем hash -> `ErrDuplicate`; при занятом и другом hash -> создать `event_reviews` pending, вернуть `(0, 0, ErrConflict)`; `ReducedState(ctx, containerID) (AxisState, flags, err)`; `ApplyAcceptedReview(ctx, tx, reviewID, reviewerID, accept bool, reason string, correctionPayload)` - один раз под блокировкой, повтор -> идемпотентный результат; `RebuildAndCompare(ctx, containerID) (mismatch bool, err error)` - пересчёт reducer'ом из журнала и сверка всех осей и ссылок.
 - Consumes: T3. Consumed by: T7-T13.
+- Values: pending/reviews не меняют проекцию до accept; accept создаёт событие `CORRECTION` в проекции; повтор accept/reject -> один результат; другое действие после решения -> 409; блокировка: containers row; HTTP внутри транзакции нет.
 
-- [ ] **Step 1: failing integration test** - AppendEvent GATE_IN -> проекция обновлена, событие в журнале; повтор той же строки -> ErrDuplicate и состояние не изменилось; тот же external_id с другой датой -> ErrConflict + needs_review событие; needs_review событие НЕ меняет проекцию до ConfirmNeedsReview; два параллельных AppendEvent на один контейнер (goroutine x2) -> один успех, один блок/ошибка без рассинхрона.
-- [ ] **Step 2: run** -> FAIL. **Step 3: implement** schema + sqlc + store (одна транзакция = одно бизнес-изменение; внешних вызовов внутри нет). **Step 4: run** -> PASS.
-- [ ] **Step 5: commit** `feat: event journal with transactional projection and dedup`
+- [ ] **Step 1: failing integration tests** - append GATE_IN -> проекция обновлена, append_seq 1; повтор той же строки -> ErrDuplicate, seq не растёт; тот же external_id другой payload -> ErrConflict + event_reviews pending, состояние не меняется, нет события с пустым external_id; accept review -> проекция меняется один раз, повтор accept идемпотентен, reject после accept -> 409; forced failure связанной записи (например начисление) -> откат всех изменений; **одновременный один и тот же запрос** (2 goroutines на один контейнер: один GATE_IN с одним ключом) -> один успех, один ErrDuplicate; **последовательные валидные** (два разных GATE_IN) -> оба успешны, append_seq 1,2; RebuildAndCompare -> mismatch=false; после ручного удаления проекции -> rebuild даёт совпадение.
+- [ ] **Step 2: run** -> FAIL. **Step 3: implement** schema + sqlc + gateway/store (одна транзакция = одно бизнес-изменение; без внешних вызовов). **Step 4: run** -> PASS.
+- [ ] **Step 5: commit** `feat: command gateway, event journal, reviews and transactional projection`
 
-### Task 6: Вход, сессии, RBAC [Б]
+### Task 6: Вход, сессии, RBAC command+record+field [Б]
 
 **Files:**
-- Create: `internal/web/auth.go`, `internal/web/rbac.go`, `internal/web/handlers_login.go`, `internal/web/templates/login.html`, Modify: `internal/db/migrations/0002_seed.sql` (users: пароли bcrypt), `internal/web/server.go`
+- Create: `internal/web/auth.go`, `internal/web/rbac.go`, `internal/web/handlers_login.go`, `internal/web/templates/login.html`, Modify: `internal/db/migrations/0002_seed_users_facilities.sql`
 - Test: `internal/web/rbac_test.go`, `internal/web/auth_test.go`
 
 **Interfaces:**
-- Produces: `middleware.RequireRole(roles ...string)`; `LoginHandler` (cookie `kudabox_session`, httpOnly, SameSite=Lax); `CurrentAuthor(r) (authorID int64, role string)`; RBAC-матрица `can(role, action) bool`: actions = `import_registry, import_events, gate_in, gate_out, trip_assign, trip_release, lease_issue, lease_return, survey, repair, accrual_send, confirm_review, view_money`. view_money: accountant+lease_manager.
-- Values: 4 пользователя seed: `dispatcher/lease_mgr/terminal/accountant` (демо-пароли, bcrypt, помечено в seed как demo-only).
-- Consumes: T1 (server), T5 (users). Consumed by: все страницы.
+- Produces: `RequireRole(action string)` middleware; `Authorize(role, action string, rec RecordScope) error`; `FieldVisible(role, field string) bool`; RBAC-матрица `command × record × field`: чтение карточки/таймлайна - все (финансовые поля только `view_money` = lease_manager, accountant); импорт реестра/сверка/движения/назначения/release/разбор операционных конфликтов - dispatcher write; аренда условия/выдача - lease_manager write; возврат/осмотр/фото загрузка/просмотр/ремонт dispatch+operational complete - terminal_worker write; подтверждение доли/плательщика ремонта, отправка/сверка 1С, корректировки начислений - accountant write; `GET /photos/{id}` - authentication + `view_photo` + object scope; CSRF-токен на мутирующих формах; `OperationToken{Version int64}` (optimistic) и отказ 409 при stale; `CurrentAuthor(r) (id int64, role string, err error)` перечитывает из БД.
+- Values: seed users `dispatcher/lease_mgr/terminal/accountant` (bcrypt demo-only).
+- Consumes: T1, T5. Consumed by: все страницы.
 
-- [ ] **Step 1: failing tests** - login ok -> 303 + cookie; неверный пароль -> 401; `RequireRole("accountant")` на запросе роли dispatcher -> 403; cookie отсутствует -> 303 на /login; матрица `can` - table test по всем action x role.
-- [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: sessions and role-based access control`
+- [ ] **Step 1: failing tests** - login ok/401; RequireRole 403; матрица action × role × record: минимум 20 кейсов (dispatcher не пишет финансовое; terminal не видит сводку расходов и не отправляет 1С; lease_manager читает расход на ремонт, не подтверждает долю; accountant подтверждает и отправляет); FieldVisible: сумма скрыта для dispatcher/terminal; stale operation token -> 409; запрос без CSRF -> 403; смена роли в БД между запросами -> доступ пересчитан.
+- [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: sessions and command-record-field authorization`
 
-### Task 7: Импорт реестра из XLSX [А]
+### Task 7: Импорт реестра из XLSX с профилем листа [А]
 
 **Files:**
-- Create: `internal/imports/registry.go`, `internal/web/handlers_import.go`, `internal/web/templates/import_registry.html` (+ htmx-фрагмент предпросмотра)
+- Create: `internal/imports/registry.go`, `internal/imports/profile.go`, `internal/web/handlers_import.go`, `internal/web/templates/import_registry.html`
 - Test: `internal/imports/registry_test.go`
 
 **Interfaces:**
-- Produces: `ParseRegistry(r io.Reader, limit RowLimit) ([]RegistryRow, error)`; `type RegistryRow struct { RowNo int; Number string; SizeType string; Status string /*ok|error|duplicate|conflict*/; ExpectedDigit int; Reason string }`; `ConfirmRegistry(ctx, rows, authorID) (created int, skipped int)`; handler: `GET/POST /imports/registry` (multipart, MaxBytesReader 10MB, строк <= 10000); предпросмотр htmx: таблица строк со статусами, кнопка "Подтвердить" -> POST c выбранными строками.
-- Values: колонка B = номер, C = тип (формат листа "БПК Репозиция"); дубль = нормализованный номер уже есть в пакете или в БД; category J/Z -> error.
-- Consumes: T2 (validator), T5 (store, import_batches). Consumed by: T9 (карточки), T14 (демо-файл).
+- Produces: `type SheetProfile struct { SheetName string; NumberColumn string; TypeColumn string }` (для листа "БПК Репозиция": **NumberColumn = C, TypeColumn = B**); `ValidateLayout(rows [][]string, p SheetProfile) error` (проверяет заголовки/раскладку до разбора строк; перепутанный профиль -> ошибка раскладки, не поток ошибок строк); `ParseRegistry(r io.Reader, p SheetProfile, limit RowLimit) ([]RegistryRow, error)`; `type RegistryRow struct { RowNo int; Sheet string; NumberRaw string; SizeTypeRaw string; Status string /*ok|error|duplicate|conflict|invalid|not_processed*/; ExpectedDigit int; Reason string }`; `ConfirmRegistry(ctx, batchID, selectedRowIDs, authorID) (outcomes []RowOutcome, err error)` - staged batch в БД, браузер присылает только batch id + выбранные строки; повторная проверка актора и данных; SHA-256 файла + dedup по нормализованному номеру.
+- Values: synthetic fixture в форме `B=type, C=number`; valid/duplicate/type-conflict строки; 1000 valid + 1 duplicate + 1 bad checksum -> 1000 created, 1 duplicate, 1 error; replay -> 0 created; category J/Z -> error; конфликт типа -> conflict.
+- Consumes: T2, T5. Consumed by: T14.
 
-- [ ] **Step 1: failing tests** - 3 строки (валид, ошибка КЦ expected 3, ` csqu 3054383 ` = duplicate) -> статусы и Reasons; повтор парсинга того же файла -> Confirm создаёт 0 (dedup по номеру); файл 10001 строк -> ошибка лимита с указанием лимита.
-- [ ] Steps 2-5: FAIL -> implement (excelize `Rows()` потоково; SHA-256 файла в import_batches) -> PASS -> commit `feat: registry import with preview, dedup and row errors`
+- [ ] **Step 1: failing tests** - 3 строки (валид, ошибка КЦ expected 3, ` csqu 3054383 ` duplicate); перепутанный профиль B/C -> layout error до разбора строк; повтор файла -> 0 новых; 10001 строка -> лимит; staged batch resume после обрыва -> без дублей; конфликт типа по одному номеру -> conflict.
+- [ ] Steps 2-5: FAIL -> implement (excelize `Rows()` потоково; лимиты байт/строк/листов) -> PASS -> commit `feat: registry import with sheet profile validation, staged batch and dedup`
 
-### Task 8: Импорт событий из XLSX + подтверждение спорных [А]
+### Task 8: Импорт событий v1 и разбор конфликтов [А]
 
 **Files:**
 - Create: `internal/imports/events.go`, `internal/web/handlers_import_events.go`, `internal/web/templates/import_events.html`
 - Test: `internal/imports/events_test.go`
 
 **Interfaces:**
-- Produces: `ParseEvents(r io.Reader, limit RowLimit) ([]EventRow, error)`; колонки шаблона: `container_number, event_type, planned_or_actual, fact_date, fact_time?, facility?, load_status?, trip_number?, reason, row_id` (`row_id` = external_id источника); `ConfirmEvents(ctx, rows, authorID, source="import")` -> AppendEvent per row; skip/conflict -> в отчёт;handler `GET/POST /imports/events`; диспетчер подтверждает needs_review: `POST /containers/{id}/events/{eventID}/confirm`.
-- Values: `event_type` только из списка Global Constraints (иначе error по строке); container отсутствует в реестре -> status "нет в реестре"; событие задним числом, меняющее подтверждённый итог -> needs_review=true.
-- Consumes: T3, T5, T7. Consumed by: T9 (timeline), T14.
+- Produces: `ParseEvents(r io.Reader, limit RowLimit) ([]EventRow, error)`; фиксированный шаблон v1 колонок: `container_number, event_type (только GATE_IN|GATE_OUT|TRIP_ASSIGNED|TRIP_RELEASED), planned_or_actual, fact_date, fact_time?, facility?, load_status?, trip_number?, reason, row_id`; producer namespace (имя источника) + `row_id` = `external_id`; `ConfirmEvents(ctx, batchID, selectedRowIDs, authorID)` -> через `Gateway`/`AppendEvent`; конфликт -> `event_reviews`; отчёт `created/duplicate/conflict/invalid/not_processed`; маршруты разбора: `POST /reviews/{id}/accept` (только dispatcher; accept с причиной и (для операционных) новыми значениями), `POST /reviews/{id}/reject` (причина). Excel не может выразить аренду/осмотр/ремонт/коррекции.
+- Consumes: T3, T5, T7. Consumed by: T9.
 
-- [ ] **Step 1: failing tests** - валидная строка GATE_IN создаёт событие и меняет проекцию; повтор той же строки -> SKIP; тот же row_id с другой датой -> конфликт-запись needs_review, проекция не меняется; неизвестный event_type -> ошибка строки; контейнер вне реестра -> отчёт.
-- [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: events import with dedup, conflicts and review confirmation`
+- [ ] **Step 1: failing tests** - валидная строка GATE_IN -> событие + проекция; повтор -> duplicate; тот же row_id другой payload -> conflict + pending review, проекция не меняется; accept review один раз -> проекция меняется, повтор -> идемпотентно; reject -> без изменений; неизвестный event_type -> error строки; контейнер вне реестра -> row error «нет в реестре»; попытка прислать LEASE_ISSUED через Excel -> invalid.
+- [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: fixed v1 events import with conflict reviews`
 
 ### Task 9: Парк, карточка, формы событий [Б]
 
 **Files:**
 - Create: `internal/web/handlers_containers.go`, `internal/web/templates/containers.html`, `internal/web/templates/container_card.html`, `internal/web/static/styles.css`
-- Test: `internal/web/handlers_containers_test.go` (integration, testcontainers + seed)
+- Test: `internal/web/handlers_containers_test.go` (integration, testcontainers + seed users/facilities)
 
 **Interfaces:**
-- Produces (маршруты): `GET /containers?q&facility&tech&availability` (таблица: номер, место, гружёность, перевозка, состояние + счётчики у фильтров + чипы активных фильтров); `GET /containers/{number}` (карточка: 4 оси + "когда/кем/из какого события" по каждой оси + причина недоступности + timeline событий с фактом/внесением/автором/источником); формы htmx на карточке по роли: gate-in, gate-out, TRIP_ASSIGNED (номер), TRIP_RELEASED (причина), INVENTORY_CONFIRMED (ручная форма по одному контейнеру - решение builder check), CORRECTION (выбор события + новые значения осей + причина).
-- Consumes: T5 (List/State/Append), T6 (role), T8 (confirm). Consumed by: T10-T12 (действия на карточке), T16.
-- Values: поиск нормализует ввод (T2 Normalize); пустой результат -> "ничего не найдено" + кнопка сброса фильтров.
+- Produces (routes): `GET /containers?q&facility&load&trip&tech&availability` - таблица с колонками (номер, location_mode/last facility, гружёность, перевозка active/none, техсостояние) + фильтры conjunctive + счётчики + чипы активных фильтров, пустой результат с кнопкой сброса; `GET /containers/{number}` - карточка: четыре оси раздельно, каждая с подтверждающим событием и временем (`*_event_id`), `availability_reason`, timeline (факт/внесение/автор/источник/причина, append_seq), финансовые поля только при `view_money`; формы htmx: GATE_IN, GATE_OUT, TRIP_ASSIGNED, TRIP_RELEASED (причина), `INVENTORY_CONFIRMED` (ручная форма по одному контейнеру), `CORRECTION` (выбор исходного события + типизированные новые значения + причина; доступно dispatcher для операционного, accountant для финансового); все формы несут CSRF и version token.
+- Consumes: T5, T6, T8. Consumed by: T10, T11, T12.
 
-- [ ] **Step 1: failing tests** - seed: 2 контейнера; поиск "csqu 3054383" находит; фильтр facility даёт счётчик == числу строк; карточка показывает 4 оси и источник каждой; POST gate-in под dispatcher -> 303, карточка обновлена; тот же POST под accountant -> 403; INVENTORY_CONFIRMED формой меняет оси; CORRECTION создаёт событие и (после подтверждения диспетчера) меняет проекцию, исходная запись в timeline.
-- [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: fleet table, container card and event forms`
+- [ ] **Step 1: failing tests** - seed: 2 контейнера; поиск `csqu 3054383` находит; фильтры facility+tech conjunctive, счётчик == числу строк, сброс работает; карточка показывает 4 оси и source event; POST GATE_IN dispatcher -> 303 + карточка обновлена; тот же POST accountant -> 403; INVENTORY_CONFIRMED меняет оси; CORRECTION + accept меняет проекцию, исходная запись в timeline; stale version token -> 409; лезть на деньги без view_money -> поле не выводится и запрос отклонён.
+- [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: fleet table, container card and event forms with versioning`
 
 ### Task 10: Аренда и начисления [В]
 
@@ -181,12 +178,11 @@
 - Test: `internal/leases/store_test.go` (integration)
 
 **Interfaces:**
-- Produces: `leases.Store`: `Issue(ctx, containerID, lessee, issuedOn, freeDays, rateMinor, rule, authorID) (leaseID, err)` (проверка Flags: нет active lease/repair/awaitingSurvey/active trip; иначе `ErrUnavailable` с причиной); `Return(ctx, leaseID, returnedOn, facility, loadStatus, authorID) (accrualID, err)` - ОДНА транзакция: LEASE_RETURNED событие + проекция (tech=awaiting_survey) + lease.status=closed + accrual (CalcRent по rule, seq из счётчика `SELECT 'A-'||lpad(nextval('accrual_seq')::text,4,'0')`); `GetAccrual(id)`; маршруты: `POST /containers/{number}/lease/issue`, `POST /leases/{id}/return`, `GET /accruals` (список с периодом, днями, суммой, статусом обмена).
-- Values: day_rule из конфига; ошибка второй аренды -> 409 с причиной на карточке (Review Focus 1).
-- Consumes: T3, T4, T5, T6, T9 (формы на карточке). Consumed by: T13.
+- Produces: `leases.Store.Issue(ctx, containerID, lessee, issuedOn, freeDays, rateMinor, authorID) (leaseID int64, err error)` - через Gateway, проверка Flags и отсутствия пересечения интервалов (включая backdated), снапшот `Terms` (rule/timezone/vat mode+rate/rounding/version); `Return(ctx, leaseID, returnedOn, facility, loadStatus, authorID) (accrualID int64, err error)` - одна транзакция: LEASE_RETURNED + проекция + close lease + ORIGINAL accrual (`CalcRent`, period dates, `events` IDs выдачи/возврата, seq `A-%04d`); `GetAccrual(id)`, `ListAccruals(filter)`; маршруты `POST /containers/{number}/lease/issue` (lease_manager), `POST /leases/{id}/return` (terminal_worker), `GET /accruals` (view_money).
+- Consumes: T3, T4, T5, T6, T9. Consumed by: T13.
 
-- [ ] **Step 1: failing tests** - issue+return по эталону -> accrual 600000; второй issue при активной -> ErrUnavailable; параллельные два issue (goroutines) -> ровно один успех (Review Focus 1); повторный Return того же lease -> один accrual (idempotent по lease_id unique); same-day return -> accrual 0, без exchange.
-- [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: lease lifecycle with atomic accrual`
+- [ ] **Step 1: failing tests** - эталон -> accrual base 600000, vat/total по режиму; same-day оба правила; overlap/backdated overlap отклонены; adjacency после ordered return допустима; два одновременных Issue -> ровно один успех (Review Focus 1); повторный Return -> тот же accrual (idempotent по lease_id unique); попытка второго ORIGINAL в БД -> ошибка; изменение конфига после Issue -> сумма не меняется; возврат раньше выдачи -> ошибка; финансы недоступны terminal (403).
+- [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: lease lifecycle with frozen terms and single original accrual`
 
 ### Task 11: Осмотр и фото с телефона [Б]
 
@@ -195,74 +191,71 @@
 - Test: `internal/inspections/photos_test.go`, `internal/web/handlers_survey_test.go`
 
 **Interfaces:**
-- Produces: `photos.Save(dir string, r io.Reader, mime string, maxBytes int64) (path string, err error)` (проверка содержимого JPEG/HEIC, служебное имя, лимит 10MB); `inspections.Store`: `CreateSurvey(ctx, containerID, returnEventID, verdict, damageType, cedexCode, description, authorID, photoTmpPath)` - survey+photo+событие SURVEY_COMPLETED ОДНОЙ транзакцией, файл переименовывается из tmp в PHOTO_DIR только после успешной вставки (Review Focus 5); `GET /photos/{id}` - после проверки роли (view_money не требуется, но неавторизованный -> 403); маршруты: форма осмотра `GET/POST /containers/{number}/survey` (mobile-friendly, `<input type=file accept="image/*">`).
-- Values: verdict in {wear, damage, bad_repair} (словарь IICL); SURVEY_COMPLETED payload.Condition = ok|damaged.
-- Consumes: T3, T5, T6. Consumed by: T12, T16.
+- Produces: `photos.Store(dir string).SaveTemp(r io.Reader, maxBytes int64) (tmpPath string, err error)` - bounded bytes, проверка пикселей/мегапикселей до decode, decode+re-encode stdlib JPEG/PNG с удалением EXIF/GPS; HEIC -> `ErrUnsupportedImage` с понятным сообщением; `Finalize(tmpPath) (finalPath string, err error)` - atomic rename в `PHOTO_DIR`; `DeleteOrphans(grace time.Duration)` - только unreferenced; `inspections.Store.CreateSurvey(ctx, containerID, returnEventID, verdict, damageType, cedexCode, description, authorID, operationID, tmpPath) (surveyID int64, err error)` - одна транзакция: survey + photo + SURVEY_COMPLETED + проекция, `operation_id` unique, hash payload; replay по operation_id -> существующий survey; другое тело -> конфликт; `GET /photos/{id}` проверяет login + view_photo + scope, headers nosniff/Content-Disposition; форма `GET/POST /containers/{number}/survey` (accept="image/jpeg,image/png", camera optional, preview/retake, ошибки сохраняют описание/вердикт, телефон 320/375px); verdict wear→ok, damage|bad_repair→damaged; одно фото на осмотр.
+- Consumes: T3, T5, T6. Consumed by: T12, T15.
 
-- [ ] **Step 1: failing tests** - форма сохраняет survey+фото, карточка -> состояние ok|damaged; неавторизованный GET фото -> 403; обрыв multipart (unclosed reader) -> survey не создан, tmp файл удалён; файл 11MB -> понятная ошибка; повторная загрузка того же фото в тот же survey -> один файл (замена, не дубль записи).
-- [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: mobile survey with transactional photo storage`
+- [ ] **Step 1: failing tests** - успешный осмотр -> survey+photo+событие+проекция; неавторизованный GET фото -> 403; прямой путь вне обработчика недоступен; обрыв multipart -> survey не создан, tmp удалён; ошибка decode/rename/DB -> отдельные тесты; потеря успешного ответа + replay operation_id -> существующий survey, не дубль; повтор с другим телом тем же operation_id -> конфликт; 11 MB -> ошибка; spoofed MIME (text под image/jpeg) -> reject; EXIF/GPS вырезаны (проверка байтов re-encoded файла); HEIC -> ErrUnsupportedImage с сообщением; один survey = одно фото (вторая запись -> ошибка); форма сохраняет введённый текст при ошибке; заголовки ответа фото.
+- [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: mobile survey with staged photo commit boundary`
 
 ### Task 12: Ремонт и сводка [Б]
 
 **Files:**
 - Create: `internal/web/handlers_repair.go`, `internal/web/handlers_summary.go`, `internal/web/templates/summary.html`
-- Test: `internal/web/handlers_summary_test.go` (integration)
+- Test: `internal/web/handlers_summary_test.go` (integration), `internal/inspections/repair_test.go`
 
 **Interfaces:**
-- Produces: маршруты `POST /containers/{number}/repair/dispatch` (contractor facility), `POST /repair/{id}/complete` (cost, share, result condition) - обе роли terminal_worker; сводка `GET /summary`: используется (trip assigned | in_transit | active lease), простаивает (tech ok + facility известен + свободен), в ремонте, на сверке (needs_review + unknown оси); каждое число - ссылка на список `GET /containers?availability=...` с теми же условиями; расходы на ремонт за период: сумма company_share по completed_at, раскрытие в список ремонтов.
-- Values: правила сводки = domain-model §6 (конъюнкция осей, никаких отдельный статус-колонок).
-- Consumes: T5, T10, T11. Consumed by: T15 (приёмка).
+- Produces: маршруты `POST /containers/{number}/repair/dispatch` (terminal_worker; требует confirmed damaged; contractor facility; один активный job; место не меняет); `POST /repair/{id}/complete` (terminal_worker; `completed_at > dispatched_at`, result ok|damaged, cost_minor, payer, proposed company_share_minor; CHECK `0<=share<=cost`; unknown share -> NULL pending); `POST /repair/{id}/confirm-share` (только accountant: payer, company_share_minor; `share_confirmed_by/at`); `GET /summary` - классификация `Classify` по единому приоритету, суммы корзин = парк, drill-down `GET /containers?availability=...` тем же предикатом в одном снапшоте, as-of время при другом; расходы на ремонт за период `[from, to)` в timezone оператора только с confirmed share, раскрытие в список ремонтов; agent-поля скрыты без view_money.
+- Values: после confirm-share 480000 -> расходы декабря +480000, ровно один раз; unknown share не ноль, pending; 0 share -> 0.
+- Consumes: T5, T10, T11. Consumed by: T15.
 
-- [ ] **Step 1: failing tests** - эталонный сценарий данных: после dispatch+complete сводка: в ремонте -1, простой +1, расходы периода + 480000; клик по числу -> список с тем же фильтром; период фильтрует расходы по completed_at.
-- [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: repair actions and fleet summary with drilldown`
+- [ ] **Step 1: failing tests** - survey wear->ok, damage->damaged; dispatch при ok -> ошибка; второй активный job -> ошибка; dispatch не меняет location; complete с share>cost -> ошибка; unknown share не попадает в метрику, показывается pending; accountant confirm 480000 -> метрика +480000 один раз; terminal worker не видит сумму (403); суммы корзин = числу контейнеров; tile == drill-down count в одном снапшоте; период half-open.
+- [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: repair workflow with accountant-confirmed share and fleet summary`
 
-### Task 13: Заглушка 1С и обмен [В]
+### Task 13: Режимы 1С, заглушка и обмен [В]
 
 **Files:**
-- Create: `cmd/mock1c/main.go`, `internal/exchange/client.go`, `internal/exchange/store.go`, `internal/web/handlers_exchange.go`, Modify: `internal/web/templates/accruals.html` (кнопки "Передать"/"Обновить статус", статусы словами)
-- Test: `internal/exchange/exchange_test.go` (integration: real HTTP к mock в testcontainers/httptest)
+- Create: `cmd/mock1c/main.go` (своя БД/volume `mockdata`, persistent), `internal/exchange/client.go`, `internal/exchange/store.go`, `internal/exchange/live.go` (OData adapter skeleton + preflight/post/read-back), `internal/web/handlers_exchange.go`, Modify: `internal/web/templates/accruals.html` (видимая метка режима, correlation id, кнопки Передать/Обновить статус, статусы словами)
+- Test: `internal/exchange/exchange_test.go` (integration; реальный HTTP к httptest/mock; testcontainers)
 
 **Interfaces:**
-- Produces: `exchange.Client`: `Send(ctx, accrualID) error` - ПОРЯДОК: (1) insert exchange_records status=created с external_id=`accrual-{id}` (durable, ДО сети); (2) POST {MOCK_URL}/accruals c `Idempotency-Key` (timeout 5s); (3) статус sent->accepted. `RefreshStatus(ctx, accrualID)` - GET /invoices/by-accrual/{external_id}; повтор после потери ответа -> тот же invoice (Review Focus 4); конфликт (другое тело под тем же ключом) -> status=needs_reconciliation. Mock (research/1c-fresh-and-accounting.md §6 + приложение): POST /accruals (Idempotency-Key: повтор same body -> Idempotent-Replayed:true + тот же результат; same key diff body -> 409; processing window -> 409), GET /invoices/by-accrual/{id} -> {externalId, invoiceNumber, status}; окно гарантии 24h константой; поля запроса: externalId, customerRef, containerNumber, from, toExclusive, freeDaysApplied, billableDays, dailyRateMinor, amountMinor, vatRate, vatAmountMinor, currency=RUB; ответ: Ref_Key.
-- Consumes: T5 (exchange_records), T10 (accruals), T6 (только accountant). Consumed by: T14, T15.
+- Produces: `exchange.Service` c `mode` из конфига (fail-closed); запись `exchange_records` durable до HTTP: `external_id = "accrual-{id}"`, `mode`, `correlation_id`; transport_state `pending → request_in_progress → accepted_by_transport → document_known` (+ `needs_reconciliation`, `transport_failed`); document_state `unknown → pending → missing|issued|rejected`; монотонные переходы (stale/out-of-order не понижает статус); `first_*` не перезаписывается, изменения в append-only history. `Send(ctx, accrualID)` (accountant): claim under short tx, HTTP вне транзакции, timeout; `RefreshStatus(ctx, accrualID)`: GET `/invoices/by-accrual/{external_id}`; на любую неоднозначность — lookup, при отсутствии ответа `needs_reconciliation`, без авто-повтора. Mock: DB/volume, `POST /accruals` (Idempotency-Key + canonical hash; тот же ключ+тело -> 200 replay, другое тело -> 409 `payload_mismatch`; in-flight -> `request_in_progress`), `GET /invoices/by-accrual/{id}` -> transportStatus/documentStatus/firstObserved*/current*/history; machine codes `request_in_progress, payload_mismatch, business_rejected, not_found, reconciliation_required`; 24h — только mock. Live adapter: `PreflightByExternalID`, `CreateDraft`, `Post()`, `ReadByRefKey(Number/Posted)`; при отсутствии unique external identity — авто-повтор запрещён, ambiguity -> hold; live-mode failure никогда не вызывает mock.
+- Consumes: T5, T10, T6. Consumed by: T14, T15.
 
-- [ ] **Step 1: failing tests** - Send -> records created до HTTP (порядок проверяется фейковой задержкой); Refresh -> invoiceNumber=ДЕМО-0001 status=issued; потеря ответа (mock 500 после записи) -> повторный Refresh находит счёт по external_id, второй счёт не создаётся; same-key-diff-body -> needs_reconciliation; POST отправки от terminal_worker -> 403.
-- [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: 1c exchange with idempotent client and mock service`
+- [ ] **Step 1: failing tests** - Send -> запись до HTTP (порядок через задержку/хук), транспортное состояние accepted; Refresh -> `issued` с `first_invoice_number=DEMO-0001`, `first_ref_key`; потеря ответа (mock возвращает 500 после persist) -> повторный Refresh находит тот же счёт, count один; **restart mock (новый инстанс с тем же volume) между send и refresh** -> тот же счёт и ключ; same key diff body -> 409/`needs_reconciliation`; in-flight same key -> `request_in_progress`; number change в mock -> first_* сохранён, history appended, stale ответ не понижает; `INTEGRATION_MODE=live` без настроек -> старт падает; mock mode visible in exchange record + UI; POST send от terminal_worker -> 403; в live mode ошибка не переходит в mock (unit на клиенте); 2xx не считается issued без read-back.
+- [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: integration modes, persistent 1c mock and idempotent exchange`
 
-### Task 14: Демо-данные и чистый запуск [В]
+### Task 14: Синтетика, пустой реестр, чистый запуск [В]
 
 **Files:**
-- Create: `testdata/make_demo_registry.go` (go run: генерирует demo_registry.xlsx: 1002 строки = 1000 валидных CSQU3054xxx + дубль `csqu 3054383` + ошибка КЦ), `testdata/demo_events.xlsx` (маршрут CSQU3054383: GATE_IN, TRIP_ASSIGNED TRIP-2048, TRIP_RELEASED причина "Перевозка отменена", GATE_IN), `scripts/smoke.sh` (curl-сценарий логина 4 ролей и полного маршрута по API/формам)
-- Test: smoke прогон вручную; автотест T7/T8 уже покрывают парсинг.
+- Create: `testdata/make_demo_registry.go` (go run: 1000 валидных номеров включая CSQU3054383, затем дубль `csqu 3054383` и ошибка КЦ `CSQU3054384`; лист `БПК Репозиция` с колонками B=type, C=number), `testdata/demo_events.xlsx` (v1 шаблон: GATE_IN, TRIP_ASSIGNED TRIP-2048, TRIP_RELEASED, GATE_IN; producer namespace + row_id), `testdata/sample.jpg` (или генерируемый валидный JPEG), `scripts/smoke.sh` (curl полный маршрут + проверки прав), `.github/workflows/ci.yml` (vet/test/govulncheck; compose smoke)
+- Test: автопроверка генератора (парсеры T7/T8: 1000 ok, 1 duplicate, 1 error); CI джоба.
 
 **Interfaces:**
-- Produces: `docker compose down -v && docker compose up -d` -> чистая база -> seed -> demo xlsx готовы к загрузке через UI.
-- Consumes: T7, T8, T9, T10, T13.
+- Produces: чистая база (только seed users/facilities; реестр пуст) -> импорт реестра через UI -> `INVENTORY_CONFIRMED` ручной формой -> импорт событий -> аренда/возврат -> осмотр -> ремонт -> 1С -> сводка.
 
-- [ ] **Step 1:** сгенерировать оба xlsx (`go run ./testdata/make_demo_registry.go`), проверить парсерами T7/T8 (1000 ok, 1 duplicate, 1 error).
-- [ ] **Step 2:** чистый прогон: compose down -v, up, импорт реестра, импорт событий, complete lease flow вручную по smoke.sh; фото прикрепить существующим JPEG из testdata.
-- [ ] **Step 3: commit** `test: demo data generation and smoke script`
+- [ ] **Step 1:** сгенерировать оба xlsx, прогнать парсерами T7/T8: 1000 created, 1 duplicate, 1 error; replay -> 0 created; перепутанный профиль -> layout error.
+- [ ] **Step 2:** `docker compose down -v && docker compose up -d --build`, smoke-прогон: логин 4 ролей, импорт, форма INVENTORY_CONFIRMED, маршрут до счёта, `/readyz`.
+- [ ] **Step 3: commit** `test: synthetic fixtures, clean-state smoke and ci`
 
-### Task 15: Приёмка и CI [В + все]
+### Task 15: Приёмка, отказы, репетиция [В + все]
 
 **Files:**
-- Create: `.github/workflows/ci.yml` (go vet, go test ./..., govulncheck), `docs/development/acceptance-run.md` (чек-лист прогона по web-app-audit §1 в объёме ярусов 1-2)
+- Create: `docs/development/acceptance-run.md` (результаты прогона по `web-app-audit.md §1` в объёме ярусов 1-2 и матрице `DONE_REVIEW.md`)
 
 **Interfaces:**
-- Produces: зелёный CI; заполненный acceptance-run с фактическими результатами (evidence по TESTING_AND_EVIDENCE).
+- Produces: заполненный чек-лист с фактическими результатами и указанием NOT RUN.
 
-- [ ] **Step 1:** `go vet ./... && go test ./... && govulncheck ./...` зелёные.
-- [ ] **Step 2:** ручная приёмка по чек-листу: 11 шагов демо-сценария, 4 роли, второй контейнер, повтор импорта, параллельная выдача (две вкладки), потеря ответа 1С (остановить mock1c), перезапуск compose -> фото и счёт на месте; мобильный осмотр на реальном телефоне.
-- [ ] **Step 3:** зафиксировать в acceptance-run.md: что PASSED, что NOT RUN (честно).
-- [ ] **Step 4: commit** `test: ci pipeline and acceptance run evidence`
+- [ ] **Step 1:** `go vet ./... && go test ./... && govulncheck ./...` зелёные; CI зелёный.
+- [ ] **Step 2:** ручная приёмка на чистой базе: 11 шагов демо-сценария, 4 роли, второй контейнер, повтор импорта, две одновременные выдачи, потеря ответа 1С + restart mock, stale форма после смены роли, прямой URL фото, перезапуск compose (фото/счёт/ключ на месте), мобильный осмотр на реальном телефоне (HTTPS или localhost), лимиты/ошибки сохранённого текста.
+- [ ] **Step 3:** зафиксировать PASSED/NOT RUN честно.
+- [ ] **Step 4: commit** `test: acceptance run evidence`
 
-### Task 16 (опционально, ярус 3): очередь "требует внимания" и выгрузка XLSX [Б]
+### Task 16 (опционально, вне критического пути): очередь «требует внимания» и выгрузка XLSX [Б]
 
 **Files:**
 - Create: `internal/web/handlers_attention.go`, `internal/web/handlers_export.go`, Modify: `templates/summary.html`
 
 **Interfaces:**
-- Produces: `GET /attention` - список: needs_review события, активные аренды без возврата > N дней, начисления awaiting exchange; `GET /containers/export?...` - XLSX по текущим фильтрам (excelize, тот же фильтр, что таблица).
-- Values: только после прохождения Task 15 приёмки ярусов 1-2.
+- Produces: `GET /attention` (pending reviews, активные аренды без возврата, начисления awaiting exchange); `GET /containers/export?...` (XLSX по тем же фильтрам).
 
-- [ ] Steps: тест экспорта (файл открывается, число строк == фильтру) -> FAIL -> implement -> PASS -> commit `feat: attention queue and filtered export`
+- [ ] Только после прохождения Task 15; тест экспорта; commit `feat: attention queue and filtered export`.

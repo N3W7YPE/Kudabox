@@ -1,3 +1,5 @@
+> **Адаптация к Kudabox (15.12.2026):** этот документ перенесён из проекта korobochka как инженерная политика. Применяется к Kudabox; упоминания другого проекта (ExerciseRun, OpenStack, `docs/references/`, три архитектурных файла) заменены ссылками на актуальные документы Kudabox: `docs/index.md`, `docs/decisions/`, `docs/domain/domain-model.md`, `docs/architecture/architecture.md`, `docs/research/`.
+
 # Agent operating model
 
 ## Delivery mode
@@ -108,7 +110,7 @@ Once the owner approves a specific manifest, the agent may execute all predeclar
 
 Unexpected operations outside the approved manifest require new approval.
 
-Before destructive cleanup, verify resource identity against the durable ResourceOwnership (ExerciseRunID, SandboxID, ResourceID plus the exact applicable scope: sandbox, generation, or node), the immutable ProviderBinding and its ProviderIdentity, and a fresh observation bound to the current operation relationship. ResourceProvenance (CreatingOperationID) is creation lineage, not provider identity, and never substitutes for an authorization check. A fixed name, IP, path, port, or PID alone is never sufficient authorization.
+Before destructive cleanup (including `docker compose down -v`/reset demo data), verify the target is the named disposable demo environment and never a pilot/real-data environment; record what is deleted. A fixed name or path alone is never sufficient authorization.
 
 ## Failure and retry policy
 

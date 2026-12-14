@@ -20,7 +20,9 @@
 | `docs/architecture/architecture.md` | Архитектура, структура репозитория, механизмы |
 | `docs/development/roadmap.md` | Дорожная карта на 3 дня |
 | `docs/development/development-workflow.md` | Дополнения к `docs/team-workflow.md` |
-| `docs/superpowers/specs/2026-12-14-kudabox-mvp-design.md` | Сводная спецификация (утверждается владельцем) |
+| `docs/superpowers/specs/2026-12-14-kudabox-mvp-design.md` | Сводная спецификация |
+| `docs/superpowers/plans/2026-12-14-kudabox-mvp.md` | План реализации (16 задач, TDD, контракты ревью) |
+| `DONE_REVIEW.md` (корень) | Внешнее архитектурное ревью: 16 находок R-01..R-16, принятые контракты |
 
 ## Рабочие документы хакатона
 

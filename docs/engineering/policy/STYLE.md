@@ -1,12 +1,15 @@
-# Project style policy
+# Kudabox — стиль проектных текстов и кода
 
-Этот документ содержит только локальные правила проекта korobochka поверх vendored Google Go guidelines:
+> **Адаптация к Kudabox (15.12.2026):** этот документ перенесён из проекта korobochka как инженерная политика. Применяется к Kudabox; упоминания другого проекта (ExerciseRun, OpenStack, `docs/references/`, три архитектурных файла) заменены ссылками на актуальные документы Kudabox: `docs/index.md`, `docs/decisions/`, `docs/domain/domain-model.md`, `docs/architecture/architecture.md`, `docs/research/`.
+
+
+Этот документ содержит только локальные правила проекта Kudabox поверх vendored Google Go guidelines:
 
 - `docs/guidelines/google-go/guide.md`
 - `docs/guidelines/google-go/decisions.md`
 - `docs/guidelines/google-go/best-practices.md`
 
-Общие правила Go не дублируются здесь. Если локальное правило явно отличается от Google Go guidance, для korobochka применяется локальное правило.
+Общие правила Go не дублируются здесь. Если локальное правило явно отличается от Google Go guidance, для Kudabox применяется локальное правило.
 
 ## 1. Identifiers and machine-readable data
 
@@ -97,4 +100,4 @@ Machine-readable mode должен использовать стабильные
 
 ## 7. Local style decisions
 
-При новом style вопросе сначала проверь vendored Google Go guidelines. Добавляй сюда только повторяемое korobochka-specific правило, а не решение для единичной локальной ситуации. Изменение style policy не должно скрыто менять architecture.
+При новом style вопросе сначала проверь vendored Google Go guidelines. Добавляй сюда только повторяемое Kudabox-specific правило, а не решение для единичной локальной ситуации. Изменение style policy не должно скрыто менять architecture.

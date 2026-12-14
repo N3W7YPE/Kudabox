@@ -3,6 +3,8 @@
 Status: `owner-adopted engineering guidance`
 Date: `2026-09-13`
 
+> **Адаптация к Kudabox (15.12.2026):** этот документ перенесён из проекта korobochka как инженерная политика. Применяется к Kudabox; упоминания другого проекта (ExerciseRun, OpenStack, `docs/references/`, три архитектурных файла) заменены ссылками на актуальные документы Kudabox: `docs/index.md`, `docs/decisions/`, `docs/domain/domain-model.md`, `docs/architecture/architecture.md`, `docs/research/`.
+
 ## Purpose and authority
 
 Korobochka has accepted architecture (`docs/architecture/PLATFORM_ARCHITECTURE.md`,
