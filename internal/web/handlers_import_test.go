@@ -52,7 +52,8 @@ func TestRegistryImportHandlerRequiresDispatcher(t *testing.T) {
 	if res.Code != http.StatusOK {
 		t.Fatalf("GET dispatcher status = %d, want 200", res.Code)
 	}
-	if !strings.Contains(res.Body.String(), "/imports/registry/preview") {
+	dispatcherBody := res.Body.String()
+	if !strings.Contains(dispatcherBody, "<form") || !strings.Contains(dispatcherBody, `action="/imports/registry/preview"`) {
 		t.Fatalf("GET dispatcher body does not contain upload form")
 	}
 
@@ -61,6 +62,9 @@ func TestRegistryImportHandlerRequiresDispatcher(t *testing.T) {
 	leaseManager.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/imports/registry", nil))
 	if res.Code != http.StatusForbidden {
 		t.Fatalf("GET lease_manager status = %d, want 403", res.Code)
+	}
+	if strings.Contains(res.Body.String(), "<form") || strings.Contains(res.Body.String(), `action="/imports/registry/preview"`) {
+		t.Fatalf("GET lease_manager 403 body must not render upload form: %s", res.Body.String())
 	}
 
 	body := &countingReadCloser{reader: strings.NewReader("multipart-body-must-not-be-read")}

@@ -207,7 +207,7 @@ func ParseRegistry(r io.Reader, p SheetProfile, limit RowLimit) ([]RegistryRow, 
 		return nil, fmt.Errorf("read xlsx: %w", err)
 	}
 	if int64(len(data)) > limit.MaxBytes {
-		return nil, fmt.Errorf("%w: file exceeds %d bytes", ErrLimit, limit.MaxBytes)
+		return nil, fmt.Errorf("%w: MaxBytes: file has %d bytes, limit %d", ErrLimit, len(data), limit.MaxBytes)
 	}
 
 	options := excelize.Options{
@@ -217,7 +217,7 @@ func ParseRegistry(r io.Reader, p SheetProfile, limit RowLimit) ([]RegistryRow, 
 	workbook, err := excelize.OpenReader(bytes.NewReader(data), options)
 	if err != nil {
 		if isExcelizeSizeLimitError(err) {
-			return nil, fmt.Errorf("%w: unpacked workbook exceeds the safe size limit: %v", ErrLimit, err)
+			return nil, fmt.Errorf("%w: unpacked size limit exceeded (UnzipSizeLimit=%d, UnzipXMLSizeLimit=%d): %v", ErrLimit, options.UnzipSizeLimit, options.UnzipXMLSizeLimit, err)
 		}
 		return nil, fmt.Errorf("open xlsx: %w", err)
 	}
@@ -228,7 +228,7 @@ func ParseRegistry(r io.Reader, p SheetProfile, limit RowLimit) ([]RegistryRow, 
 		return nil, fmt.Errorf("%w: workbook has no sheets", ErrLayout)
 	}
 	if len(sheets) > limit.MaxSheets {
-		return nil, fmt.Errorf("%w: workbook has %d sheets, limit %d", ErrLimit, len(sheets), limit.MaxSheets)
+		return nil, fmt.Errorf("%w: MaxSheets: workbook has %d sheets, limit %d", ErrLimit, len(sheets), limit.MaxSheets)
 	}
 	sheetFound := false
 	for _, sheet := range sheets {
@@ -264,11 +264,11 @@ func ParseRegistry(r io.Reader, p SheetProfile, limit RowLimit) ([]RegistryRow, 
 		return nil, fmt.Errorf("read header row: %w", err)
 	}
 	if len(header) > limit.MaxColumns {
-		return nil, fmt.Errorf("%w: header row has %d columns, limit %d", ErrLimit, len(header), limit.MaxColumns)
+		return nil, fmt.Errorf("%w: MaxColumns: header row has %d columns, limit %d", ErrLimit, len(header), limit.MaxColumns)
 	}
 	cells := int64(len(header))
 	if cells > limit.MaxCells {
-		return nil, fmt.Errorf("%w: sheet has more than %d cells", ErrLimit, limit.MaxCells)
+		return nil, fmt.Errorf("%w: MaxCells: sheet has %d cells, limit %d", ErrLimit, cells, limit.MaxCells)
 	}
 	if err := ValidateLayout([][]string{header}, p); err != nil {
 		return nil, err
@@ -286,17 +286,17 @@ func ParseRegistry(r io.Reader, p SheetProfile, limit RowLimit) ([]RegistryRow, 
 		rowNo++
 		scannedRows++
 		if scannedRows > limit.MaxScannedRows {
-			return nil, fmt.Errorf("%w: sheet has more than %d scanned rows", ErrLimit, limit.MaxScannedRows)
+			return nil, fmt.Errorf("%w: MaxScannedRows: sheet has %d scanned rows, limit %d", ErrLimit, scannedRows, limit.MaxScannedRows)
 		}
 		columns, err := rowsIter.Columns()
 		if err != nil {
 			return nil, fmt.Errorf("read row %d: %w", rowNo, err)
 		}
 		if len(columns) > limit.MaxColumns {
-			return nil, fmt.Errorf("%w: row %d has %d columns, limit %d", ErrLimit, rowNo, len(columns), limit.MaxColumns)
+			return nil, fmt.Errorf("%w: MaxColumns: row %d has %d columns, limit %d", ErrLimit, rowNo, len(columns), limit.MaxColumns)
 		}
 		if int64(len(columns)) > limit.MaxCells-cells {
-			return nil, fmt.Errorf("%w: sheet has more than %d cells", ErrLimit, limit.MaxCells)
+			return nil, fmt.Errorf("%w: MaxCells: sheet has %d cells, limit %d", ErrLimit, cells+int64(len(columns)), limit.MaxCells)
 		}
 		cells += int64(len(columns))
 		if isFullyEmptyRow(columns) {
@@ -304,7 +304,7 @@ func ParseRegistry(r io.Reader, p SheetProfile, limit RowLimit) ([]RegistryRow, 
 		}
 		dataRows++
 		if dataRows > limit.MaxRows {
-			return nil, fmt.Errorf("%w: sheet has more than %d data rows", ErrLimit, limit.MaxRows)
+			return nil, fmt.Errorf("%w: MaxRows: sheet has %d data rows, limit %d", ErrLimit, dataRows, limit.MaxRows)
 		}
 		result = append(result, classifyParseRow(
 			rowNo,

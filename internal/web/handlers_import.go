@@ -181,10 +181,14 @@ func (h *RegistryImportHandler) render(w http.ResponseWriter, status int, page i
 	_, _ = w.Write(buf.Bytes())
 }
 
-func (h *RegistryImportHandler) renderError(w http.ResponseWriter, status int, message string) {
-	page := h.newPage("upload")
+func (h *RegistryImportHandler) renderErrorWithStage(w http.ResponseWriter, status int, stage, message string) {
+	page := h.newPage(stage)
 	page.Error = message
 	h.render(w, status, page)
+}
+
+func (h *RegistryImportHandler) renderError(w http.ResponseWriter, status int, message string) {
+	h.renderErrorWithStage(w, status, "upload", message)
 }
 
 // dispatcherAuthor проверяет авторизацию и роль диспетчера до чтения тела
@@ -196,7 +200,7 @@ func (h *RegistryImportHandler) dispatcherAuthor(w http.ResponseWriter, r *http.
 		return 0, false
 	}
 	if role != "dispatcher" {
-		h.renderError(w, http.StatusForbidden, "Недостаточно прав: импорт реестра доступен только диспетчеру.")
+		h.renderErrorWithStage(w, http.StatusForbidden, "error", "Недостаточно прав: импорт реестра доступен только диспетчеру.")
 		return 0, false
 	}
 	return authorID, true
