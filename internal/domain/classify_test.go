@@ -26,14 +26,15 @@ func TestClassifyFleetMatrix(t *testing.T) {
 	idleZeroTrip.TripStatus = ""
 
 	matrix := []struct {
-		name    string
-		state   AxisState
-		flags   Flags
-		pending bool
-		want    Bucket
+		name           string
+		state          AxisState
+		flags          Flags
+		pending        bool
+		onOperatorSite bool
+		want           Bucket
 	}{
 		{
-			name:    "pending review overrides idle",
+			name:    "pending review on contractor site",
 			state:   fleetIdleState(),
 			pending: true,
 			want:    BucketOnReview,
@@ -44,12 +45,12 @@ func TestClassifyFleetMatrix(t *testing.T) {
 			want:  BucketOnReview,
 		},
 		{
-			name:  "active repair",
+			name:  "active repair on contractor site",
 			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "in_repair"),
 			want:  BucketInRepair,
 		},
 		{
-			name:  "active trip",
+			name:  "active trip on contractor site",
 			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "active", "T-1", "ok"),
 			want:  BucketInUse,
 		},
@@ -59,15 +60,21 @@ func TestClassifyFleetMatrix(t *testing.T) {
 			want:  BucketInUse,
 		},
 		{
-			name:  "active lease",
+			name:  "active lease on contractor site",
 			state: fleetIdleState(),
 			flags: Flags{HasActiveLease: true},
 			want:  BucketInUse,
 		},
 		{
-			name:  "confirmed idle",
+			name:           "confirmed idle on operator site",
+			state:          fleetIdleState(),
+			onOperatorSite: true,
+			want:           BucketIdle,
+		},
+		{
+			name:  "otherwise idle on contractor site",
 			state: fleetIdleState(),
-			want:  BucketIdle,
+			want:  BucketUnavailable,
 		},
 		{
 			name:  "awaiting survey",
@@ -79,10 +86,10 @@ func TestClassifyFleetMatrix(t *testing.T) {
 	counts := make(map[Bucket]int)
 	for _, tc := range matrix {
 		t.Run(tc.name, func(t *testing.T) {
-			got := Classify(tc.state, tc.flags, tc.pending)
+			got := Classify(tc.state, tc.flags, tc.pending, tc.onOperatorSite)
 			counts[got]++
 			if got != tc.want {
-				t.Errorf("Classify(%+v, %+v, %v) = %q, want %q", tc.state, tc.flags, tc.pending, got, tc.want)
+				t.Errorf("Classify(%+v, %+v, %v, %v) = %q, want %q", tc.state, tc.flags, tc.pending, tc.onOperatorSite, got, tc.want)
 			}
 		})
 	}
@@ -99,17 +106,17 @@ func TestClassifyFleetMatrix(t *testing.T) {
 		BucketInRepair:    1,
 		BucketInUse:       3,
 		BucketIdle:        1,
-		BucketUnavailable: 1,
+		BucketUnavailable: 2,
 	}
 	if !reflect.DeepEqual(counts, wantCounts) {
 		t.Errorf("bucket counts = %v, want %v", counts, wantCounts)
 	}
 
 	zeroTripState := clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "ok")
-	if got := Classify(idleZeroTrip, Flags{}, false); got != BucketIdle {
+	if got := Classify(idleZeroTrip, Flags{}, false, true); got != BucketIdle {
 		t.Errorf("empty trip status treated as idle = %q, want %q", got, BucketIdle)
 	}
-	if got := Classify(zeroTripState, Flags{}, false); got != BucketIdle {
+	if got := Classify(zeroTripState, Flags{}, false, true); got != BucketIdle {
 		t.Errorf("idle state = %q, want %q", got, BucketIdle)
 	}
 }
@@ -244,9 +251,9 @@ func TestClassifyPriority(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := Classify(tc.state, tc.flags, tc.pending)
+			got := Classify(tc.state, tc.flags, tc.pending, true)
 			if got != tc.want {
-				t.Errorf("Classify(%+v, %+v, %v) = %q, want %q", tc.state, tc.flags, tc.pending, got, tc.want)
+				t.Errorf("Classify(%+v, %+v, %v, true) = %q, want %q", tc.state, tc.flags, tc.pending, got, tc.want)
 			}
 		})
 	}
@@ -382,9 +389,9 @@ func TestClassifyConflictsAndUnknownAxes(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := Classify(tc.state, tc.flags, tc.pending)
+			got := Classify(tc.state, tc.flags, tc.pending, false)
 			if got != tc.want {
-				t.Errorf("Classify(%+v, %+v, %v) = %q, want %q", tc.state, tc.flags, tc.pending, got, tc.want)
+				t.Errorf("Classify(%+v, %+v, %v, false) = %q, want %q", tc.state, tc.flags, tc.pending, got, tc.want)
 			}
 		})
 	}

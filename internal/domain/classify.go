@@ -14,13 +14,13 @@ const (
 	BucketUnavailable Bucket = "unavailable"
 )
 
-// Classify возвращает корзину контейнера по состоянию, флагам и признаку ревью.
+// Classify возвращает корзину контейнера по состоянию, флагам, признаку ревью
+// и принадлежности текущей площадки оператору.
 //
 // Приоритет корзин: on_review > in_repair > in_use > idle > unavailable.
 // Неизвестные или противоречивые оси и pending-ревью попадают в on_review.
-// AxisState не содержит типа площадки, поэтому at_facility для idle считается
-// известной площадкой оператора; проверку operator site может добавить T12.
-func Classify(state AxisState, flags Flags, hasPendingReview bool) Bucket {
+// onOperatorSite определяет только доступность корзины idle.
+func Classify(state AxisState, flags Flags, hasPendingReview, onOperatorSite bool) Bucket {
 	location := effectiveLocationMode(state.LocationMode)
 	load := effectiveLoadStatus(state.LoadStatus)
 	trip := effectiveTripStatus(state.TripStatus)
@@ -35,7 +35,8 @@ func Classify(state AxisState, flags Flags, hasPendingReview bool) Bucket {
 	if trip == tripActive || location == locationInTransit || flags.HasActiveLease {
 		return BucketInUse
 	}
-	if tech == techOK &&
+	if onOperatorSite &&
+		tech == techOK &&
 		location == locationAtFacility &&
 		state.FacilityID != nil &&
 		*state.FacilityID > 0 &&

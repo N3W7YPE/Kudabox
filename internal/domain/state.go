@@ -68,7 +68,7 @@ func (e ErrTransition) Error() string {
 // перехода, неизвестный тип события и некорректный payload возвращаются как
 // ErrTransition; при ошибке возвращается нулевой AxisState.
 func Reduce(cur AxisState, ev Event, flags Flags) (AxisState, error) {
-	if ev.Planned != "" && ev.Planned != Planned && ev.Planned != Actual {
+	if ev.Planned != Planned && ev.Planned != Actual {
 		return AxisState{}, ErrTransition{Reason: "invalid planned_or_actual"}
 	}
 	switch ev.Type {
@@ -178,11 +178,15 @@ func reduceTripReleased(cur AxisState, ev Event) (AxisState, error) {
 	if err := decodeEventPayload(ev.Payload, &payload); err != nil {
 		return AxisState{}, err
 	}
-	if strings.TrimSpace(payload.TripNumber) == "" {
+	tripNumber := strings.TrimSpace(payload.TripNumber)
+	if tripNumber == "" {
 		return AxisState{}, ErrTransition{Reason: "trip_number is required"}
 	}
 	if effectiveTripStatus(cur.TripStatus) != tripActive {
 		return AxisState{}, ErrTransition{Reason: "trip is not active"}
+	}
+	if tripNumber != strings.TrimSpace(cur.TripNumber) {
+		return AxisState{}, ErrTransition{Reason: "trip_number does not match active trip"}
 	}
 	next := cloneAxisState(cur)
 	next.TripStatus = tripNone

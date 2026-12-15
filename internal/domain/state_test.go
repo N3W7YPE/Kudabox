@@ -366,6 +366,16 @@ func TestReduceTransitions(t *testing.T) {
 			want: wantReleased,
 		},
 		{
+			name: "trip released matches trimmed trip numbers",
+			cur: func() AxisState {
+				cur := assigned
+				cur.TripNumber = " T-1\t"
+				return cur
+			}(),
+			ev:   testEvent(t, EventTripReleased, TripReleasedPayload{TripNumber: "\tT-1 "}),
+			want: wantReleased,
+		},
+		{
 			name: "trip released keeps in_transit location",
 			cur:  inTransitAssigned,
 			ev:   testEvent(t, EventTripReleased, TripReleasedPayload{TripNumber: "T-1"}),
@@ -386,13 +396,19 @@ func TestReduceTransitions(t *testing.T) {
 		{
 			name:    "trip released rejects malformed payload",
 			cur:     assigned,
-			ev:      Event{Type: EventTripReleased, Payload: json.RawMessage("{")},
+			ev:      Event{Type: EventTripReleased, Planned: Actual, Payload: json.RawMessage("{")},
 			wantErr: true,
 		},
 		{
 			name: "gate out from facility updates last facility",
 			cur:  idle,
 			ev:   testEvent(t, EventGateOut, nil),
+			want: wantGateOut,
+		},
+		{
+			name: "planned gate out is accepted",
+			cur:  idle,
+			ev:   Event{Type: EventGateOut, Planned: Planned},
 			want: wantGateOut,
 		},
 		{
@@ -832,7 +848,7 @@ func TestReduceTransitions(t *testing.T) {
 		{
 			name:    "unknown event type rejected",
 			cur:     idle,
-			ev:      Event{Type: EventType("UNKNOWN")},
+			ev:      Event{Type: EventType("UNKNOWN"), Planned: Actual},
 			wantErr: true,
 		},
 		{
@@ -844,7 +860,7 @@ func TestReduceTransitions(t *testing.T) {
 		{
 			name:    "gate in rejects malformed payload",
 			cur:     idle,
-			ev:      Event{Type: EventGateIn, Payload: json.RawMessage("{")},
+			ev:      Event{Type: EventGateIn, Planned: Actual, Payload: json.RawMessage("{")},
 			wantErr: true,
 		},
 		{
@@ -856,13 +872,13 @@ func TestReduceTransitions(t *testing.T) {
 		{
 			name:    "gate in rejects wrong payload field type",
 			cur:     idle,
-			ev:      Event{Type: EventGateIn, Payload: json.RawMessage(`{"facility_id":"20","load_status":"full"}`)},
+			ev:      Event{Type: EventGateIn, Planned: Actual, Payload: json.RawMessage(`{"facility_id":"20","load_status":"full"}`)},
 			wantErr: true,
 		},
 		{
 			name:    "gate out rejects malformed payload",
 			cur:     idle,
-			ev:      Event{Type: EventGateOut, Payload: json.RawMessage("{")},
+			ev:      Event{Type: EventGateOut, Planned: Actual, Payload: json.RawMessage("{")},
 			wantErr: true,
 		},
 		{
@@ -892,7 +908,7 @@ func TestReduceTransitions(t *testing.T) {
 		{
 			name:    "inventory rejects null payload",
 			cur:     idle,
-			ev:      Event{Type: EventInventoryConfirmed, Payload: json.RawMessage("null")},
+			ev:      Event{Type: EventInventoryConfirmed, Planned: Actual, Payload: json.RawMessage("null")},
 			wantErr: true,
 		},
 	}
@@ -915,17 +931,30 @@ func TestReduceTransitions(t *testing.T) {
 	}
 }
 
-func TestReduceAllowsEmptyPlannedActual(t *testing.T) {
+func TestReduceRejectsEmptyPlannedActual(t *testing.T) {
 	cur := baseAxisState()
-	ev := Event{Type: EventGateOut, Planned: ""}
+	ev := testEvent(t, EventGateOut, nil)
+	ev.Planned = ""
 	got, err := Reduce(cur, ev, Flags{})
-	if err != nil {
-		t.Fatalf("Reduce returned unexpected error for empty planned_or_actual: %v", err)
+	if transition := assertTransitionError(t, err); transition.Reason != "invalid planned_or_actual" {
+		t.Errorf("ErrTransition.Reason = %q, want invalid planned_or_actual", transition.Reason)
 	}
-	want := baseAxisState()
-	want.LocationMode = "in_transit"
-	want.FacilityID = nil
-	assertAxisState(t, got, want)
+	assertAxisState(t, got, AxisState{})
+}
+
+func TestReduceTripReleaseRejectsForeignTrip(t *testing.T) {
+	before := baseAxisState()
+	before.TripStatus = "active"
+	before.TripNumber = "T-1"
+	cur := baseAxisState()
+	cur.TripStatus = before.TripStatus
+	cur.TripNumber = before.TripNumber
+
+	ev := testEvent(t, EventTripReleased, TripReleasedPayload{TripNumber: " T-2 "})
+	got, err := Reduce(cur, ev, Flags{})
+	assertTransitionError(t, err)
+	assertAxisState(t, got, AxisState{})
+	assertAxisState(t, cur, before)
 }
 
 func TestReduceRepairCompletedRequiresInRepairState(t *testing.T) {
