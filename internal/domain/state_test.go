@@ -372,31 +372,47 @@ func TestReduceTransitions(t *testing.T) {
 				cur.TripNumber = " T-1\t"
 				return cur
 			}(),
-			ev:   testEvent(t, EventTripReleased, TripReleasedPayload{TripNumber: "\tT-1 "}),
+			ev: func() Event {
+				ev := testEvent(t, EventTripReleased, TripReleasedPayload{TripNumber: "\tT-1 "})
+				ev.Reason = "completed"
+				return ev
+			}(),
 			want: wantReleased,
 		},
 		{
 			name: "trip released keeps in_transit location",
 			cur:  inTransitAssigned,
-			ev:   testEvent(t, EventTripReleased, TripReleasedPayload{TripNumber: "T-1"}),
+			ev: func() Event {
+				ev := testEvent(t, EventTripReleased, TripReleasedPayload{TripNumber: "T-1"})
+				ev.Reason = "completed"
+				return ev
+			}(),
 			want: wantReleasedInTransit,
 		},
 		{
-			name:    "trip released requires active trip",
-			cur:     idle,
-			ev:      testEvent(t, EventTripReleased, TripReleasedPayload{TripNumber: "T-1"}),
+			name: "trip released requires active trip",
+			cur:  idle,
+			ev: func() Event {
+				ev := testEvent(t, EventTripReleased, TripReleasedPayload{TripNumber: "T-1"})
+				ev.Reason = "completed"
+				return ev
+			}(),
 			wantErr: true,
 		},
 		{
-			name:    "trip released rejects empty trip number",
-			cur:     assigned,
-			ev:      testEvent(t, EventTripReleased, TripReleasedPayload{TripNumber: ""}),
+			name: "trip released rejects empty trip number",
+			cur:  assigned,
+			ev: func() Event {
+				ev := testEvent(t, EventTripReleased, TripReleasedPayload{TripNumber: ""})
+				ev.Reason = "completed"
+				return ev
+			}(),
 			wantErr: true,
 		},
 		{
 			name:    "trip released rejects malformed payload",
 			cur:     assigned,
-			ev:      Event{Type: EventTripReleased, Planned: Actual, Payload: json.RawMessage("{")},
+			ev:      Event{Type: EventTripReleased, Planned: Actual, Reason: "completed", Payload: json.RawMessage("{")},
 			wantErr: true,
 		},
 		{
@@ -406,10 +422,16 @@ func TestReduceTransitions(t *testing.T) {
 			want: wantGateOut,
 		},
 		{
-			name: "planned gate out is accepted",
-			cur:  idle,
-			ev:   Event{Type: EventGateOut, Planned: Planned},
-			want: wantGateOut,
+			name:    "planned gate out is rejected",
+			cur:     idle,
+			ev:      Event{Type: EventGateOut, Planned: Planned},
+			wantErr: true,
+		},
+		{
+			name:    "planned gate in is rejected",
+			cur:     idle,
+			ev:      Event{Type: EventGateIn, Planned: Planned, Payload: marshalPayload(t, GateInPayload{FacilityID: 20, LoadStatus: "empty"})},
+			wantErr: true,
 		},
 		{
 			name: "gate out without facility keeps last facility",
@@ -612,21 +634,31 @@ func TestReduceTransitions(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "lease returned sets facility load and awaiting survey",
-			cur:  inTransitAssigned,
-			ev:   testEvent(t, EventLeaseReturned, LeaseReturnedPayload{LeaseID: 3, FacilityID: 20, LoadStatus: "empty"}),
-			want: wantLeaseReturned,
+			name:  "lease returned sets facility load and awaiting survey",
+			cur:   inTransitAssigned,
+			ev:    testEvent(t, EventLeaseReturned, LeaseReturnedPayload{LeaseID: 3, FacilityID: 20, LoadStatus: "empty"}),
+			flags: Flags{HasActiveLease: true},
+			want:  wantLeaseReturned,
+		},
+		{
+			name:    "lease returned rejects when lease is not active",
+			cur:     inTransitAssigned,
+			ev:      testEvent(t, EventLeaseReturned, LeaseReturnedPayload{LeaseID: 3, FacilityID: 20, LoadStatus: "empty"}),
+			flags:   Flags{},
+			wantErr: true,
 		},
 		{
 			name:    "lease returned rejects non-positive facility",
 			cur:     idle,
 			ev:      testEvent(t, EventLeaseReturned, LeaseReturnedPayload{LeaseID: 3, FacilityID: 0, LoadStatus: "empty"}),
+			flags:   Flags{HasActiveLease: true},
 			wantErr: true,
 		},
 		{
 			name:    "lease returned rejects invalid load status",
 			cur:     idle,
 			ev:      testEvent(t, EventLeaseReturned, LeaseReturnedPayload{LeaseID: 3, FacilityID: 20, LoadStatus: "half"}),
+			flags:   Flags{HasActiveLease: true},
 			wantErr: true,
 		},
 		{
@@ -666,9 +698,76 @@ func TestReduceTransitions(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "lease issued rejects active lease",
+			cur:     baseAxisState(),
+			ev:      testEvent(t, EventLeaseIssued, LeaseIssuedPayload{LeaseID: 7}),
+			flags:   Flags{HasActiveLease: true},
+			wantErr: true,
+		},
+		{
+			name:    "lease issued rejects active repair flag",
+			cur:     baseAxisState(),
+			ev:      testEvent(t, EventLeaseIssued, LeaseIssuedPayload{LeaseID: 7}),
+			flags:   Flags{HasActiveRepair: true},
+			wantErr: true,
+		},
+		{
+			name:    "lease issued rejects awaiting survey flag",
+			cur:     baseAxisState(),
+			ev:      testEvent(t, EventLeaseIssued, LeaseIssuedPayload{LeaseID: 7}),
+			flags:   Flags{AwaitingSurvey: true},
+			wantErr: true,
+		},
+		{
+			name:    "lease issued rejects damaged tech condition",
+			cur:     damaged,
+			ev:      testEvent(t, EventLeaseIssued, LeaseIssuedPayload{LeaseID: 7}),
+			flags:   Flags{},
+			wantErr: true,
+		},
+		{
+			name:    "lease issued rejects in_repair tech condition",
+			cur:     inRepair,
+			ev:      testEvent(t, EventLeaseIssued, LeaseIssuedPayload{LeaseID: 7}),
+			flags:   Flags{},
+			wantErr: true,
+		},
+		{
+			name:    "lease issued rejects awaiting_survey tech condition",
+			cur:     awaiting,
+			ev:      testEvent(t, EventLeaseIssued, LeaseIssuedPayload{LeaseID: 7}),
+			flags:   Flags{},
+			wantErr: true,
+		},
+		{
+			name:    "lease issued rejects active trip",
+			cur:     assigned,
+			ev:      testEvent(t, EventLeaseIssued, LeaseIssuedPayload{LeaseID: 7}),
+			flags:   Flags{},
+			wantErr: true,
+		},
+		{
+			name: "lease issued allows unknown tech and none trip",
+			cur: AxisState{
+				LocationMode:  "unknown",
+				LoadStatus:    "unknown",
+				TripStatus:    "none",
+				TechCondition: "unknown",
+			},
+			ev:    testEvent(t, EventLeaseIssued, LeaseIssuedPayload{LeaseID: 7}),
+			flags: Flags{},
+			want: AxisState{
+				LocationMode:  "unknown",
+				LoadStatus:    "unknown",
+				TripStatus:    "none",
+				TechCondition: "unknown",
+			},
+		},
+		{
 			name:    "lease returned rejects non-positive lease id",
 			cur:     idle,
 			ev:      testEvent(t, EventLeaseReturned, LeaseReturnedPayload{LeaseID: 0, FacilityID: 20, LoadStatus: "empty"}),
+			flags:   Flags{HasActiveLease: true},
 			wantErr: true,
 		},
 		{
@@ -951,6 +1050,7 @@ func TestReduceTripReleaseRejectsForeignTrip(t *testing.T) {
 	cur.TripNumber = before.TripNumber
 
 	ev := testEvent(t, EventTripReleased, TripReleasedPayload{TripNumber: " T-2 "})
+	ev.Reason = "completed"
 	got, err := Reduce(cur, ev, Flags{})
 	assertTransitionError(t, err)
 	assertAxisState(t, got, AxisState{})
@@ -1040,6 +1140,7 @@ func TestReducePureAndNoPointerAliasing(t *testing.T) {
 	}
 
 	ev := testEvent(t, EventTripReleased, TripReleasedPayload{TripNumber: "T-1"})
+	ev.Reason = "completed"
 	payloadBefore := append(json.RawMessage(nil), ev.Payload...)
 	got, err := Reduce(cur, ev, Flags{})
 	if err != nil {
@@ -1060,19 +1161,28 @@ func TestReducePureAndNoPointerAliasing(t *testing.T) {
 		t.Errorf("mutating result changed input state")
 	}
 
+	leaseCur := AxisState{
+		LocationMode:   "at_facility",
+		FacilityID:     int64Ptr(10),
+		LastFacilityID: int64Ptr(10),
+		LoadStatus:     "full",
+		TripStatus:     "none",
+		TripNumber:     "",
+		TechCondition:  "ok",
+	}
 	leasedEvent := testEvent(t, EventLeaseIssued, LeaseIssuedPayload{LeaseID: 7})
-	leasedState, err := Reduce(cur, leasedEvent, Flags{})
+	leasedState, err := Reduce(leaseCur, leasedEvent, Flags{})
 	if err != nil {
 		t.Fatalf("Reduce lease issued returned unexpected error: %v", err)
 	}
-	if leasedState.FacilityID == cur.FacilityID || leasedState.LastFacilityID == cur.LastFacilityID {
+	if leasedState.FacilityID == leaseCur.FacilityID || leasedState.LastFacilityID == leaseCur.LastFacilityID {
 		t.Errorf("lease issued result aliases input pointers")
 	}
-	if leasedState.LocationMode != cur.LocationMode || leasedState.LoadStatus != cur.LoadStatus ||
-		leasedState.TripStatus != cur.TripStatus || leasedState.TripNumber != cur.TripNumber ||
-		leasedState.TechCondition != cur.TechCondition ||
-		*leasedState.FacilityID != *cur.FacilityID || *leasedState.LastFacilityID != *cur.LastFacilityID {
-		t.Errorf("lease issued changed state: got %+v, cur %+v", leasedState, cur)
+	if leasedState.LocationMode != leaseCur.LocationMode || leasedState.LoadStatus != leaseCur.LoadStatus ||
+		leasedState.TripStatus != leaseCur.TripStatus || leasedState.TripNumber != leaseCur.TripNumber ||
+		leasedState.TechCondition != leaseCur.TechCondition ||
+		*leasedState.FacilityID != *leaseCur.FacilityID || *leasedState.LastFacilityID != *leaseCur.LastFacilityID {
+		t.Errorf("lease issued changed state: got %+v, cur %+v", leasedState, leaseCur)
 	}
 
 	first, err := Reduce(cur, testEvent(t, EventGateOut, nil), Flags{})
@@ -1089,4 +1199,167 @@ func TestReducePureAndNoPointerAliasing(t *testing.T) {
 	if first.LastFacilityID == cur.FacilityID {
 		t.Errorf("gate out last facility aliases input facility pointer")
 	}
+}
+
+func TestReduceTripReleaseRequiresReason(t *testing.T) {
+	assigned := baseAxisState()
+	assigned.TripStatus = "active"
+	assigned.TripNumber = "T-1"
+	want := baseAxisState()
+
+	tests := []struct {
+		name    string
+		reason  string
+		wantErr bool
+	}{
+		{name: "positive reason", reason: "cancelled", wantErr: false},
+		{name: "missing reason", reason: "", wantErr: true},
+		{name: "whitespace reason", reason: " \t\n ", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := testEvent(t, EventTripReleased, TripReleasedPayload{TripNumber: "T-1"})
+			ev.Reason = tc.reason
+			got, err := Reduce(assigned, ev, Flags{})
+			if tc.wantErr {
+				transition := assertTransitionError(t, err)
+				if transition.Reason != "trip release reason is required" {
+					t.Errorf("ErrTransition.Reason = %q, want trip release reason is required", transition.Reason)
+				}
+				assertAxisState(t, got, AxisState{})
+				return
+			}
+			if err != nil {
+				t.Fatalf("Reduce returned unexpected error: %v", err)
+			}
+			assertAxisState(t, got, want)
+		})
+	}
+}
+
+func TestReduceGateEventsRequireActual(t *testing.T) {
+	idle := baseAxisState()
+	inTransit := AxisState{
+		LocationMode:   "in_transit",
+		FacilityID:     nil,
+		LastFacilityID: int64Ptr(10),
+		LoadStatus:     "empty",
+		TripStatus:     "none",
+		TripNumber:     "",
+		TechCondition:  "ok",
+	}
+
+	plannedIn := Event{
+		Type:    EventGateIn,
+		Planned: Planned,
+		Payload: marshalPayload(t, GateInPayload{FacilityID: 20, LoadStatus: "empty"}),
+	}
+	got, err := Reduce(inTransit, plannedIn, Flags{})
+	if transition := assertTransitionError(t, err); transition.Reason != "gate_in requires actual" {
+		t.Errorf("ErrTransition.Reason = %q, want gate_in requires actual", transition.Reason)
+	}
+	assertAxisState(t, got, AxisState{})
+
+	plannedOut := Event{Type: EventGateOut, Planned: Planned}
+	got, err = Reduce(idle, plannedOut, Flags{})
+	if transition := assertTransitionError(t, err); transition.Reason != "gate_out requires actual" {
+		t.Errorf("ErrTransition.Reason = %q, want gate_out requires actual", transition.Reason)
+	}
+	assertAxisState(t, got, AxisState{})
+
+	actualIn := Event{
+		Type:    EventGateIn,
+		Planned: Actual,
+		Payload: marshalPayload(t, GateInPayload{FacilityID: 20, LoadStatus: "empty"}),
+	}
+	got, err = Reduce(inTransit, actualIn, Flags{})
+	if err != nil {
+		t.Fatalf("actual gate_in returned unexpected error: %v", err)
+	}
+	wantIn := idle
+	wantIn.FacilityID = int64Ptr(20)
+	wantIn.LastFacilityID = int64Ptr(20)
+	wantIn.LoadStatus = "empty"
+	assertAxisState(t, got, wantIn)
+
+	actualOut := Event{Type: EventGateOut, Planned: Actual}
+	got, err = Reduce(idle, actualOut, Flags{})
+	if err != nil {
+		t.Fatalf("actual gate_out returned unexpected error: %v", err)
+	}
+	wantOut := idle
+	wantOut.LocationMode = "in_transit"
+	wantOut.FacilityID = nil
+	wantOut.LastFacilityID = int64Ptr(10)
+	assertAxisState(t, got, wantOut)
+}
+
+func TestReduceLeaseIssuedRejectionReasons(t *testing.T) {
+	idle := baseAxisState()
+	assigned := baseAxisState()
+	assigned.TripStatus = "active"
+	assigned.TripNumber = "T-1"
+	damaged := baseAxisState()
+	damaged.TechCondition = "damaged"
+	inRepair := baseAxisState()
+	inRepair.TechCondition = "in_repair"
+	awaiting := baseAxisState()
+	awaiting.TechCondition = "awaiting_survey"
+
+	tests := []struct {
+		name   string
+		cur    AxisState
+		flags  Flags
+		reason string
+	}{
+		{name: "active lease", cur: idle, flags: Flags{HasActiveLease: true}, reason: "lease is already active"},
+		{name: "active repair flag", cur: idle, flags: Flags{HasActiveRepair: true}, reason: "lease forbidden during active repair"},
+		{name: "awaiting survey flag", cur: idle, flags: Flags{AwaitingSurvey: true}, reason: "lease forbidden while awaiting survey"},
+		{name: "damaged tech", cur: damaged, reason: "lease forbidden by tech condition"},
+		{name: "in_repair tech", cur: inRepair, reason: "lease forbidden by tech condition"},
+		{name: "awaiting_survey tech", cur: awaiting, reason: "lease forbidden by tech condition"},
+		{name: "active trip", cur: assigned, reason: "lease forbidden during active trip"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := testEvent(t, EventLeaseIssued, LeaseIssuedPayload{LeaseID: 7})
+			got, err := Reduce(tc.cur, ev, tc.flags)
+			transition := assertTransitionError(t, err)
+			if transition.Reason != tc.reason {
+				t.Errorf("ErrTransition.Reason = %q, want %q", transition.Reason, tc.reason)
+			}
+			assertAxisState(t, got, AxisState{})
+		})
+	}
+}
+
+func TestReduceLeaseReturnedRequiresActiveLease(t *testing.T) {
+	cur := AxisState{
+		LocationMode:   "in_transit",
+		FacilityID:     nil,
+		LastFacilityID: int64Ptr(10),
+		LoadStatus:     "full",
+		TripStatus:     "active",
+		TripNumber:     "T-1",
+		TechCondition:  "ok",
+	}
+	ev := testEvent(t, EventLeaseReturned, LeaseReturnedPayload{LeaseID: 3, FacilityID: 20, LoadStatus: "empty"})
+	got, err := Reduce(cur, ev, Flags{})
+	transition := assertTransitionError(t, err)
+	if transition.Reason != "lease is not active" {
+		t.Errorf("ErrTransition.Reason = %q, want lease is not active", transition.Reason)
+	}
+	assertAxisState(t, got, AxisState{})
+
+	got, err = Reduce(cur, ev, Flags{HasActiveLease: true})
+	if err != nil {
+		t.Fatalf("lease returned with active lease returned unexpected error: %v", err)
+	}
+	want := cur
+	want.LocationMode = "at_facility"
+	want.FacilityID = int64Ptr(20)
+	want.LastFacilityID = int64Ptr(20)
+	want.LoadStatus = "empty"
+	want.TechCondition = "awaiting_survey"
+	assertAxisState(t, got, want)
 }

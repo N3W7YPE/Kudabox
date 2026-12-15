@@ -18,8 +18,13 @@ const (
 // и принадлежности текущей площадки оператору.
 //
 // Приоритет корзин: on_review > in_repair > in_use > idle > unavailable.
-// Неизвестные или противоречивые оси и pending-ревью попадают в on_review.
-// onOperatorSite определяет только доступность корзины idle.
+// on_review - pending/rejected-ревью, конфликт осей, противоречивые или
+// невалидные значения осей (например, at_facility без facility_id, активный
+// рейс без trip_number или недопустимый enum). Неизвестное, но согласованное и
+// неполное состояние (unknown location/load/condition) не является конфликтом:
+// оно проходит по приоритету и при отсутствии in_repair/in_use становится
+// unavailable. onOperatorSite определяет только доступность корзины idle и
+// должен вычисляться по тому же снапшоту facilities, что и состояние, в T9/T12.
 func Classify(state AxisState, flags Flags, hasPendingReview, onOperatorSite bool) Bucket {
 	location := effectiveLocationMode(state.LocationMode)
 	load := effectiveLoadStatus(state.LoadStatus)
@@ -52,9 +57,6 @@ func Classify(state AxisState, flags Flags, hasPendingReview, onOperatorSite boo
 func hasAxisConflict(state AxisState, location, load, trip, tech string) bool {
 	if !isValidLocationMode(location) || !isValidLoadStatus(load) ||
 		!isValidTripStatus(trip) || !isValidTechCondition(tech) {
-		return true
-	}
-	if location == locationUnknown || load == loadUnknown || tech == techUnknown {
 		return true
 	}
 	if location == locationAtFacility {

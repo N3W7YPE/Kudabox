@@ -42,7 +42,7 @@ func TestClassifyFleetMatrix(t *testing.T) {
 		{
 			name:  "fresh imported unknown axes",
 			state: AxisState{},
-			want:  BucketOnReview,
+			want:  BucketUnavailable,
 		},
 		{
 			name:  "active repair on contractor site",
@@ -102,11 +102,11 @@ func TestClassifyFleetMatrix(t *testing.T) {
 		t.Errorf("bucket sum = %d, want fleet size %d", sum, len(matrix))
 	}
 	wantCounts := map[Bucket]int{
-		BucketOnReview:    2,
+		BucketOnReview:    1,
 		BucketInRepair:    1,
 		BucketInUse:       3,
 		BucketIdle:        1,
-		BucketUnavailable: 2,
+		BucketUnavailable: 3,
 	}
 	if !reflect.DeepEqual(counts, wantCounts) {
 		t.Errorf("bucket counts = %v, want %v", counts, wantCounts)
@@ -276,12 +276,12 @@ func TestClassifyConflictsAndUnknownAxes(t *testing.T) {
 		{
 			name:  "zero axis state",
 			state: AxisState{},
-			want:  BucketOnReview,
+			want:  BucketUnavailable,
 		},
 		{
 			name:  "location unknown",
 			state: clsState("unknown", nil, int64Ptr(1), "full", "none", "", "ok"),
-			want:  BucketOnReview,
+			want:  BucketUnavailable,
 		},
 		{
 			name:  "location invalid enum",
@@ -291,12 +291,12 @@ func TestClassifyConflictsAndUnknownAxes(t *testing.T) {
 		{
 			name:  "empty location means unknown",
 			state: clsState("", nil, int64Ptr(1), "full", "none", "", "ok"),
-			want:  BucketOnReview,
+			want:  BucketUnavailable,
 		},
 		{
 			name:  "load unknown",
 			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "unknown", "none", "", "ok"),
-			want:  BucketOnReview,
+			want:  BucketUnavailable,
 		},
 		{
 			name:  "load invalid enum",
@@ -306,12 +306,12 @@ func TestClassifyConflictsAndUnknownAxes(t *testing.T) {
 		{
 			name:  "empty load means unknown",
 			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "", "none", "", "ok"),
-			want:  BucketOnReview,
+			want:  BucketUnavailable,
 		},
 		{
 			name:  "tech unknown",
 			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "unknown"),
-			want:  BucketOnReview,
+			want:  BucketUnavailable,
 		},
 		{
 			name:  "tech invalid enum",
@@ -321,7 +321,7 @@ func TestClassifyConflictsAndUnknownAxes(t *testing.T) {
 		{
 			name:  "empty tech means unknown",
 			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", ""),
-			want:  BucketOnReview,
+			want:  BucketUnavailable,
 		},
 		{
 			name:  "at_facility without facility",
@@ -359,10 +359,10 @@ func TestClassifyConflictsAndUnknownAxes(t *testing.T) {
 			want:  BucketOnReview,
 		},
 		{
-			name:  "unknown load beats active lease",
+			name:  "unknown load with active lease is in use",
 			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "unknown", "none", "", "ok"),
 			flags: Flags{HasActiveLease: true},
-			want:  BucketOnReview,
+			want:  BucketInUse,
 		},
 		{
 			name:  "invalid trip status beats active lease",
@@ -392,6 +392,91 @@ func TestClassifyConflictsAndUnknownAxes(t *testing.T) {
 			got := Classify(tc.state, tc.flags, tc.pending, false)
 			if got != tc.want {
 				t.Errorf("Classify(%+v, %+v, %v, false) = %q, want %q", tc.state, tc.flags, tc.pending, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifyUnknownAxesUnifiedRule(t *testing.T) {
+	tests := []struct {
+		name           string
+		state          AxisState
+		flags          Flags
+		pending        bool
+		onOperatorSite bool
+		want           Bucket
+	}{
+		{
+			name:  "pure unknown location",
+			state: clsState("unknown", nil, nil, "full", "none", "", "ok"),
+			want:  BucketUnavailable,
+		},
+		{
+			name:  "pure unknown load",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "unknown", "none", "", "ok"),
+			want:  BucketUnavailable,
+		},
+		{
+			name:  "pure unknown tech",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "unknown"),
+			want:  BucketUnavailable,
+		},
+		{
+			name:  "all unknown axes",
+			state: AxisState{},
+			want:  BucketUnavailable,
+		},
+		{
+			name:  "unknown axes with active lease",
+			state: AxisState{},
+			flags: Flags{HasActiveLease: true},
+			want:  BucketInUse,
+		},
+		{
+			name:  "unknown axes with active trip",
+			state: clsState("unknown", nil, nil, "unknown", "active", "T-1", "unknown"),
+			want:  BucketInUse,
+		},
+		{
+			name:  "unknown tech with active repair flag",
+			state: clsState("unknown", nil, nil, "unknown", "none", "", "unknown"),
+			flags: Flags{HasActiveRepair: true},
+			want:  BucketInRepair,
+		},
+		{
+			name:  "contradictory at_facility without facility",
+			state: clsState("at_facility", nil, int64Ptr(1), "unknown", "none", "", "unknown"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "contradictory active trip without number",
+			state: clsState("unknown", nil, nil, "unknown", "active", "", "unknown"),
+			want:  BucketOnReview,
+		},
+		{
+			name:    "pending review still wins over unknown axes",
+			state:   AxisState{},
+			pending: true,
+			want:    BucketOnReview,
+		},
+		{
+			name:           "operator idle unaffected",
+			state:          fleetIdleState(),
+			onOperatorSite: true,
+			want:           BucketIdle,
+		},
+		{
+			name:           "contractor idle unavailable",
+			state:          fleetIdleState(),
+			onOperatorSite: false,
+			want:           BucketUnavailable,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Classify(tc.state, tc.flags, tc.pending, tc.onOperatorSite)
+			if got != tc.want {
+				t.Errorf("Classify(%+v, %+v, %v, %v) = %q, want %q", tc.state, tc.flags, tc.pending, tc.onOperatorSite, got, tc.want)
 			}
 		})
 	}

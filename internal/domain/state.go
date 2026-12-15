@@ -67,6 +67,20 @@ func (e ErrTransition) Error() string {
 // event.Payload и не сохраняет ссылки на входные указатели. Все ошибки
 // перехода, неизвестный тип события и некорректный payload возвращаются как
 // ErrTransition; при ошибке возвращается нулевой AxisState.
+//
+// planned_or_actual: GATE_IN и GATE_OUT меняют фактическое место контейнера и
+// принимаются только как Actual (Planned отклоняется); T8 формирует
+// строки gate-событий как actual, а T9 обязан отправлять actual для
+// gate-событий. События назначения/снятия рейса принимают и planned, и actual
+// (T5/T8 используют оба вида: план и факт).
+//
+// Флаги flags и состояние cur описывают состояние до применения команды.
+// Точное сопоставление активной аренды по lease_id и атомарность транзакции
+// «аренда + событие» обеспечивают gateway/T10; reducer и replay обязаны
+// отклонять невозможные предкоманды (например, возврат или выдачу аренды при
+// несовместимых флагах/осях). T10 не должен учитывать строку аренды,
+// создаваемую этой же командой, при вычислении предкомандных flags; T5
+// передаёт предкомандные flags.
 func Reduce(cur AxisState, ev Event, flags Flags) (AxisState, error) {
 	if ev.Planned != Planned && ev.Planned != Actual {
 		return AxisState{}, ErrTransition{Reason: "invalid planned_or_actual"}
@@ -75,18 +89,15 @@ func Reduce(cur AxisState, ev Event, flags Flags) (AxisState, error) {
 	case EventGateIn:
 		return reduceGateIn(cur, ev, flags)
 	case EventGateOut:
-		if err := validateOptionalObjectPayload(ev.Payload); err != nil {
-			return AxisState{}, err
-		}
-		return reduceGateOut(cur), nil
+		return reduceGateOut(cur, ev)
 	case EventTripAssigned:
 		return reduceTripAssigned(cur, ev, flags)
 	case EventTripReleased:
 		return reduceTripReleased(cur, ev)
 	case EventLeaseIssued:
-		return reduceLeaseIssued(cur, ev)
+		return reduceLeaseIssued(cur, ev, flags)
 	case EventLeaseReturned:
-		return reduceLeaseReturned(cur, ev)
+		return reduceLeaseReturned(cur, ev, flags)
 	case EventSurveyCompleted:
 		return reduceSurveyCompleted(cur, ev)
 	case EventRepairDispatched:
@@ -103,6 +114,9 @@ func Reduce(cur AxisState, ev Event, flags Flags) (AxisState, error) {
 }
 
 func reduceGateIn(cur AxisState, ev Event, flags Flags) (AxisState, error) {
+	if ev.Planned == Planned {
+		return AxisState{}, ErrTransition{Reason: "gate_in requires actual"}
+	}
 	var payload GateInPayload
 	if err := decodeEventPayload(ev.Payload, &payload); err != nil {
 		return AxisState{}, err
@@ -123,7 +137,13 @@ func reduceGateIn(cur AxisState, ev Event, flags Flags) (AxisState, error) {
 	return next, nil
 }
 
-func reduceGateOut(cur AxisState) AxisState {
+func reduceGateOut(cur AxisState, ev Event) (AxisState, error) {
+	if ev.Planned == Planned {
+		return AxisState{}, ErrTransition{Reason: "gate_out requires actual"}
+	}
+	if err := validateOptionalObjectPayload(ev.Payload); err != nil {
+		return AxisState{}, err
+	}
 	next := cloneAxisState(cur)
 	next.LocationMode = locationInTransit
 	if cur.FacilityID != nil {
@@ -132,7 +152,7 @@ func reduceGateOut(cur AxisState) AxisState {
 		next.LastFacilityID = cloneInt64Ptr(cur.LastFacilityID)
 	}
 	next.FacilityID = nil
-	return next
+	return next, nil
 }
 
 func reduceTripAssigned(cur AxisState, ev Event, flags Flags) (AxisState, error) {
@@ -173,10 +193,19 @@ func reduceTripAssigned(cur AxisState, ev Event, flags Flags) (AxisState, error)
 	return next, nil
 }
 
+// reduceTripReleased снимает активное назначение на перевозку.
+//
+// Причина снятия (ev.Reason) обязательна и не может быть пустой или состоять
+// из пробелов. Контракт интеграции: T5 сохраняет причину в Event.Reason, T8
+// требует непустую причину в строке TRIP_RELEASED, T9-формы обязаны требовать
+// непустую причину перед отправкой события.
 func reduceTripReleased(cur AxisState, ev Event) (AxisState, error) {
 	var payload TripReleasedPayload
 	if err := decodeEventPayload(ev.Payload, &payload); err != nil {
 		return AxisState{}, err
+	}
+	if strings.TrimSpace(ev.Reason) == "" {
+		return AxisState{}, ErrTransition{Reason: "trip release reason is required"}
 	}
 	tripNumber := strings.TrimSpace(payload.TripNumber)
 	if tripNumber == "" {
@@ -194,7 +223,14 @@ func reduceTripReleased(cur AxisState, ev Event) (AxisState, error) {
 	return next, nil
 }
 
-func reduceLeaseIssued(cur AxisState, ev Event) (AxisState, error) {
+// reduceLeaseIssued проверяет выдачу аренды по предкомандным флагам и осям.
+//
+// Оси состояния аренда не меняет. Точное сопоставление активной аренды по
+// lease_id и атомарность транзакции «аренда + событие» относятся к
+// gateway/T10; reducer и replay отклоняют невозможные предкомандные состояния.
+// T10 не должен учитывать строку аренды, создаваемую этой же командой, при
+// вычислении предкомандных flags; T5 передаёт предкомандные flags.
+func reduceLeaseIssued(cur AxisState, ev Event, flags Flags) (AxisState, error) {
 	var payload LeaseIssuedPayload
 	if err := decodeEventPayload(ev.Payload, &payload); err != nil {
 		return AxisState{}, err
@@ -205,10 +241,42 @@ func reduceLeaseIssued(cur AxisState, ev Event) (AxisState, error) {
 	if err := validateLeaseTerms(payload.Terms); err != nil {
 		return AxisState{}, err
 	}
+	if flags.HasActiveLease {
+		return AxisState{}, ErrTransition{Reason: "lease is already active"}
+	}
+	if flags.HasActiveRepair {
+		return AxisState{}, ErrTransition{Reason: "lease forbidden during active repair"}
+	}
+	if flags.AwaitingSurvey {
+		return AxisState{}, ErrTransition{Reason: "lease forbidden while awaiting survey"}
+	}
+	tech := effectiveTechCondition(cur.TechCondition)
+	switch tech {
+	case techUnknown, techOK:
+	case techDamaged, techInRepair, techAwaitingSurvey:
+		return AxisState{}, ErrTransition{Reason: "lease forbidden by tech condition"}
+	default:
+		return AxisState{}, ErrTransition{Reason: "invalid current tech condition"}
+	}
+	tripStatus := effectiveTripStatus(cur.TripStatus)
+	if tripStatus != tripNone {
+		if tripStatus == tripActive {
+			return AxisState{}, ErrTransition{Reason: "lease forbidden during active trip"}
+		}
+		return AxisState{}, ErrTransition{Reason: "invalid current trip status"}
+	}
 	return cloneAxisState(cur), nil
 }
 
-func reduceLeaseReturned(cur AxisState, ev Event) (AxisState, error) {
+// reduceLeaseReturned закрывает аренду и переводит контейнер в awaiting_survey.
+//
+// Возврат допустим только при активной предкомандной аренде (flags.HasActiveLease).
+// Точное сопоставление активной аренды по lease_id и атомарность транзакции
+// «аренда + событие + начисление» относятся к gateway/T10; reducer и replay
+// отклоняют невозможные предкомандные состояния. T10 не должен учитывать
+// строку аренды, создаваемую этой же командой, при вычислении предкомандных
+// flags; T5 передаёт предкомандные flags.
+func reduceLeaseReturned(cur AxisState, ev Event, flags Flags) (AxisState, error) {
 	var payload LeaseReturnedPayload
 	if err := decodeEventPayload(ev.Payload, &payload); err != nil {
 		return AxisState{}, err
@@ -221,6 +289,9 @@ func reduceLeaseReturned(cur AxisState, ev Event) (AxisState, error) {
 	}
 	if !isValidLoadStatus(payload.LoadStatus) {
 		return AxisState{}, ErrTransition{Reason: "invalid load_status"}
+	}
+	if !flags.HasActiveLease {
+		return AxisState{}, ErrTransition{Reason: "lease is not active"}
 	}
 	next := cloneAxisState(cur)
 	next.LocationMode = locationAtFacility
