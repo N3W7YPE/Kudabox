@@ -847,7 +847,7 @@ FROM container_events WHERE container_id = $1 AND event_type = 'CORRECTION'`, ci
 		t.Fatalf("query correction event: %v", err)
 	}
 	if corrSeq != 2 || corrType != "CORRECTION" || corrSource != "form" ||
-		corrRef != fmt.Sprintf("review:%d", review1) || corrExternal != "" || corrReason != reason {
+		corrRef != fmt.Sprintf("review:%d", review1) || corrExternal != fmt.Sprintf("review:%d", review1) || corrReason != reason {
 		t.Fatalf("correction event = seq=%d type=%q source=%q ref=%q ext=%q reason=%q",
 			corrSeq, corrType, corrSource, corrRef, corrExternal, corrReason)
 	}
@@ -982,7 +982,7 @@ func TestConfirmEventsAuthorizationAndBatchValidation(t *testing.T) {
 			t.Fatalf("StageEvents(sha=%q) error = %v, want ErrInvalidFileHash", sha, err)
 		}
 	}
-	for _, producer := range []string{"", "   "} {
+	for _, producer := range []string{"", "   ", "bad:producer", ":leading", "-leading", "has space", strings.Repeat("a", 65)} {
 		if _, err := env.events.StageEvents(ctx, "producer.xlsx", hash, producer, rows, env.dispatcherID); !errors.Is(err, ErrInvalidProducer) {
 			t.Fatalf("StageEvents(producer=%q) error = %v, want ErrInvalidProducer", producer, err)
 		}
@@ -1403,5 +1403,118 @@ WHERE id = $1`, ids[1]); err != nil {
 	}
 	if rowStatus != StatusInvalid {
 		t.Fatalf("tampered row stored status = %q, want invalid", rowStatus)
+	}
+}
+
+func TestConfirmEventsAcceptReviewDateOnlyTodayAndCandidateGuard(t *testing.T) {
+	env := newEventsTestEnv(t)
+	ctx := context.Background()
+	cid := env.createContainer("CSQU3054383")
+	today := time.Now().UTC().Format("2006-01-02")
+	_, created := env.stageAndConfirm(ctx, "today-events.xlsx", DefaultEventsProducer, []eventTestRow{{
+		containerName: "CSQU3054383", eventType: "GATE_IN", planned: "actual",
+		factDate: today, facility: "Терминал Северный", load: "full", rowID: "today-1",
+	}})
+	if len(created) != 1 || created[0].Status != StatusCreated || created[0].EventID == nil {
+		t.Fatalf("created today outcome = %+v", created)
+	}
+	origEventID := *created[0].EventID
+	_, conflicts := env.stageAndConfirm(ctx, "today-conflict.xlsx", DefaultEventsProducer, []eventTestRow{{
+		containerName: "CSQU3054383", eventType: "GATE_IN", planned: "actual",
+		factDate: today, facility: "Терминал Южный", load: "empty", rowID: "today-1",
+	}})
+	if len(conflicts) != 1 || conflicts[0].Status != StatusConflict || conflicts[0].ReviewID == nil {
+		t.Fatalf("today conflict outcome = %+v", conflicts)
+	}
+	reviewID := *conflicts[0].ReviewID
+	correction := domain.CorrectionPayload{
+		TargetEventID: origEventID, LocationMode: "at_facility",
+		FacilityID: &env.facilitySouthID, LastFacilityID: &env.facilitySouthID,
+		LoadStatus: "empty", TripStatus: "none", TripNumber: "", TechCondition: "ok",
+	}
+	correctionBytes, err := json.Marshal(correction)
+	if err != nil {
+		t.Fatalf("marshal correction: %v", err)
+	}
+	if err := env.events.AcceptReview(ctx, reviewID, env.dispatcherID, "dispatcher", "confirmed today correction", correctionBytes); err != nil {
+		t.Fatalf("AcceptReview date-only today: %v", err)
+	}
+	var reviewStatus string
+	var acceptedEvent *int64
+	if err := env.pool.QueryRow(ctx, `SELECT status, accepted_event_id FROM event_reviews WHERE id = $1`, reviewID).Scan(&reviewStatus, &acceptedEvent); err != nil {
+		t.Fatalf("load accepted review: %v", err)
+	}
+	if reviewStatus != "accepted" || acceptedEvent == nil || *acceptedEvent <= 0 {
+		t.Fatalf("review = status %q accepted_event %v, want accepted", reviewStatus, acceptedEvent)
+	}
+	corrID := *acceptedEvent
+	var corrSeq int
+	var corrType, corrExternal, corrRef string
+	if err := env.pool.QueryRow(ctx, `
+SELECT append_seq, event_type, external_id, COALESCE(source_ref, '')
+FROM container_events WHERE id = $1`, corrID).Scan(&corrSeq, &corrType, &corrExternal, &corrRef); err != nil {
+		t.Fatalf("load correction event: %v", err)
+	}
+	wantReviewRef := fmt.Sprintf("review:%d", reviewID)
+	if corrSeq != 2 || corrType != "CORRECTION" || corrExternal != wantReviewRef || corrRef != wantReviewRef {
+		t.Fatalf("correction event = seq %d type %q external %q ref %q, want seq2 %q", corrSeq, corrType, corrExternal, corrRef, wantReviewRef)
+	}
+	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 2 {
+		t.Fatalf("events after accept = %d, want 2", n)
+	}
+	if n := env.countRows(`SELECT count(*) FROM event_reviews WHERE container_id = $1 AND status = 'pending'`, cid); n != 0 {
+		t.Fatalf("pending reviews after accept = %d, want 0", n)
+	}
+	if n := env.countRows(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid); n != 1 {
+		t.Fatalf("reviews after accept = %d, want 1", n)
+	}
+	afterAccept := eventsProjection{
+		LocationMode: "at_facility", FacilityID: &env.facilitySouthID, LastFacilityID: &env.facilitySouthID,
+		LocationEventID: &corrID, LoadStatus: "empty", LoadEventID: &corrID,
+		TripStatus: "none", TripNumber: "", TripEventID: &corrID,
+		TechCondition: "ok", Version: 2,
+	}
+	env.assertProjection(cid, afterAccept)
+	if err := env.events.AcceptReview(ctx, reviewID, env.dispatcherID, "dispatcher", "confirmed today correction", correctionBytes); err != nil {
+		t.Fatalf("repeat AcceptReview: %v", err)
+	}
+	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 2 {
+		t.Fatalf("events after repeat accept = %d, want 2", n)
+	}
+	if n := env.countRows(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid); n != 1 {
+		t.Fatalf("reviews after repeat accept = %d, want 1", n)
+	}
+	env.assertProjection(cid, afterAccept)
+	mismatch, err := env.store.RebuildAndCompare(ctx, cid)
+	if err != nil || mismatch {
+		t.Fatalf("RebuildAndCompare = %v, %v, want false, nil", mismatch, err)
+	}
+
+	candidateBytes, err := json.Marshal(map[string]any{"event_type": "LEASE_ISSUED", "container_id": cid})
+	if err != nil {
+		t.Fatalf("marshal financial candidate: %v", err)
+	}
+	var financialReviewID int64
+	if err := env.pool.QueryRow(ctx, `
+INSERT INTO event_reviews (container_id, candidate_payload, source, external_id, status)
+VALUES ($1, $2::jsonb, 'form', 'financial-candidate-1', 'pending')
+RETURNING id`, cid, string(candidateBytes)).Scan(&financialReviewID); err != nil {
+		t.Fatalf("insert financial review candidate: %v", err)
+	}
+	if err := env.events.AcceptReview(ctx, financialReviewID, env.dispatcherID, "dispatcher", "try approve financial", correctionBytes); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("AcceptReview financial candidate error = %v, want ErrForbidden", err)
+	}
+	if err := env.events.RejectReview(ctx, financialReviewID, env.dispatcherID, "dispatcher", "try reject financial"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("RejectReview financial candidate error = %v, want ErrForbidden", err)
+	}
+	if n := env.countRows(`SELECT count(*) FROM event_reviews WHERE id = $1 AND status = 'pending' AND accepted_event_id IS NULL`, financialReviewID); n != 1 {
+		t.Fatalf("financial review changed after forbidden decisions")
+	}
+	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 2 {
+		t.Fatalf("events after financial candidate rejection = %d, want 2", n)
+	}
+	env.assertProjection(cid, afterAccept)
+	if err := env.events.AcceptReview(ctx, 999999, env.dispatcherID, "dispatcher", "missing", correctionBytes); !errors.Is(err, containers.ErrNotFound) {
+		t.Fatalf("AcceptReview missing review error = %v, want containers.ErrNotFound", err)
 	}
 }

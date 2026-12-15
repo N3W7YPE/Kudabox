@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -39,8 +40,10 @@ var EventsHeader = []string{
 	"row_id",
 }
 
-// ErrInvalidProducer сообщает, что имя источника событий пустое.
+// ErrInvalidProducer сообщает, что имя источника событий недопустимо.
 var ErrInvalidProducer = errors.New("imports: invalid producer")
+
+var producerNamespacePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // EventRow описывает одну разобранную строку шаблона событий v1.
 type EventRow struct {
@@ -502,6 +505,9 @@ func (im *EventsImporter) StageEvents(ctx context.Context, fileName, fileSHA256,
 	if producer == "" {
 		return 0, fmt.Errorf("%w: producer is required", ErrInvalidProducer)
 	}
+	if !producerNamespacePattern.MatchString(producer) {
+		return 0, fmt.Errorf("%w: producer %q must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}", ErrInvalidProducer, producer)
+	}
 	hash, err := normalizeSHA256(fileSHA256)
 	if err != nil {
 		return 0, err
@@ -665,7 +671,7 @@ ORDER BY row_no, id`, batchID)
 	result := make([]StagedEventRow, 0)
 	for rows.Next() {
 		var (
-			id, rowNo                             int64
+			id                                    int64
 			rowNoInt                              int
 			sheetName, storedStatus, storedReason string
 			rawBytes                              []byte
@@ -676,8 +682,6 @@ ORDER BY row_no, id`, batchID)
 			&containerID, &eventID, &reviewID, &processed); err != nil {
 			return nil, fmt.Errorf("scan import row: %w", err)
 		}
-		rowNo = id
-		_ = rowNo
 		row, err := eventRowFromPayload(rawBytes)
 		if err != nil {
 			return nil, fmt.Errorf("decode import row %d payload: %w", rowNoInt, err)
@@ -1011,6 +1015,30 @@ FROM import_rows WHERE id = $1 AND batch_id = $2`, rowID, batchID).Scan(
 	}, true, nil
 }
 
+func operationalReviewCandidateType(eventType string) bool {
+	switch domain.EventType(eventType) {
+	case domain.EventGateIn, domain.EventGateOut, domain.EventTripAssigned, domain.EventTripReleased, domain.EventCorrection:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateReviewCandidateForDecision(ctx context.Context, q queryRower, reviewID, containerID int64) error {
+	var candidateType string
+	err := q.QueryRow(ctx, `SELECT COALESCE(candidate_payload->>'event_type', '') FROM event_reviews WHERE id = $1 AND container_id = $2`, reviewID, containerID).Scan(&candidateType)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: review %d", containers.ErrNotFound, reviewID)
+	}
+	if err != nil {
+		return fmt.Errorf("load review %d candidate: %w", reviewID, err)
+	}
+	if !operationalReviewCandidateType(candidateType) {
+		return fmt.Errorf("%w: review %d candidate event_type %q is not an operational event", ErrForbidden, reviewID, candidateType)
+	}
+	return nil
+}
+
 // AcceptReview принимает pending-запись event_reviews с явной операционной коррекцией.
 func (im *EventsImporter) AcceptReview(ctx context.Context, reviewID, reviewerID int64, actorRole, reason string, correctionPayload json.RawMessage) error {
 	return im.decideReview(ctx, reviewID, reviewerID, actorRole, true, reason, correctionPayload)
@@ -1032,15 +1060,22 @@ func (im *EventsImporter) decideReview(ctx context.Context, reviewID, reviewerID
 		return err
 	}
 	var containerID int64
-	err := im.pool.QueryRow(ctx, `SELECT container_id FROM event_reviews WHERE id = $1`, reviewID).Scan(&containerID)
+	var candidateType string
+	err := im.pool.QueryRow(ctx, `SELECT container_id, COALESCE(candidate_payload->>'event_type', '') FROM event_reviews WHERE id = $1`, reviewID).Scan(&containerID, &candidateType)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("%w: review %d", containers.ErrNotFound, reviewID)
 	}
 	if err != nil {
 		return fmt.Errorf("load review %d: %w", reviewID, err)
 	}
+	if !operationalReviewCandidateType(candidateType) {
+		return fmt.Errorf("%w: review %d candidate event_type %q is not an operational event", ErrForbidden, reviewID, candidateType)
+	}
 	err = im.gateway.WithCommand(ctx, containerID, containers.Actor{ID: reviewerID, Role: "dispatcher"}, func(tx *containers.Tx, locked containers.Container) error {
 		if err := requireActiveDispatcher(ctx, tx, reviewerID); err != nil {
+			return err
+		}
+		if err := validateReviewCandidateForDecision(ctx, tx, reviewID, containerID); err != nil {
 			return err
 		}
 		return im.store.ApplyAcceptedReview(ctx, tx, reviewID, reviewerID, accept, reason, correctionPayload)
