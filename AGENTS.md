@@ -4,7 +4,7 @@
 
 - For architecture or cross-role work, read [orchestrator.md](orchestrator.md) and the [system architecture](docs/architecture/architecture.md) before planning or delegating.
 - Use the [documentation index](docs/index.md) to find the accepted ADRs, domain rules, and the spec or plan for the authorized task. Follow the [operating model](docs/engineering/policy/OPERATING_MODEL.md). Check which review findings and research proposals were accepted before acting on them.
-- **Active workstream: none designated.** Before starting or resuming a substantial engineering stage, use the one workstream designated by the owner under `docs/workstreams/`. Record any owner-approved alternate path here and in [docs/index.md](docs/index.md). A spec or plan does not designate a workstream or authorize starting a task; completing a task does not authorize the next one.
+- **Active workstream: [Kudabox MVP](docs/workstreams/mvp.md).** Use it to recover the current task, prerequisites, and verification state. The owner's task assignment defines the authorized scope. Record any owner-approved change of workstream here and in [docs/index.md](docs/index.md).
 - Load applicable skills before acting. The orchestrator owns sequencing, delegation and integrated verification. Specialists work within their assigned scope. Agent communication is in English unless requested otherwise; the product UI is Russian.
 
 ## Development tools and data
