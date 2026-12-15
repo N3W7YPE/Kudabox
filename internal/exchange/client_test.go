@@ -1,0 +1,283 @@
+package exchange
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestValidateConfigFailClosed(t *testing.T) {
+	tests := []struct {
+		name    string
+		cfg     Config
+		wantErr bool
+	}{
+		{
+			name:    "live without settings fails closed",
+			cfg:     Config{Mode: ModeLive},
+			wantErr: true,
+		},
+		{
+			name: "live missing credentials fails closed",
+			cfg: Config{
+				Mode:          ModeLive,
+				LiveBaseURL:   "https://1cfresh.example/a/demo/odata/standard.odata",
+				LiveEntitySet: "Document_СчетНаОплатуПокупателю",
+			},
+			wantErr: true,
+		},
+		{
+			name: "live complete config passes",
+			cfg: Config{
+				Mode:          ModeLive,
+				LiveBaseURL:   "https://1cfresh.example/a/demo/odata/standard.odata",
+				LiveUsername:  "odata-svc",
+				LivePassword:  "synthetic-secret",
+				LiveEntitySet: "Document_Invoice",
+			},
+			wantErr: false,
+		},
+		{
+			name:    "mock without URL fails closed",
+			cfg:     Config{Mode: ModeMock},
+			wantErr: true,
+		},
+		{
+			name:    "mock with URL passes",
+			cfg:     Config{Mode: ModeMock, MockURL: "http://mock-1c:8081"},
+			wantErr: false,
+		},
+		{
+			name:    "unknown mode fails closed",
+			cfg:     Config{Mode: Mode("auto")},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateConfig(tc.cfg)
+			if tc.wantErr && !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("ValidateConfig() error = %v, want ErrInvalidConfig", err)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("ValidateConfig() unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestApplyObservationMonotonicAndPreservesFirstObserved(t *testing.T) {
+	t0 := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Minute)
+	t2 := t0.Add(2 * time.Minute)
+	t3 := t0.Add(3 * time.Minute)
+
+	rec := Record{
+		AccrualID:      1,
+		ExternalID:     "accrual-1",
+		Mode:           ModeMock,
+		CorrelationID:  "corr-1",
+		TransportState: TransportPending,
+		DocumentState:  DocumentUnknown,
+	}
+
+	rec = ApplyObservation(rec, Observation{
+		ObservedAt:     t0,
+		Source:         "mock1c",
+		TransportState: TransportAcceptedByTransport,
+		DocumentState:  DocumentPending,
+	})
+	if rec.TransportState != TransportAcceptedByTransport || rec.DocumentState != DocumentPending {
+		t.Fatalf("after send: %+v", rec)
+	}
+
+	rec = ApplyObservation(rec, Observation{
+		ObservedAt:     t1,
+		Source:         "mock1c",
+		TransportState: TransportDocumentKnown,
+		DocumentState:  DocumentIssued,
+		InvoiceNumber:  "DEMO-0001",
+		RefKey:         "mock-invoice-0001",
+	})
+	if rec.FirstObservedInvoiceNumber != "DEMO-0001" || rec.FirstObservedRefKey != "mock-invoice-0001" {
+		t.Fatalf("firstObserved not captured: %+v", rec)
+	}
+
+	// Stale out-of-order response must NOT regress transport or document state.
+	rec = ApplyObservation(rec, Observation{
+		ObservedAt:     t2,
+		Source:         "stale-poll",
+		TransportState: TransportRequestInProgress,
+		DocumentState:  DocumentPending,
+	})
+	if rec.TransportState != TransportDocumentKnown || rec.DocumentState != DocumentIssued {
+		t.Fatalf("stale response regressed state: %+v", rec)
+	}
+
+	// Invoice number change in 1C preserves firstObserved and appends history.
+	rec = ApplyObservation(rec, Observation{
+		ObservedAt:     t3,
+		Source:         "mock1c",
+		TransportState: TransportDocumentKnown,
+		DocumentState:  DocumentIssued,
+		InvoiceNumber:  "DEMO-0001-RENUMBERED",
+		RefKey:         "mock-invoice-0001",
+	})
+	if rec.FirstObservedInvoiceNumber != "DEMO-0001" {
+		t.Fatalf("firstObservedInvoiceNumber overwritten: %q", rec.FirstObservedInvoiceNumber)
+	}
+	if rec.CurrentInvoiceNumber != "DEMO-0001-RENUMBERED" {
+		t.Fatalf("currentInvoiceNumber = %q, want DEMO-0001-RENUMBERED", rec.CurrentInvoiceNumber)
+	}
+	foundChange := false
+	for _, h := range rec.History {
+		if h.Field == "invoiceNumber" && h.OldValue == "DEMO-0001" && h.NewValue == "DEMO-0001-RENUMBERED" {
+			foundChange = true
+		}
+	}
+	if !foundChange {
+		t.Fatalf("expected invoiceNumber change in history: %+v", rec.History)
+	}
+}
+
+func TestLiveAdapterNeverFallsBackAndRequiresReadBackForIssued(t *testing.T) {
+	var posted bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "odata-svc" || pass != "synthetic-secret" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/Document_Invoice":
+			// Preflight returns empty collection (no duplicate).
+			_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/Document_Invoice":
+			// CreateDraft returns 201 with Ref_Key; 2xx alone is NOT issued.
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(ODataDocument{
+				RefKey: "11111111-2222-3333-4444-555555555555",
+				Number: "",
+				Posted: false,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/Document_Invoice(guid'11111111-2222-3333-4444-555555555555')/Post()":
+			posted = true
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/Document_Invoice(guid'11111111-2222-3333-4444-555555555555')":
+			_ = json.NewEncoder(w).Encode(ODataDocument{
+				RefKey: "11111111-2222-3333-4444-555555555555",
+				Number: "0000-000042",
+				Posted: posted,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	adapter, err := NewLiveAdapter(Config{
+		Mode:          ModeLive,
+		LiveBaseURL:   srv.URL,
+		LiveUsername:  "odata-svc",
+		LivePassword:  "synthetic-secret",
+		LiveEntitySet: "Document_Invoice",
+		ExternalField: "KudaboxExternalId",
+	}, srv.Client())
+	if err != nil {
+		t.Fatalf("NewLiveAdapter: %v", err)
+	}
+
+	ctx := context.Background()
+	existing, err := adapter.PreflightByExternalID(ctx, "accrual-42")
+	if err != nil || existing != nil {
+		t.Fatalf("PreflightByExternalID = (%+v, %v), want (nil, nil)", existing, err)
+	}
+
+	doc, createObs, err := adapter.CreateDraft(ctx, map[string]any{"KudaboxExternalId": "accrual-42"})
+	if err != nil {
+		t.Fatalf("CreateDraft: %v", err)
+	}
+	if createObs.DocumentState == DocumentIssued {
+		t.Fatalf("CreateDraft 2xx must not be treated as issued before read-back: %+v", createObs)
+	}
+	if createObs.DocumentState != DocumentPending || createObs.TransportState != TransportAcceptedByTransport {
+		t.Fatalf("unexpected CreateDraft observation: %+v", createObs)
+	}
+
+	if err := adapter.Post(ctx, doc.RefKey); err != nil {
+		t.Fatalf("Post: %v", err)
+	}
+
+	readDoc, readObs, err := adapter.ReadByRefKey(ctx, doc.RefKey)
+	if err != nil {
+		t.Fatalf("ReadByRefKey: %v", err)
+	}
+	if !readDoc.Posted || readDoc.Number != "0000-000042" {
+		t.Fatalf("unexpected readDoc: %+v", readDoc)
+	}
+	if readObs.DocumentState != DocumentIssued || readObs.TransportState != TransportDocumentKnown {
+		t.Fatalf("unexpected ReadByRefKey observation: %+v", readObs)
+	}
+}
+
+func TestLiveAdapterFailureStaysInLiveHoldWithoutMockFallback(t *testing.T) {
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer failSrv.Close()
+
+	adapter, err := NewLiveAdapter(Config{
+		Mode:          ModeLive,
+		LiveBaseURL:   failSrv.URL,
+		LiveUsername:  "odata-svc",
+		LivePassword:  "synthetic-secret",
+		LiveEntitySet: "Document_Invoice",
+		ExternalField: "KudaboxExternalId",
+	}, failSrv.Client())
+	if err != nil {
+		t.Fatalf("NewLiveAdapter: %v", err)
+	}
+
+	_, obs, err := adapter.CreateDraft(context.Background(), map[string]any{"KudaboxExternalId": "accrual-99"})
+	if !errors.Is(err, ErrNeedsReconciliation) {
+		t.Fatalf("CreateDraft on 500 error = %v, want ErrNeedsReconciliation", err)
+	}
+	if obs.Source != "live-1c" || obs.TransportState != TransportNeedsReconciliation {
+		t.Fatalf("expected live hold observation, got %+v", obs)
+	}
+}
+
+func TestLiveAdapterPreflightAmbiguityHolds(t *testing.T) {
+	ambigSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"value": []ODataDocument{
+				{RefKey: "ref-1", Number: "0001", Posted: true},
+				{RefKey: "ref-2", Number: "0002", Posted: true},
+			},
+		})
+	}))
+	defer ambigSrv.Close()
+
+	adapter, err := NewLiveAdapter(Config{
+		Mode:          ModeLive,
+		LiveBaseURL:   ambigSrv.URL,
+		LiveUsername:  "odata-svc",
+		LivePassword:  "synthetic-secret",
+		LiveEntitySet: "Document_Invoice",
+		ExternalField: "KudaboxExternalId",
+	}, ambigSrv.Client())
+	if err != nil {
+		t.Fatalf("NewLiveAdapter: %v", err)
+	}
+
+	if _, err := adapter.PreflightByExternalID(context.Background(), "accrual-dup"); !errors.Is(err, ErrNeedsReconciliation) {
+		t.Fatalf("PreflightByExternalID ambiguous error = %v, want ErrNeedsReconciliation", err)
+	}
+}
