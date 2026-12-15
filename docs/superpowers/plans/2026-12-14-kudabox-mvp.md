@@ -51,7 +51,7 @@
 ### Task 1: Скелет сервиса, БД, режимы, docker-compose [T1a Данил: SQL; T1b Илья: запуск]
 
 **Files:**
-- Create: `go.mod`, `cmd/kudabox/main.go`, `internal/config/config.go`, `internal/db/db.go`, `internal/db/migrations/0001_schema.sql` (реальная начальная схема: users, sessions, facilities, containers, container_events, event_reviews, container_state, leases, accruals, exchange_records, surveys, photos, repair_jobs, import_batches, import_rows), `internal/db/migrations/0002_seed_users_facilities.sql` (4 пользователя demo + demo-площадки; БЕЗ контейнеров), `internal/web/server.go` (`/healthz`, `/readyz`), `internal/web/templates/layout.html`, `internal/web/static/htmx.min.js` (+ sha256 в `internal/web/static/htmx.sha256`), `docker-compose.yml` (app + postgres:16 + mock-1c, healthchecks, named volumes pgdata/photos/mockdata), `config.yaml`, `Dockerfile`, `.env.example`
+- Create: `go.mod`, `cmd/kudabox/main.go`, `internal/config/config.go`, `internal/db/db.go`, `internal/db/migrations/0001_schema.sql` (реальная начальная схема: users, sessions, facilities, containers, container_events, event_reviews, container_state, leases, accruals, exchange_records, surveys, photos, repair_jobs, import_batches, import_rows), `internal/db/migrations/0002_seed_users_facilities.sql` (4 пользователя demo + demo-площадки; БЕЗ контейнеров), `internal/web/server.go` (`/healthz`, `/readyz`), `internal/web/templates/layout.html`, `internal/web/static/htmx.min.js` (+ sha256 в `internal/web/static/htmx.sha256`), `docker-compose.yml` (сервисы `app` и `postgres` (образ БД `postgres:16`), healthchecks, named volumes `pgdata` и `photos`), `config.yaml`, `Dockerfile`, `.env.example`
 - Test: `internal/db/db_test.go`, `internal/config/config_test.go`
 
 **Interfaces:**
@@ -60,10 +60,27 @@
 
 T1a (Данил) создаёт `internal/db/migrations/0001_schema.sql` и `0002_seed_users_facilities.sql`. T1b (Илья) создаёт остальные файлы, включая конфигурацию, подключение БД, веб-обвязку, Compose и тесты. Части идут параллельно. Перед слиянием T1b Илья подключает миграции T1a и проверяет запуск с чистой базой.
 
-- [ ] **Step 1: failing tests** - config: `INTEGRATION_MODE=live` без LEGACY_1C_* -> ошибка старта; `mock` без MOCK1C_URL -> ошибка; `mock` валиден -> ok. db: testcontainers postgres; Connect+Migrate; `SELECT count(*) FROM goose_db_version >= 2`; `/readyz` при живом DB 200; при остановленном DB (закрыть pool) `/readyz` 503, `/healthz` 200.
+- [ ] **Проверка T1a до слияния:** Данил применяет SQL отдельной утилитой `goose` на пустой одноразовой PostgreSQL, в том числе до появления `go.mod`. Переменную `KUDABOX_T1A_TEST_DSN` задаём локально для этой базы. DSN передаём без пароля, а для аутентификации используем локальные настройки PostgreSQL. В отчёт записываем команды и результаты, значения DSN и учётные данные оставляем в локальном окружении.
+
+  ```bash
+  : "${KUDABOX_T1A_TEST_DSN:?Set the DSN for the disposable T1a database}"
+  export GOOSE_DRIVER=postgres GOOSE_DBSTRING="$KUDABOX_T1A_TEST_DSN"
+  goose -dir internal/db/migrations up &&
+    goose -dir internal/db/migrations status &&
+    psql -X -v ON_ERROR_STOP=1 -d "$KUDABOX_T1A_TEST_DSN" \
+      -c 'SELECT count(*) AS demo_users FROM users;' \
+      -c 'TABLE facilities;' \
+      -c 'SELECT count(*) AS registry_rows FROM containers;'
+  ```
+
+  Ожидаем обе применённые миграции (`0001_schema.sql`, `0002_seed_users_facilities.sql`), `demo_users = 4`, полный набор демо-площадок из `0002_seed_users_facilities.sql` и `registry_rows = 0`. Илья повторяет проверку и принимает изменение к слиянию. После слияния применённые файлы сохраняем неизменными, дальнейшие правки схемы и seed вносим новыми миграциями.
+
+**Проверки T1b.** Ранний Compose запускает только `app` и `postgres`. В окружении приложения задаём `INTEGRATION_MODE=mock` и синтаксически корректный синтетический `MOCK1C_URL=http://mock-1c.invalid:8080`. В проверках запуска запросов к 1С нет. `/readyz` проверяет только доступность БД и актуальность миграций. Рабочий адрес постоянной заглушки появляется в T13.
+
+- [ ] **Step 1: failing tests** - config: `INTEGRATION_MODE=live` без LEGACY_1C_* -> ошибка старта; `mock` без MOCK1C_URL -> ошибка; `mock` валиден -> ok. db: testcontainers postgres; Connect+Migrate; версия goose совпадает с последней миграцией; `/readyz` при живом DB 200; при остановленном DB (закрыть pool) `/readyz` 503, `/healthz` 200.
 - [ ] **Step 2: run** `go test ./internal/db/ ./internal/config/ -v` -> FAIL.
 - [ ] **Step 3: implement** config, pgxpool, goose embed up, server healthz/readyz; compose с healthcheck postgres (`pg_isready`), `depends_on: condition: service_healthy`, named volumes, app `restart: unless-stopped`.
-- [ ] **Step 4: run** -> PASS; `docker compose up -d --build && curl localhost:8080/healthz && curl localhost:8080/readyz` -> ok.
+- [ ] **Step 4: run** -> PASS. После подключения T1a и появления Go-модуля выполнить `go test ./... && go vet ./...`. С указанными параметрами mock выполнить `docker compose up -d --build postgres app`. После старта приложения `curl -fsS http://localhost:8080/healthz` и `curl -fsS http://localhost:8080/readyz` возвращают 200.
 - [ ] **Step 5: commit** `feat: service skeleton with migrations, modes, readiness and compose`
 
 ### Task 2: Валидатор ISO 6346 [Данил]
@@ -179,11 +196,11 @@ T1a (Данил) создаёт `internal/db/migrations/0001_schema.sql` и `000
 
 **Interfaces:**
 - Produces (routes): `GET /containers?q&facility&load&trip&tech&availability` - таблица с колонками (номер, location_mode/last facility, гружёность, перевозка active/none, техсостояние) + фильтры conjunctive + счётчики + чипы активных фильтров, пустой результат с кнопкой сброса; `GET /containers/{number}` - карточка: четыре оси раздельно, каждая с подтверждающим событием и временем (`*_event_id`), `availability_reason`, timeline (факт/внесение/автор/источник/причина, append_seq), финансовые поля только при `view_money`; формы htmx: GATE_IN, GATE_OUT, TRIP_ASSIGNED, TRIP_RELEASED (причина), `INVENTORY_CONFIRMED` (ручная форма по одному контейнеру), `CORRECTION` (выбор исходного события + типизированные новые значения + причина; доступно dispatcher для операционного, accountant для финансового); все формы несут CSRF и version token.
-- T9a (Илья, результат первого дня): `GET /containers` (таблица, поиск, фильтры), `GET /containers/{number}`, ручная форма `GATE_IN` через Gateway с правами T6 и version token. T9a принимаем после T5 и T6. Остальные формы карточки и связку с импортом и разбором конфликтов принимаем после T8 на общей версии.
+- T9a (Илья, результат первого дня): `GET /containers` (таблица, поиск, фильтры), `GET /containers/{number}`, ручная форма `GATE_IN` через Gateway с правами T6 и version token. Подготовку списка, карточки и формы T9a начинаем на общих фикстурах до готовности T5 и T6. Обе задачи нужны для подключения Gateway и прав, полного прогона тестов T9a и слияния. Остальные формы карточки и связку с импортом и разбором конфликтов принимаем после T8 на общей версии.
 - Consumes: T5, T6 для T9a. T8 требуется для полной приёмки T9. Consumed by: T10, T11, T12.
 
 - [ ] **Step 1 (T9a):** добавить тесты с двумя контейнерами. Поиск `csqu 3054383` находит номер, фильтры facility+tech применяются вместе, счётчик совпадает с числом строк, сброс работает. Карточка показывает четыре оси и подтверждающие события. POST `GATE_IN` от диспетчера возвращает 303 и обновляет карточку, от бухгалтера возвращает 403, с устаревшим version token возвращает 409. Без `view_money` поле скрыто, запрос отклоняется.
-- [ ] **Step 2 (T9a):** после T5 и T6 реализовать список, карточку и `GATE_IN`, добиться прохождения тестов и зафиксировать `feat: fleet table, container card and gate-in form`. Данил проверяет T9a отдельным изменением. После его ревью и успешных проверок влить T9a в `main` для прогона первого дня.
+- [ ] **Step 2 (T9a):** после T5 и T6 интегрировать список, карточку и `GATE_IN` с Gateway и правами T6, выполнить полный прогон тестов T9a и зафиксировать `feat: fleet table, container card and gate-in form`. Данил проверяет T9a отдельным изменением. После его ревью и успешных проверок влить T9a в `main` для прогона первого дня.
 - [ ] **Step 3 (полная T9):** добавить тесты остальных форм, включая обновление осей через `INVENTORY_CONFIRMED` и обновление проекции через `CORRECTION` с подтверждением. Исходная запись остаётся в истории. После T8 проверить связку с импортом и разбором конфликтов на общей версии и повторить проверки T9a.
 - [ ] **Step 4 (полная T9):** после успешных проверок зафиксировать `feat: remaining container event forms with versioning` и влить после отдельного ревью Данила.
 
@@ -216,7 +233,7 @@ T1a (Данил) создаёт `internal/db/migrations/0001_schema.sql` и `000
 - При сохранении сервер в транзакции сначала проверяет права на действие и доступ к контейнеру, затем `CreateSurvey` проверяет `operation_id` и хеш данных до проверки текущей проекции. Точный повтор возвращает существующий осмотр даже после смены состояния. Повтор с изменёнными данными вызывает конфликт. Для нового осмотра `CreateSurvey` читает текущую проекцию в той же транзакции, пока общий Gateway удерживает блокировку строки реестра `containers` (`FOR UPDATE`). Проверяет состояние `awaiting_survey` и совпадение `returnEventID` с `tech_event_id` проекции. Событие по этому ID должно быть подтверждённым `LEASE_RETURNED` того же контейнера. При нарушении любого из этих условий сервер возвращает 409 без создания осмотра.
 - Consumes: T3, T5, T6. До готовности T10 разработка и отдельные проверки T11 идут на общих фикстурах. Для приёмки связки T10/T11 на общей версии требуется готовая T10. Consumed by: T12, T15.
 
-- [ ] **Step 1: failing tests** - успешный осмотр -> survey+photo+событие+проекция; неавторизованный GET фото -> 403; прямой путь вне обработчика недоступен; обрыв multipart -> survey не создан, tmp удалён; ошибка decode/rename/DB -> отдельные тесты; потеря успешного ответа + replay operation_id -> существующий survey, не дубль; повтор с другим телом тем же operation_id -> конфликт; 11 MB -> ошибка; spoofed MIME (text под image/jpeg) -> reject; EXIF/GPS вырезаны (проверка байтов re-encoded файла); HEIC -> ErrUnsupportedImage с сообщением; один survey = одно фото (вторая запись -> ошибка); форма сохраняет введённый текст при ошибке; заголовки ответа фото; устаревшая форма после смены состояния, событие чужого контейнера и ID события другого типа дают 409 без создания осмотра; точный повтор после смены состояния возвращает существующий осмотр только при наличии прав; запрос без прав отклоняется и при точном повторе.
+- [ ] **Step 1: failing tests** - успешный осмотр -> survey+photo+событие+проекция; неавторизованный GET фото -> 403; прямой путь вне обработчика недоступен; обрыв multipart -> survey не создан, tmp удалён; ошибка decode/rename/DB -> отдельные тесты; потеря успешного ответа + replay operation_id -> существующий survey, не дубль; повтор с другим телом тем же operation_id -> конфликт; 11 MB -> ошибка; spoofed MIME (text под image/jpeg) -> reject; EXIF/GPS вырезаны (проверка байтов re-encoded файла); HEIC -> ErrUnsupportedImage с сообщением; один survey = одно фото (вторая запись -> ошибка); форма сохраняет введённый текст при ошибке; заголовки ответа фото; устаревшая форма после смены состояния, событие чужого контейнера и ID события другого типа дают 409 без создания осмотра; два подтверждённых возврата одного контейнера: текущая проекция `awaiting_survey` относится к новому возврату, а новый запрос осмотра с ID более раннего подтверждённого возврата и остальными валидными данными даёт 409 без создания осмотра; точный повтор после смены состояния возвращает существующий осмотр только при наличии прав; запрос без прав отклоняется и при точном повторе.
 - [ ] **Приёмка связки после T10** — после возврата сотрудник заново открывает карточку на телефоне в новой сессии и видит "Оформить осмотр". При сохранении фото осмотр ссылается на тот же `returnEventID`/`LEASE_RETURNED`, что и начисление T10. Повтор сохранения возвращает существующий осмотр.
 - [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: mobile survey with staged photo commit boundary`
 
@@ -239,7 +256,7 @@ T1a (Данил) создаёт `internal/db/migrations/0001_schema.sql` и `000
 ### Task 13: Режимы 1С, заглушка и обмен [Анна]
 
 **Files:**
-- Create: `cmd/mock1c/main.go` (своя БД/volume `mockdata`, persistent), `internal/exchange/client.go`, `internal/exchange/store.go`, `internal/exchange/live.go` (OData adapter skeleton + preflight/post/read-back), `internal/web/handlers_exchange.go`, Modify: `internal/web/templates/accruals.html` (видимая метка режима, correlation id, кнопки Передать/Обновить статус, статусы словами)
+- Create: `cmd/mock1c/main.go` (своя БД/volume `mockdata`, persistent), `internal/exchange/client.go`, `internal/exchange/store.go`, `internal/exchange/live.go` (OData adapter skeleton + preflight/post/read-back), `internal/web/handlers_exchange.go`, Modify: `internal/web/templates/accruals.html` (видимая метка режима, correlation id, кнопки Передать/Обновить статус, статусы словами), `docker-compose.yml` (добавить сервис `mock-1c` с `mockdata` и задать приложению его рабочий `MOCK1C_URL` для локального демо, сохранив `app` и `postgres`). Изменения Compose принимает Илья.
 - Test: `internal/exchange/exchange_test.go` (integration; реальный HTTP к httptest/mock; testcontainers)
 
 **Interfaces:**
@@ -261,7 +278,7 @@ T1a (Данил) создаёт `internal/db/migrations/0001_schema.sql` и `000
 - Produces: чистая база (только seed users/facilities; реестр пуст) -> импорт реестра через UI -> `INVENTORY_CONFIRMED` ручной формой -> импорт событий -> аренда/возврат -> осмотр -> ремонт -> 1С -> сводка.
 
 - [ ] **Step 1 (T14a, Данил):** сгенерировать оба XLSX в первый день. По мере готовности T7 и T8 проверить их парсерами. Для реестра ожидаются 1000 created, 1 duplicate, 1 error, при повторе 0 created, при перепутанном профиле layout error.
-- [ ] **Step 2 (T14b, Илья):** завести CI в первый день и проверить команду `go vet ./... && go test ./... && govulncheck ./...`. Когда сервисы T1b готовы, проверить запуск, `/healthz` и `/readyz`. Для чистого прогона `docker compose down -v && docker compose up -d --build` выполнять только на проверенном одноразовом локальном демостенде с разрешением владельца по [порядку работы](../../engineering/policy/OPERATING_MODEL.md). Записать, какие тома удалены.
+- [ ] **Step 2 (T14b, Илья):** завести CI в первый день и проверить команду `go vet ./... && go test ./... && govulncheck ./...`. Когда сервисы T1b готовы, проверить чистый запуск только `app` и `postgres` командой `docker compose up -d --build postgres app`, с теми же `INTEGRATION_MODE=mock` и синтетическим `MOCK1C_URL`, что и в T1b. Проверить `/healthz` и `/readyz` (доступность БД и актуальность миграций). Запросов к 1С в этом прогоне нет. Если для чистого прогона нужен `docker compose down -v`, выполнять его только на проверенном одноразовом локальном демостенде с разрешением владельца по [порядку работы](../../engineering/policy/OPERATING_MODEL.md). Записать, какие тома удалены.
 - [ ] **Step 3 (T14c, Анна):** после T13 подготовить `scripts/smoke.sh` для логина четырёх ролей, импорта, формы `INVENTORY_CONFIRMED`, маршрута до счёта и проверок прав. Перед слиянием выполнить `bash -n scripts/smoke.sh`. Полный прогон выполнить в T15.
 - [ ] **Step 4:** каждый владелец фиксирует свою часть отдельным изменением с результатом её проверки.
 
