@@ -115,8 +115,24 @@ VALUES ($1, $2, $3, $4) RETURNING id`, t.containerID, contractorFacilityID, t.ac
 		return 0, fmt.Errorf("create repair job: %w", err)
 	}
 	t.newRepairJobID = id
-	t.otherMutation = true
 	return id, nil
+}
+
+// rollbackNewRepairJob удаляет заявку, созданную этой командой, на чистом
+// пути коммита pending-review: сама заявка и событие не должны сохраняться.
+func (t *Tx) rollbackNewRepairJob(ctx context.Context) error {
+	if t.newRepairJobID == 0 {
+		return nil
+	}
+	tag, err := t.tx.Exec(ctx, `DELETE FROM repair_jobs WHERE id = $1 AND container_id = $2 AND completed_at IS NULL`, t.newRepairJobID, t.containerID)
+	if err != nil {
+		return fmt.Errorf("rollback repair job %d: %w", t.newRepairJobID, err)
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("rollback repair job %d affected %d rows", t.newRepairJobID, tag.RowsAffected())
+	}
+	t.newRepairJobID = 0
+	return nil
 }
 
 func (t *Tx) validateNewRepairJob(ctx context.Context, containerID, jobID, contractorFacilityID int64) error {
@@ -280,6 +296,12 @@ func (g *Gateway) WithCommand(ctx context.Context, containerID int64, actor Acto
 		return nil
 	}
 	if errors.Is(fnErr, ErrConflict) && tx.canCommitConflictReview() {
+		if tx.newRepairJobID != 0 {
+			if err := tx.rollbackNewRepairJob(ctx); err != nil {
+				rollback()
+				return fmt.Errorf("rollback repair job for conflict review: %w", err)
+			}
+		}
 		if err := pgxTx.Commit(ctx); err != nil {
 			rollback()
 			return fmt.Errorf("commit conflict review for container %d: %w", containerID, err)
@@ -288,5 +310,8 @@ func (g *Gateway) WithCommand(ctx context.Context, containerID int64, actor Acto
 		return fnErr
 	}
 	rollback()
+	if errors.Is(fnErr, ErrConflict) && tx.conflictReviewInserted {
+		return fmt.Errorf("%w: conflict review was rolled back after other command changes", ErrInvalid)
+	}
 	return fnErr
 }

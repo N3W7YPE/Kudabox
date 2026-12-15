@@ -41,7 +41,9 @@ ON CONFLICT DO NOTHING
 RETURNING id;
 
 -- name: FindEventReviewByCandidate :one
-SELECT id, status
+SELECT id, status,
+       COALESCE((candidate_payload->>'existing_event_id')::bigint, 0) AS existing_event_id,
+       COALESCE(candidate_payload->>'pending_reason', '') AS pending_reason
 FROM event_reviews
 WHERE container_id = $1
   AND source = $2
@@ -164,6 +166,12 @@ SET status = 'accepted',
     reason = $4,
     accepted_event_id = $5
 WHERE id = $1 AND container_id = $2 AND status = 'pending';
+
+-- name: AcceptedCorrectionMatches :one
+SELECT ce.payload = $3::jsonb
+FROM event_reviews er
+JOIN container_events ce ON ce.id = er.accepted_event_id AND ce.container_id = er.container_id
+WHERE er.id = $1 AND er.container_id = $2 AND ce.event_type = 'CORRECTION';
 
 -- name: RejectReview :exec
 UPDATE event_reviews

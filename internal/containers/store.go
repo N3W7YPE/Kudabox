@@ -677,7 +677,7 @@ func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 	}
 	tx.otherMutation = true
 
-	refs := applyAxisRefs(proj.refs, ev.Type, flags.HasActiveLease, eventID, factDate)
+	refs := applyAxisRefs(proj.refs, ev.Type, flags.HasActiveLease, eventID, factDate, canonicalAxisState(proj.state), nextState)
 	version := proj.version + 1
 	if version <= 0 {
 		version = 1
@@ -878,7 +878,7 @@ func canonicalAxisState(state domain.AxisState) domain.AxisState {
 	return state
 }
 
-func applyAxisRefs(refs axisRefs, eventType domain.EventType, hasActiveLease bool, eventID int64, at time.Time) axisRefs {
+func applyAxisRefs(refs axisRefs, eventType domain.EventType, hasActiveLease bool, eventID int64, at time.Time, prev, next domain.AxisState) axisRefs {
 	setLocation := func() {
 		refs.LocationEventID = pointerInt64(eventID)
 		refs.LocationAt = pointerTime(at)
@@ -912,11 +912,28 @@ func applyAxisRefs(refs axisRefs, eventType domain.EventType, hasActiveLease boo
 		setTech()
 	case domain.EventSurveyCompleted, domain.EventRepairDispatched, domain.EventRepairCompleted:
 		setTech()
-	case domain.EventInventoryConfirmed, domain.EventCorrection:
+	case domain.EventInventoryConfirmed:
 		setLocation()
 		setLoad()
 		setTrip()
 		setTech()
+	case domain.EventCorrection:
+		prev = canonicalAxisState(prev)
+		next = canonicalAxisState(next)
+		if prev.LocationMode != next.LocationMode ||
+			!equalInt64Ptr(prev.FacilityID, next.FacilityID) ||
+			!equalInt64Ptr(prev.LastFacilityID, next.LastFacilityID) {
+			setLocation()
+		}
+		if prev.LoadStatus != next.LoadStatus {
+			setLoad()
+		}
+		if prev.TripStatus != next.TripStatus || prev.TripNumber != next.TripNumber {
+			setTrip()
+		}
+		if prev.TechCondition != next.TechCondition {
+			setTech()
+		}
 	}
 	return refs
 }
@@ -1020,8 +1037,14 @@ func (s *Store) ReducedState(ctx context.Context, containerID int64) (domain.Axi
 
 // ApplyAcceptedReview применяет решение по pending-записи event_reviews внутри
 // Gateway.WithCommand под блокировкой строки containers. Повтор accept без
-// payload или с тем же payload возвращает nil и не меняет исходное решение.
-// Другой payload и противоположное решение возвращают ErrReviewDecided.
+// payload или с тем же каноническим payload возвращает nil и не меняет
+// исходное решение. Некорректный/отсутствующий payload повторного accept,
+// payload, отличающийся от сохранённого, и противоположное решение
+// возвращают ErrReviewDecided.
+//
+// Для accept payload коррекции должен содержать положительный target_event_id
+// существующего принятого события container_events того же контейнера;
+// отсутствующее событие или событие чужого контейнера отклоняются с ErrInvalid.
 func (s *Store) ApplyAcceptedReview(ctx context.Context, tx *Tx, reviewID, reviewerID int64, accept bool, reason string, correctionPayload json.RawMessage) error {
 	if tx == nil || tx.tx == nil {
 		return fmt.Errorf("%w: transaction is nil", ErrInvalid)
@@ -1054,10 +1077,14 @@ func (s *Store) ApplyAcceptedReview(ctx context.Context, tx *Tx, reviewID, revie
 		}
 		canonical, err := canonicalCorrectionPayload(correctionPayload)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: review %d is already accepted and correction payload is invalid", ErrReviewDecided, reviewID)
 		}
 		var matches bool
-		if err := tx.tx.QueryRow(ctx, acceptedCorrectionMatchesSQL, reviewID, tx.containerID, string(canonical)).Scan(&matches); err != nil {
+		err = tx.tx.QueryRow(ctx, acceptedCorrectionMatchesSQL, reviewID, tx.containerID, string(canonical)).Scan(&matches)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: review %d accepted correction payload is missing", ErrReviewDecided, reviewID)
+		}
+		if err != nil {
 			return fmt.Errorf("read accepted correction for review %d: %w", reviewID, err)
 		}
 		if !matches {
@@ -1287,17 +1314,19 @@ func replayJournal(containerID int64, events []journalEvent) (domain.AxisState, 
 	var refs axisRefs
 	var flags domain.Flags
 	for _, je := range events {
+		prev := canonicalAxisState(cur)
 		next, err := domain.Reduce(cur, je.event, flags)
 		if err != nil {
 			return domain.AxisState{}, axisRefs{}, domain.Flags{}, fmt.Errorf("replay container %d event %d: %w", containerID, je.id, err)
 		}
+		nextCanonical := canonicalAxisState(next)
 		cur = next
 		at := je.event.FactDate
 		if at.IsZero() {
 			at = je.recordedAt
 		}
-		refs = applyAxisRefs(refs, je.event.Type, flags.HasActiveLease, je.id, at)
-		flags = flagsAfterEvent(flags, cur, je.event.Type)
+		refs = applyAxisRefs(refs, je.event.Type, flags.HasActiveLease, je.id, at, prev, nextCanonical)
+		flags = flagsAfterEvent(flags, nextCanonical, je.event.Type)
 	}
 	return canonicalAxisState(cur), refs, flags, nil
 }
