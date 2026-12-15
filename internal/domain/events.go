@@ -59,8 +59,12 @@ type TripReleasedPayload struct {
 }
 
 // LeaseIssuedPayload содержит typed payload события LEASE_ISSUED.
+//
+// Terms - необязательный JSON-объект со снапшотом условий аренды; его
+// формирует T10, а reducer проверяет только форму объекта.
 type LeaseIssuedPayload struct {
-	LeaseID int64 `json:"lease_id"`
+	LeaseID int64           `json:"lease_id"`
+	Terms   json.RawMessage `json:"terms,omitempty"`
 }
 
 // LeaseReturnedPayload содержит typed payload события LEASE_RETURNED.

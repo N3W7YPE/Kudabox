@@ -124,6 +124,7 @@ func TestPayloadJSONFieldNames(t *testing.T) {
 	assertPayloadKeys(t, TripAssignedPayload{TripNumber: "T-1"}, "trip_number")
 	assertPayloadKeys(t, TripReleasedPayload{TripNumber: "T-1"}, "trip_number")
 	assertPayloadKeys(t, LeaseIssuedPayload{LeaseID: 1}, "lease_id")
+	assertPayloadKeys(t, LeaseIssuedPayload{LeaseID: 1, Terms: json.RawMessage(`{"rate_minor":120000}`)}, "lease_id", "terms")
 	assertPayloadKeys(t, LeaseReturnedPayload{LeaseID: 1, FacilityID: 2, LoadStatus: "empty"}, "lease_id", "facility_id", "load_status")
 	assertPayloadKeys(t, SurveyCompletedPayload{SurveyID: 1, Verdict: "wear"}, "survey_id", "verdict")
 	assertPayloadKeys(t, RepairDispatchedPayload{RepairJobID: 1, ContractorFacilityID: 2}, "repair_job_id", "contractor_facility_id")
@@ -308,6 +309,53 @@ func TestReduceTransitions(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "trip assigned rejects damaged tech condition with zero flags",
+			cur:     damaged,
+			ev:      testEvent(t, EventTripAssigned, TripAssignedPayload{TripNumber: "T-100"}),
+			flags:   Flags{},
+			wantErr: true,
+		},
+		{
+			name:    "trip assigned rejects in_repair tech condition with zero flags",
+			cur:     inRepair,
+			ev:      testEvent(t, EventTripAssigned, TripAssignedPayload{TripNumber: "T-100"}),
+			flags:   Flags{},
+			wantErr: true,
+		},
+		{
+			name:    "trip assigned rejects awaiting_survey tech condition with zero flags",
+			cur:     awaiting,
+			ev:      testEvent(t, EventTripAssigned, TripAssignedPayload{TripNumber: "T-100"}),
+			flags:   Flags{},
+			wantErr: true,
+		},
+		{
+			name: "trip assigned rejects invalid current tech condition",
+			cur: AxisState{
+				LocationMode:   "at_facility",
+				FacilityID:     int64Ptr(10),
+				LastFacilityID: int64Ptr(10),
+				LoadStatus:     "full",
+				TripStatus:     "none",
+				TechCondition:  "broken",
+			},
+			ev:      testEvent(t, EventTripAssigned, TripAssignedPayload{TripNumber: "T-100"}),
+			wantErr: true,
+		},
+		{
+			name: "trip assigned rejects invalid current trip status",
+			cur: AxisState{
+				LocationMode:   "at_facility",
+				FacilityID:     int64Ptr(10),
+				LastFacilityID: int64Ptr(10),
+				LoadStatus:     "full",
+				TripStatus:     "bogus",
+				TechCondition:  "ok",
+			},
+			ev:      testEvent(t, EventTripAssigned, TripAssignedPayload{TripNumber: "T-100"}),
+			wantErr: true,
+		},
+		{
 			name: "trip released closes active trip",
 			cur:  assigned,
 			ev: func() Event {
@@ -439,6 +487,12 @@ func TestReduceTransitions(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "survey rejects non-positive survey id",
+			cur:     awaiting,
+			ev:      testEvent(t, EventSurveyCompleted, SurveyCompletedPayload{SurveyID: 0, Verdict: "wear"}),
+			wantErr: true,
+		},
+		{
 			name: "repair dispatch sets in_repair without moving location",
 			cur:  damaged,
 			ev:   testEvent(t, EventRepairDispatched, RepairDispatchedPayload{RepairJobID: 5, ContractorFacilityID: 99}),
@@ -518,16 +572,28 @@ func TestReduceTransitions(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "repair completed allows unknown share and empty payer",
+			name: "repair completed allows unknown share with payer",
 			cur:  inRepair,
-			ev:   testEvent(t, EventRepairCompleted, RepairCompletedPayload{RepairJobID: 5, ResultCondition: "ok", CostMinor: 0, Payer: ""}),
+			ev:   testEvent(t, EventRepairCompleted, RepairCompletedPayload{RepairJobID: 5, ResultCondition: "ok", CostMinor: 0, Payer: "operator"}),
 			want: wantRepairDoneNoShare,
 		},
 		{
 			name: "repair completed allows share equal to cost",
 			cur:  inRepair,
-			ev:   testEvent(t, EventRepairCompleted, RepairCompletedPayload{RepairJobID: 5, ResultCondition: "ok", CostMinor: 100, CompanyShareMinor: int64Ptr(100)}),
+			ev:   testEvent(t, EventRepairCompleted, RepairCompletedPayload{RepairJobID: 5, ResultCondition: "ok", CostMinor: 100, Payer: "operator", CompanyShareMinor: int64Ptr(100)}),
 			want: wantRepairDoneNoShare,
+		},
+		{
+			name:    "repair completed rejects empty payer",
+			cur:     inRepair,
+			ev:      testEvent(t, EventRepairCompleted, RepairCompletedPayload{RepairJobID: 5, ResultCondition: "ok", CostMinor: 100, Payer: ""}),
+			wantErr: true,
+		},
+		{
+			name:    "repair completed rejects non-positive job id",
+			cur:     inRepair,
+			ev:      testEvent(t, EventRepairCompleted, RepairCompletedPayload{RepairJobID: 0, ResultCondition: "ok", CostMinor: 100, Payer: "operator"}),
+			wantErr: true,
 		},
 		{
 			name: "lease returned sets facility load and awaiting survey",
@@ -552,6 +618,42 @@ func TestReduceTransitions(t *testing.T) {
 			cur:  baseAxisState(),
 			ev:   testEvent(t, EventLeaseIssued, LeaseIssuedPayload{LeaseID: 7}),
 			want: baseAxisState(),
+		},
+		{
+			name: "lease issued accepts valid terms snapshot",
+			cur:  baseAxisState(),
+			ev:   Event{Type: EventLeaseIssued, Planned: Actual, Payload: json.RawMessage(`{"lease_id":7,"terms":{"rate_minor":120000,"free_days":2}}`)},
+			want: baseAxisState(),
+		},
+		{
+			name:    "lease issued rejects array terms snapshot",
+			cur:     baseAxisState(),
+			ev:      Event{Type: EventLeaseIssued, Planned: Actual, Payload: json.RawMessage(`{"lease_id":7,"terms":[1,2]}`)},
+			wantErr: true,
+		},
+		{
+			name:    "lease issued rejects scalar terms snapshot",
+			cur:     baseAxisState(),
+			ev:      Event{Type: EventLeaseIssued, Planned: Actual, Payload: json.RawMessage(`{"lease_id":7,"terms":"bad"}`)},
+			wantErr: true,
+		},
+		{
+			name:    "lease issued rejects null terms snapshot",
+			cur:     baseAxisState(),
+			ev:      Event{Type: EventLeaseIssued, Planned: Actual, Payload: json.RawMessage(`{"lease_id":7,"terms":null}`)},
+			wantErr: true,
+		},
+		{
+			name:    "lease issued rejects non-positive lease id",
+			cur:     baseAxisState(),
+			ev:      testEvent(t, EventLeaseIssued, LeaseIssuedPayload{LeaseID: 0}),
+			wantErr: true,
+		},
+		{
+			name:    "lease returned rejects non-positive lease id",
+			cur:     idle,
+			ev:      testEvent(t, EventLeaseReturned, LeaseReturnedPayload{LeaseID: 0, FacilityID: 20, LoadStatus: "empty"}),
+			wantErr: true,
 		},
 		{
 			name: "inventory confirmed sets all axes",
@@ -764,6 +866,30 @@ func TestReduceTransitions(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "gate out accepts null payload",
+			cur:  idle,
+			ev:   Event{Type: EventGateOut, Planned: Actual, Payload: json.RawMessage("null")},
+			want: wantGateOut,
+		},
+		{
+			name: "gate out accepts empty object payload",
+			cur:  idle,
+			ev:   Event{Type: EventGateOut, Planned: Actual, Payload: json.RawMessage("{}")},
+			want: wantGateOut,
+		},
+		{
+			name:    "gate out rejects array payload",
+			cur:     idle,
+			ev:      Event{Type: EventGateOut, Planned: Actual, Payload: json.RawMessage("[]")},
+			wantErr: true,
+		},
+		{
+			name:    "gate out rejects scalar payload",
+			cur:     idle,
+			ev:      Event{Type: EventGateOut, Planned: Actual, Payload: json.RawMessage(`"value"`)},
+			wantErr: true,
+		},
+		{
 			name:    "inventory rejects null payload",
 			cur:     idle,
 			ev:      Event{Type: EventInventoryConfirmed, Payload: json.RawMessage("null")},
@@ -787,6 +913,19 @@ func TestReduceTransitions(t *testing.T) {
 			assertAxisState(t, got, tc.want)
 		})
 	}
+}
+
+func TestReduceAllowsEmptyPlannedActual(t *testing.T) {
+	cur := baseAxisState()
+	ev := Event{Type: EventGateOut, Planned: ""}
+	got, err := Reduce(cur, ev, Flags{})
+	if err != nil {
+		t.Fatalf("Reduce returned unexpected error for empty planned_or_actual: %v", err)
+	}
+	want := baseAxisState()
+	want.LocationMode = "in_transit"
+	want.FacilityID = nil
+	assertAxisState(t, got, want)
 }
 
 func TestReduceRepairCompletedRequiresInRepairState(t *testing.T) {
@@ -815,7 +954,7 @@ func TestReduceRepairCompletedOKOnInRepairState(t *testing.T) {
 		RepairJobID:       5,
 		ResultCondition:   "ok",
 		CostMinor:         0,
-		Payer:             "",
+		Payer:             "operator",
 		CompanyShareMinor: nil,
 	})
 	got, err := Reduce(cur, ev, Flags{})

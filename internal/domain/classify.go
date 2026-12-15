@@ -63,7 +63,14 @@ func hasAxisConflict(state AxisState, location, load, trip, tech string) bool {
 	} else if state.FacilityID != nil {
 		return true
 	}
-	if trip == tripActive && strings.TrimSpace(state.TripNumber) == "" {
+	if state.LastFacilityID != nil && *state.LastFacilityID <= 0 {
+		return true
+	}
+	tripNumber := strings.TrimSpace(state.TripNumber)
+	if trip == tripActive && tripNumber == "" {
+		return true
+	}
+	if trip == tripNone && tripNumber != "" {
 		return true
 	}
 	return false

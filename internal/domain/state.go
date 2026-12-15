@@ -152,6 +152,14 @@ func reduceTripAssigned(cur AxisState, ev Event, flags Flags) (AxisState, error)
 	if flags.AwaitingSurvey {
 		return AxisState{}, ErrTransition{Reason: "trip assignment forbidden while awaiting survey"}
 	}
+	tech := effectiveTechCondition(cur.TechCondition)
+	switch tech {
+	case techUnknown, techOK:
+	case techDamaged, techInRepair, techAwaitingSurvey:
+		return AxisState{}, ErrTransition{Reason: "trip assignment forbidden by tech condition"}
+	default:
+		return AxisState{}, ErrTransition{Reason: "invalid current tech condition"}
+	}
 	tripStatus := effectiveTripStatus(cur.TripStatus)
 	if tripStatus != tripNone {
 		if tripStatus == tripActive {
@@ -189,6 +197,9 @@ func reduceLeaseIssued(cur AxisState, ev Event) (AxisState, error) {
 	}
 	if payload.LeaseID <= 0 {
 		return AxisState{}, ErrTransition{Reason: "lease_id must be positive"}
+	}
+	if err := validateLeaseTerms(payload.Terms); err != nil {
+		return AxisState{}, err
 	}
 	return cloneAxisState(cur), nil
 }
@@ -270,6 +281,9 @@ func reduceRepairCompleted(cur AxisState, ev Event) (AxisState, error) {
 	}
 	if payload.RepairJobID <= 0 {
 		return AxisState{}, ErrTransition{Reason: "repair_job_id must be positive"}
+	}
+	if strings.TrimSpace(payload.Payer) == "" {
+		return AxisState{}, ErrTransition{Reason: "payer is required"}
 	}
 	if payload.CostMinor < 0 {
 		return AxisState{}, ErrTransition{Reason: "cost_minor must be non-negative"}
@@ -387,6 +401,21 @@ func validateOptionalObjectPayload(raw json.RawMessage) error {
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &object); err != nil {
 		return ErrTransition{Reason: "malformed payload"}
+	}
+	return nil
+}
+
+func validateLeaseTerms(raw json.RawMessage) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if trimmed[0] != '{' {
+		return ErrTransition{Reason: "terms must be a JSON object"}
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &object); err != nil {
+		return ErrTransition{Reason: "malformed terms"}
 	}
 	return nil
 }
