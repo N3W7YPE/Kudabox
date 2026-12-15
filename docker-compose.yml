@@ -1,0 +1,42 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      # Keep these demo credentials consistent with DATABASE_URL when changing them.
+      POSTGRES_DB: ${POSTGRES_DB:-kudabox}
+      POSTGRES_USER: ${POSTGRES_USER:-kudabox}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kudabox}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kudabox} -d ${POSTGRES_DB:-kudabox}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  app:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Compose default host is postgres; localhost applies only to a host process outside Compose.
+      DATABASE_URL: ${DATABASE_URL:-postgres://kudabox:kudabox@postgres:5432/kudabox?sslmode=disable}
+      LISTEN_ADDR: ${LISTEN_ADDR:-:8080}
+      PHOTO_DIR: ${PHOTO_DIR:-./data/photos}
+      INTEGRATION_MODE: ${INTEGRATION_MODE:-mock}
+      MOCK1C_URL: ${MOCK1C_URL:-http://mock-1c.invalid:8080}
+      LEGACY_1C_URL: ${LEGACY_1C_URL:-}
+      LEGACY_1C_USER: ${LEGACY_1C_USER:-}
+      LEGACY_1C_PASSWORD: ${LEGACY_1C_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    volumes:
+      - photos:/app/data/photos
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  photos:
