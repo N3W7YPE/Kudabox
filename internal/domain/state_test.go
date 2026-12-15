@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -25,9 +26,13 @@ func marshalPayload(t *testing.T, v any) json.RawMessage {
 
 func testEvent(t *testing.T, eventType EventType, payload any) Event {
 	t.Helper()
+	planned := Actual
+	if eventType == EventTripAssigned {
+		planned = Planned
+	}
 	event := Event{
 		Type:     eventType,
-		Planned:  Actual,
+		Planned:  planned,
 		FactDate: time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC),
 		DateOnly: true,
 	}
@@ -1362,4 +1367,204 @@ func TestReduceLeaseReturnedRequiresActiveLease(t *testing.T) {
 	want.LoadStatus = "empty"
 	want.TechCondition = "awaiting_survey"
 	assertAxisState(t, got, want)
+}
+
+func TestReducePlannedActualMatrix(t *testing.T) {
+	assignedState := func() AxisState {
+		cur := baseAxisState()
+		cur.TripStatus = "active"
+		cur.TripNumber = "T-1"
+		return cur
+	}
+	withTech := func(condition string) AxisState {
+		cur := baseAxisState()
+		cur.TechCondition = condition
+		return cur
+	}
+
+	matrix := []struct {
+		eventType EventType
+		allowed   []PlannedActual
+		setup     func(t *testing.T, planned PlannedActual) (AxisState, Flags, Event)
+	}{
+		{
+			eventType: EventGateIn,
+			allowed:   []PlannedActual{Actual},
+			setup: func(t *testing.T, planned PlannedActual) (AxisState, Flags, Event) {
+				return baseAxisState(), Flags{}, Event{
+					Type:    EventGateIn,
+					Planned: planned,
+					Payload: marshalPayload(t, GateInPayload{FacilityID: 20, LoadStatus: "empty"}),
+				}
+			},
+		},
+		{
+			eventType: EventGateOut,
+			allowed:   []PlannedActual{Actual},
+			setup: func(t *testing.T, planned PlannedActual) (AxisState, Flags, Event) {
+				return baseAxisState(), Flags{}, Event{Type: EventGateOut, Planned: planned}
+			},
+		},
+		{
+			eventType: EventTripAssigned,
+			allowed:   []PlannedActual{Planned},
+			setup: func(t *testing.T, planned PlannedActual) (AxisState, Flags, Event) {
+				return baseAxisState(), Flags{}, Event{
+					Type:    EventTripAssigned,
+					Planned: planned,
+					Payload: marshalPayload(t, TripAssignedPayload{TripNumber: "T-1"}),
+				}
+			},
+		},
+		{
+			eventType: EventTripReleased,
+			allowed:   []PlannedActual{Planned, Actual},
+			setup: func(t *testing.T, planned PlannedActual) (AxisState, Flags, Event) {
+				return assignedState(), Flags{}, Event{
+					Type:    EventTripReleased,
+					Planned: planned,
+					Reason:  "completed",
+					Payload: marshalPayload(t, TripReleasedPayload{TripNumber: "T-1"}),
+				}
+			},
+		},
+		{
+			eventType: EventLeaseIssued,
+			allowed:   []PlannedActual{Actual},
+			setup: func(t *testing.T, planned PlannedActual) (AxisState, Flags, Event) {
+				return baseAxisState(), Flags{}, Event{
+					Type:    EventLeaseIssued,
+					Planned: planned,
+					Payload: marshalPayload(t, LeaseIssuedPayload{LeaseID: 7}),
+				}
+			},
+		},
+		{
+			eventType: EventLeaseReturned,
+			allowed:   []PlannedActual{Actual},
+			setup: func(t *testing.T, planned PlannedActual) (AxisState, Flags, Event) {
+				return baseAxisState(), Flags{HasActiveLease: true}, Event{
+					Type:    EventLeaseReturned,
+					Planned: planned,
+					Payload: marshalPayload(t, LeaseReturnedPayload{LeaseID: 3, FacilityID: 20, LoadStatus: "empty"}),
+				}
+			},
+		},
+		{
+			eventType: EventSurveyCompleted,
+			allowed:   []PlannedActual{Actual},
+			setup: func(t *testing.T, planned PlannedActual) (AxisState, Flags, Event) {
+				return withTech("awaiting_survey"), Flags{}, Event{
+					Type:    EventSurveyCompleted,
+					Planned: planned,
+					Payload: marshalPayload(t, SurveyCompletedPayload{SurveyID: 1, Verdict: "wear"}),
+				}
+			},
+		},
+		{
+			eventType: EventRepairDispatched,
+			allowed:   []PlannedActual{Actual},
+			setup: func(t *testing.T, planned PlannedActual) (AxisState, Flags, Event) {
+				return withTech("damaged"), Flags{}, Event{
+					Type:    EventRepairDispatched,
+					Planned: planned,
+					Payload: marshalPayload(t, RepairDispatchedPayload{RepairJobID: 5, ContractorFacilityID: 99}),
+				}
+			},
+		},
+		{
+			eventType: EventRepairCompleted,
+			allowed:   []PlannedActual{Actual},
+			setup: func(t *testing.T, planned PlannedActual) (AxisState, Flags, Event) {
+				return withTech("in_repair"), Flags{}, Event{
+					Type:    EventRepairCompleted,
+					Planned: planned,
+					Payload: marshalPayload(t, RepairCompletedPayload{RepairJobID: 5, ResultCondition: "ok", CostMinor: 0, Payer: "operator"}),
+				}
+			},
+		},
+		{
+			eventType: EventInventoryConfirmed,
+			allowed:   []PlannedActual{Actual},
+			setup: func(t *testing.T, planned PlannedActual) (AxisState, Flags, Event) {
+				return baseAxisState(), Flags{}, Event{
+					Type:    EventInventoryConfirmed,
+					Planned: planned,
+					Payload: marshalPayload(t, InventoryConfirmedPayload{
+						LocationMode:   "at_facility",
+						FacilityID:     int64Ptr(30),
+						LastFacilityID: int64Ptr(30),
+						LoadStatus:     "full",
+						TripStatus:     "none",
+						TripNumber:     "",
+						TechCondition:  "ok",
+					}),
+				}
+			},
+		},
+		{
+			eventType: EventCorrection,
+			allowed:   []PlannedActual{Actual},
+			setup: func(t *testing.T, planned PlannedActual) (AxisState, Flags, Event) {
+				return baseAxisState(), Flags{}, Event{
+					Type:    EventCorrection,
+					Planned: planned,
+					Reason:  "fix axes",
+					Payload: marshalPayload(t, CorrectionPayload{
+						TargetEventID:  77,
+						LocationMode:   "at_facility",
+						FacilityID:     int64Ptr(40),
+						LastFacilityID: int64Ptr(40),
+						LoadStatus:     "full",
+						TripStatus:     "none",
+						TripNumber:     "",
+						TechCondition:  "ok",
+					}),
+				}
+			},
+		},
+	}
+
+	if len(matrix) != 11 {
+		t.Fatalf("matrix covers %d event types, want 11", len(matrix))
+	}
+	candidates := []struct {
+		value PlannedActual
+		label string
+	}{
+		{Planned, "planned"},
+		{Actual, "actual"},
+		{PlannedActual(""), "empty"},
+		{PlannedActual("future"), "future"},
+	}
+	for _, tc := range matrix {
+		allowedSet := make(map[PlannedActual]bool, len(tc.allowed))
+		for _, value := range tc.allowed {
+			allowedSet[value] = true
+		}
+		for _, candidate := range candidates {
+			t.Run(fmt.Sprintf("%s/%s", tc.eventType, candidate.label), func(t *testing.T) {
+				cur, flags, ev := tc.setup(t, candidate.value)
+				got, err := Reduce(cur, ev, flags)
+				if allowedSet[candidate.value] {
+					if err != nil {
+						t.Fatalf("Reduce with allowed %s returned unexpected error: %v", candidate.label, err)
+					}
+					return
+				}
+				transition := assertTransitionError(t, err)
+				assertAxisState(t, got, AxisState{})
+				if candidate.value != Planned && candidate.value != Actual {
+					if transition.Reason != "invalid planned_or_actual" {
+						t.Errorf("ErrTransition.Reason = %q, want invalid planned_or_actual", transition.Reason)
+					}
+					return
+				}
+				wantReason := strings.ToLower(string(tc.eventType)) + " requires " + string(tc.allowed[0])
+				if transition.Reason != wantReason {
+					t.Errorf("ErrTransition.Reason = %q, want %q", transition.Reason, wantReason)
+				}
+			})
+		}
+	}
 }

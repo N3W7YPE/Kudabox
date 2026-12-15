@@ -68,22 +68,33 @@ func (e ErrTransition) Error() string {
 // перехода, неизвестный тип события и некорректный payload возвращаются как
 // ErrTransition; при ошибке возвращается нулевой AxisState.
 //
-// planned_or_actual: GATE_IN и GATE_OUT меняют фактическое место контейнера и
-// принимаются только как Actual (Planned отклоняется); T8 формирует
-// строки gate-событий как actual, а T9 обязан отправлять actual для
-// gate-событий. События назначения/снятия рейса принимают и planned, и actual
-// (T5/T8 используют оба вида: план и факт).
+// Матрица planned_or_actual по типам событий:
+//   - GATE_IN, GATE_OUT: только actual;
+//   - TRIP_ASSIGNED: только planned;
+//   - TRIP_RELEASED: planned или actual;
+//   - LEASE_ISSUED, LEASE_RETURNED, SURVEY_COMPLETED, REPAIR_DISPATCHED,
+//     REPAIR_COMPLETED, INVENTORY_CONFIRMED, CORRECTION: только actual.
+//
+// Иные комбинации, включая пустое значение, отклоняются ErrTransition.
 //
 // Флаги flags и состояние cur описывают состояние до применения команды.
-// Точное сопоставление активной аренды по lease_id и атомарность транзакции
-// «аренда + событие» обеспечивают gateway/T10; reducer и replay обязаны
-// отклонять невозможные предкоманды (например, возврат или выдачу аренды при
-// несовместимых флагах/осях). T10 не должен учитывать строку аренды,
-// создаваемую этой же командой, при вычислении предкомандных flags; T5
-// передаёт предкомандные flags.
+// Reducer проверяет предкомандные flags и отклоняет невозможные состояния
+// (например, возврат или выдачу аренды при несовместимых флагах/осях).
+//
+// Контракт передачи в T5/T10 (код T5/T10 в этом PR не меняется): T5 сохраняет
+// Event.Reason и передаёт предкомандные flags; для LEASE_RETURNED требуется
+// HasActiveLease=true до закрытия аренды в той же команде. T10/gateway
+// обеспечивают точное совпадение активной аренды по lease_id и атомарность
+// транзакции «аренда + событие + начисление»; T10 не должен учитывать строку
+// аренды, создаваемую этой же командой, при вычислении предкомандных flags.
+// Replay/rebuild обязан проходить через тот же Reduce с теми же предкомандными
+// flags и проверками.
 func Reduce(cur AxisState, ev Event, flags Flags) (AxisState, error) {
 	if ev.Planned != Planned && ev.Planned != Actual {
 		return AxisState{}, ErrTransition{Reason: "invalid planned_or_actual"}
+	}
+	if err := validatePlannedActual(ev.Type, ev.Planned); err != nil {
+		return AxisState{}, err
 	}
 	switch ev.Type {
 	case EventGateIn:
@@ -113,10 +124,25 @@ func Reduce(cur AxisState, ev Event, flags Flags) (AxisState, error) {
 	}
 }
 
-func reduceGateIn(cur AxisState, ev Event, flags Flags) (AxisState, error) {
-	if ev.Planned == Planned {
-		return AxisState{}, ErrTransition{Reason: "gate_in requires actual"}
+func validatePlannedActual(eventType EventType, planned PlannedActual) error {
+	switch eventType {
+	case EventTripAssigned:
+		if planned != Planned {
+			return ErrTransition{Reason: "trip_assigned requires planned"}
+		}
+	case EventTripReleased:
+		// TRIP_RELEASED допускает и planned, и actual.
+	case EventGateIn, EventGateOut, EventLeaseIssued, EventLeaseReturned,
+		EventSurveyCompleted, EventRepairDispatched, EventRepairCompleted,
+		EventInventoryConfirmed, EventCorrection:
+		if planned != Actual {
+			return ErrTransition{Reason: strings.ToLower(string(eventType)) + " requires actual"}
+		}
 	}
+	return nil
+}
+
+func reduceGateIn(cur AxisState, ev Event, flags Flags) (AxisState, error) {
 	var payload GateInPayload
 	if err := decodeEventPayload(ev.Payload, &payload); err != nil {
 		return AxisState{}, err
@@ -138,9 +164,6 @@ func reduceGateIn(cur AxisState, ev Event, flags Flags) (AxisState, error) {
 }
 
 func reduceGateOut(cur AxisState, ev Event) (AxisState, error) {
-	if ev.Planned == Planned {
-		return AxisState{}, ErrTransition{Reason: "gate_out requires actual"}
-	}
 	if err := validateOptionalObjectPayload(ev.Payload); err != nil {
 		return AxisState{}, err
 	}

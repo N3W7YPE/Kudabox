@@ -617,22 +617,153 @@ func TestClassifyOperatorSiteKnownLoadAndPriorities(t *testing.T) {
 	}
 }
 
+func TestClassifyIdleRequiresKnownLoad(t *testing.T) {
+	tests := []struct {
+		name           string
+		state          AxisState
+		flags          Flags
+		pending        bool
+		onOperatorSite bool
+		want           Bucket
+	}{
+		{
+			name:           "full load on operator site is idle",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "ok"),
+			onOperatorSite: true,
+			want:           BucketIdle,
+		},
+		{
+			name:           "empty load on operator site is idle",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "empty", "none", "", "ok"),
+			onOperatorSite: true,
+			want:           BucketIdle,
+		},
+		{
+			name:           "unknown load on operator site is unavailable",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "unknown", "none", "", "ok"),
+			onOperatorSite: true,
+			want:           BucketUnavailable,
+		},
+		{
+			name:           "empty/default load on operator site is unavailable",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "", "none", "", "ok"),
+			onOperatorSite: true,
+			want:           BucketUnavailable,
+		},
+		{
+			name:           "unknown load with active lease remains in use",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "unknown", "none", "", "ok"),
+			flags:          Flags{HasActiveLease: true},
+			onOperatorSite: true,
+			want:           BucketInUse,
+		},
+		{
+			name:           "empty load with active trip remains in use",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "empty", "active", "T-1", "ok"),
+			onOperatorSite: true,
+			want:           BucketInUse,
+		},
+		{
+			name:           "unknown load with active repair flag remains in repair",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "unknown", "none", "", "ok"),
+			flags:          Flags{HasActiveRepair: true},
+			onOperatorSite: true,
+			want:           BucketInRepair,
+		},
+		{
+			name:           "unknown load with in_repair tech remains in repair",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "unknown", "none", "", "in_repair"),
+			onOperatorSite: true,
+			want:           BucketInRepair,
+		},
+		{
+			name:           "unknown load with awaiting survey flag is unavailable",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "unknown", "none", "", "ok"),
+			flags:          Flags{AwaitingSurvey: true},
+			onOperatorSite: true,
+			want:           BucketUnavailable,
+		},
+		{
+			name:           "unknown load with conflict remains on review and beats repair",
+			state:          clsState("at_facility", nil, int64Ptr(1), "unknown", "none", "", "in_repair"),
+			flags:          Flags{HasActiveRepair: true},
+			onOperatorSite: true,
+			want:           BucketOnReview,
+		},
+		{
+			name:           "unknown load with pending review remains on review",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "unknown", "none", "", "ok"),
+			pending:        true,
+			onOperatorSite: true,
+			want:           BucketOnReview,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Classify(tc.state, tc.flags, tc.pending, tc.onOperatorSite)
+			if got != tc.want {
+				t.Errorf("Classify(%+v, %+v, %v, %v) = %q, want %q", tc.state, tc.flags, tc.pending, tc.onOperatorSite, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestClassifyResolvedReviewsDoNotHoldOnReview(t *testing.T) {
 	// Classify has no accepted/rejected status input: only an unresolved
-	// pending review is passed as hasPendingReview. Resolved reviews therefore
-	// must not add on_review when hasPendingReview is false.
-	for _, tc := range []struct {
-		name string
+	// pending review is passed as hasPendingReview. Accepted and rejected
+	// reviews are resolved and must not add on_review when it is false.
+	tests := []struct {
+		name           string
+		state          AxisState
+		flags          Flags
+		onOperatorSite bool
+		want           Bucket
 	}{
-		{name: "accepted review resolved"},
-		{name: "rejected review resolved"},
-	} {
+		{
+			name:           "resolved review on idle operator container",
+			state:          fleetIdleState(),
+			onOperatorSite: true,
+			want:           BucketIdle,
+		},
+		{
+			name:           "resolved review on idle contractor container",
+			state:          fleetIdleState(),
+			onOperatorSite: false,
+			want:           BucketUnavailable,
+		},
+		{
+			name:           "resolved review with unknown axes",
+			state:          AxisState{},
+			onOperatorSite: true,
+			want:           BucketUnavailable,
+		},
+		{
+			name:           "resolved review with unknown load on operator site",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "unknown", "none", "", "ok"),
+			onOperatorSite: true,
+			want:           BucketUnavailable,
+		},
+		{
+			name:           "resolved review with active repair",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "in_repair"),
+			onOperatorSite: true,
+			want:           BucketInRepair,
+		},
+		{
+			name:           "resolved review with active trip",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "active", "T-1", "ok"),
+			onOperatorSite: true,
+			want:           BucketInUse,
+		},
+	}
+	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := Classify(fleetIdleState(), Flags{}, false, true); got != BucketIdle {
-				t.Errorf("resolved review on operator site = %q, want %q", got, BucketIdle)
+			got := Classify(tc.state, tc.flags, false, tc.onOperatorSite)
+			if got == BucketOnReview {
+				t.Errorf("Classify(%+v, %+v, hasPendingReview=false, %v) = %q, resolved review must not hold on_review", tc.state, tc.flags, tc.onOperatorSite, got)
 			}
-			if got := Classify(fleetIdleState(), Flags{}, false, false); got != BucketUnavailable {
-				t.Errorf("resolved review on contractor site = %q, want %q", got, BucketUnavailable)
+			if got != tc.want {
+				t.Errorf("Classify(%+v, %+v, hasPendingReview=false, %v) = %q, want %q", tc.state, tc.flags, tc.onOperatorSite, got, tc.want)
 			}
 		})
 	}
