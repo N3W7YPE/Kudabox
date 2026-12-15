@@ -19,13 +19,14 @@ import (
 
 // Машиночитаемые статусы строк реестра и результата подтверждения.
 const (
-	StatusOK           = "ok"
-	StatusError        = "error"
-	StatusDuplicate    = "duplicate"
-	StatusConflict     = "conflict"
-	StatusInvalid      = "invalid"
-	StatusCreated      = "created"
-	StatusNotProcessed = "not_processed"
+	RegistryMappingVersion = "v1"
+	StatusOK               = "ok"
+	StatusError            = "error"
+	StatusDuplicate        = "duplicate"
+	StatusConflict         = "conflict"
+	StatusInvalid          = "invalid"
+	StatusCreated          = "created"
+	StatusNotProcessed     = "not_processed"
 )
 
 // RegistryRow описывает одну разобранную строку реестра из XLSX.
@@ -378,7 +379,10 @@ func (im *RegistryImporter) StageRegistry(ctx context.Context, fileName, fileSHA
 			return 0, fmt.Errorf("imports: row %d has invalid expected digit %d", rows[i].RowNo, rows[i].ExpectedDigit)
 		}
 	}
-	profileJSON, err := json.Marshal(p)
+	profileJSON, err := json.Marshal(struct {
+		SheetProfile
+		MappingVersion string `json:"mapping_version"`
+	}{SheetProfile: p, MappingVersion: RegistryMappingVersion})
 	if err != nil {
 		return 0, fmt.Errorf("marshal sheet profile: %w", err)
 	}
@@ -441,12 +445,16 @@ func (im *RegistryImporter) BatchRows(ctx context.Context, batchID int64, author
 		return nil, err
 	}
 	var kind string
-	err := im.pool.QueryRow(ctx, `SELECT kind FROM import_batches WHERE id = $1`, batchID).Scan(&kind)
+	var uploadedBy int64
+	err := im.pool.QueryRow(ctx, `SELECT kind, uploaded_by FROM import_batches WHERE id = $1`, batchID).Scan(&kind, &uploadedBy)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("%w: batch %d", ErrBatchNotFound, batchID)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("load import batch: %w", err)
+	}
+	if uploadedBy != authorID {
+		return nil, fmt.Errorf("%w: batch %d belongs to another user", ErrForbidden, batchID)
 	}
 	if kind != "registry" {
 		return nil, fmt.Errorf("%w: batch %d has kind %q", ErrBatchKind, batchID, kind)
@@ -552,12 +560,16 @@ func (im *RegistryImporter) ConfirmRegistry(ctx context.Context, batchID int64, 
 		return nil, err
 	}
 	var kind string
-	err = im.pool.QueryRow(ctx, `SELECT kind FROM import_batches WHERE id = $1`, batchID).Scan(&kind)
+	var uploadedBy int64
+	err = im.pool.QueryRow(ctx, `SELECT kind, uploaded_by FROM import_batches WHERE id = $1`, batchID).Scan(&kind, &uploadedBy)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, fmt.Errorf("%w: batch %d", ErrBatchNotFound, batchID)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("load import batch: %w", err)
+	}
+	if uploadedBy != authorID {
+		return nil, fmt.Errorf("%w: batch %d belongs to another user", ErrForbidden, batchID)
 	}
 	if kind != "registry" {
 		return nil, fmt.Errorf("%w: batch %d has kind %q", ErrBatchKind, batchID, kind)
@@ -568,27 +580,29 @@ func (im *RegistryImporter) ConfirmRegistry(ctx context.Context, batchID int64, 
 		return nil, err
 	}
 	seen := make(map[int64]bool, len(selectedRowIDs))
-	selected := make([]batchRowInfo, 0, len(selectedRowIDs))
 	for _, id := range selectedRowIDs {
-		info, ok := byID[id]
-		if !ok {
+		if _, ok := byID[id]; !ok {
 			return nil, fmt.Errorf("%w: row %d", ErrRowNotInBatch, id)
 		}
-		if seen[id] {
-			continue
-		}
 		seen[id] = true
-		selected = append(selected, info)
 	}
-	sort.Slice(selected, func(i, j int) bool {
-		if selected[i].RowNo != selected[j].RowNo {
-			return selected[i].RowNo < selected[j].RowNo
+	all := make([]batchRowInfo, 0, len(byID))
+	for _, info := range byID {
+		all = append(all, info)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].RowNo != all[j].RowNo {
+			return all[i].RowNo < all[j].RowNo
 		}
-		return selected[i].ID < selected[j].ID
+		return all[i].ID < all[j].ID
 	})
 
-	outcomes = make([]RowOutcome, 0, len(selected))
-	for _, info := range selected {
+	outcomes = make([]RowOutcome, 0, len(all))
+	for _, info := range all {
+		if !seen[info.ID] {
+			outcomes = append(outcomes, RowOutcome{RowID: info.ID, RowNo: info.RowNo, Status: StatusNotProcessed, Reason: "строка не выбрана"})
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return outcomes, err
 		}

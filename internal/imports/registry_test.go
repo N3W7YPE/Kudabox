@@ -482,7 +482,7 @@ func TestStageBatchRowsAndReplay(t *testing.T) {
 	if kind != "registry" || fileName != "registry.xlsx" || storedHash != hash || sheetName != "БПК Репозиция" || uploadedBy != env.dispatcherID || confirmedBy != nil || confirmedAt != nil {
 		t.Fatalf("batch row = kind=%q file=%q hash=%q sheet=%q uploaded=%d confirmedBy=%v confirmedAt=%v", kind, fileName, storedHash, sheetName, uploadedBy, confirmedBy, confirmedAt)
 	}
-	if !strings.Contains(profileText, `"number_column"`) || !strings.Contains(profileText, `"C"`) || !strings.Contains(profileText, `"type_column"`) || !strings.Contains(profileText, `"B"`) {
+	if !strings.Contains(profileText, `"number_column"`) || !strings.Contains(profileText, `"C"`) || !strings.Contains(profileText, `"type_column"`) || !strings.Contains(profileText, `"B"`) || !strings.Contains(profileText, `"mapping_version"`) || !strings.Contains(profileText, `"v1"`) {
 		t.Fatalf("profile json = %s", profileText)
 	}
 
@@ -675,8 +675,13 @@ func TestConfirmRegistryResumePartialProgress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("partial ConfirmRegistry: %v", err)
 	}
-	if len(part1) != 2 || part1[0].RowNo != 2 || part1[1].RowNo != 3 || part1[0].Status != "created" || part1[1].Status != "created" {
+	if len(part1) != 5 || part1[0].RowNo != 2 || part1[1].RowNo != 3 || part1[0].Status != "created" || part1[1].Status != "created" {
 		t.Fatalf("partial outcomes = %+v", part1)
+	}
+	for i := 2; i < len(part1); i++ {
+		if part1[i].Status != StatusNotProcessed || part1[i].RowNo != i+2 || part1[i].ContainerID != nil {
+			t.Fatalf("partial outcome[%d] = %+v, want not_processed row %d", i, part1[i], i+2)
+		}
 	}
 	if got := env.containerCount(); got != 2 {
 		t.Fatalf("containers after partial = %d, want 2", got)
@@ -1003,5 +1008,141 @@ func TestConfirmRegistryRevalidatesRawPayload(t *testing.T) {
 	}
 	if number != "CSQU0001230" {
 		t.Fatalf("created container number = %q, want CSQU0001230", number)
+	}
+}
+
+func TestConfirmRegistryBatchUploaderAndNotProcessedOutcomes(t *testing.T) {
+	env := newImportTestEnv(t)
+	ctx := context.Background()
+	data := defaultRegistryWorkbook(t, []xlsxTestRow{
+		{numberRaw: "CSQU3054383", typeRaw: "20'DC"},
+		{numberRaw: "CSQU3050080", typeRaw: "40'HC"},
+		{numberRaw: makeValidContainerNumber("CSQ", 200010), typeRaw: "20'DC"},
+	})
+	rows, err := ParseRegistry(bytes.NewReader(data), RegistryProfile, DefaultRowLimit())
+	if err != nil {
+		t.Fatalf("ParseRegistry: %v", err)
+	}
+	batchID, err := env.importer.StageRegistry(ctx, "partial.xlsx", sha256Hex(data), RegistryProfile, rows, env.dispatcherID)
+	if err != nil {
+		t.Fatalf("StageRegistry: %v", err)
+	}
+	ids := env.batchRowIDs(batchID)
+	var otherID int64
+	if err := env.pool.QueryRow(ctx, `INSERT INTO users (username, password_hash, role, is_active) SELECT 'dispatcher_other', password_hash, role, TRUE FROM users WHERE id = $1 ON CONFLICT (username) DO UPDATE SET is_active = TRUE RETURNING id`, env.dispatcherID).Scan(&otherID); err != nil {
+		t.Fatalf("insert second dispatcher: %v", err)
+	}
+	defer func() { _, _ = env.pool.Exec(context.Background(), `DELETE FROM users WHERE id = $1`, otherID) }()
+	if _, err := env.importer.BatchRows(ctx, batchID, otherID); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("BatchRows(other dispatcher) error = %v, want ErrForbidden", err)
+	}
+	if _, err := env.importer.ConfirmRegistry(ctx, batchID, ids, otherID); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("ConfirmRegistry(other dispatcher) error = %v, want ErrForbidden", err)
+	}
+	if n := env.containerCount(); n != 0 {
+		t.Fatalf("containers after foreign confirm = %d, want 0", n)
+	}
+	var processed int
+	if err := env.pool.QueryRow(ctx, `SELECT count(*) FROM import_rows WHERE batch_id = $1 AND processed_at IS NOT NULL`, batchID).Scan(&processed); err != nil {
+		t.Fatalf("count processed: %v", err)
+	}
+	if processed != 0 {
+		t.Fatalf("processed rows after foreign confirm = %d, want 0", processed)
+	}
+	part, err := env.importer.ConfirmRegistry(ctx, batchID, []int64{ids[0]}, env.dispatcherID)
+	if err != nil {
+		t.Fatalf("partial ConfirmRegistry: %v", err)
+	}
+	if len(part) != 3 || part[0].RowNo != 2 || part[0].Status != StatusCreated || part[0].ContainerID == nil || part[1].Status != StatusNotProcessed || part[2].Status != StatusNotProcessed {
+		t.Fatalf("partial outcomes = %+v", part)
+	}
+	if n := env.containerCount(); n != 1 {
+		t.Fatalf("containers after partial = %d, want 1", n)
+	}
+	var unprocessedRows int
+	if err := env.pool.QueryRow(ctx, `SELECT count(*) FROM import_rows WHERE batch_id = $1 AND processed_at IS NULL`, batchID).Scan(&unprocessedRows); err != nil {
+		t.Fatalf("count unprocessed rows: %v", err)
+	}
+	if unprocessedRows != 2 {
+		t.Fatalf("unprocessed rows after partial = %d, want 2", unprocessedRows)
+	}
+	staged, err := env.importer.BatchRows(ctx, batchID, env.dispatcherID)
+	if err != nil {
+		t.Fatalf("BatchRows reload: %v", err)
+	}
+	if len(staged) != 3 || !staged[0].Processed || staged[1].Processed || staged[2].Processed {
+		t.Fatalf("reloaded staged rows = %+v", staged)
+	}
+	all, err := env.importer.ConfirmRegistry(ctx, batchID, []int64{ids[2], ids[1]}, env.dispatcherID)
+	if err != nil {
+		t.Fatalf("resume ConfirmRegistry: %v", err)
+	}
+	if len(all) != 3 || all[0].Status != StatusNotProcessed || all[1].Status != StatusCreated || all[2].Status != StatusCreated {
+		t.Fatalf("resume outcomes = %+v, want unselected processed row not_processed and selected created", all)
+	}
+	var confirmedBy *int64
+	var confirmedAt *time.Time
+	if err := env.pool.QueryRow(ctx, `SELECT confirmed_by, confirmed_at FROM import_batches WHERE id = $1`, batchID).Scan(&confirmedBy, &confirmedAt); err != nil {
+		t.Fatalf("query confirmed batch: %v", err)
+	}
+	if confirmedBy == nil || *confirmedBy != env.dispatcherID || confirmedAt == nil {
+		t.Fatalf("confirmed batch = by %v at %v, want dispatcher/timestamp", confirmedBy, confirmedAt)
+	}
+	if n := env.containerCount(); n != 3 {
+		t.Fatalf("containers after resume = %d, want 3", n)
+	}
+}
+
+func TestConfirmRegistryDuplicateRowSelectedAlone(t *testing.T) {
+	env := newImportTestEnv(t)
+	ctx := context.Background()
+	data := defaultRegistryWorkbook(t, []xlsxTestRow{
+		{numberRaw: "CSQU3054383", typeRaw: "20'DC"},
+		{numberRaw: " csqu 3054383 ", typeRaw: "20'DC"},
+	})
+	rows, err := ParseRegistry(bytes.NewReader(data), RegistryProfile, DefaultRowLimit())
+	if err != nil {
+		t.Fatalf("ParseRegistry: %v", err)
+	}
+	if len(rows) != 2 || rows[0].Status != StatusOK || rows[1].Status != StatusDuplicate {
+		t.Fatalf("parsed rows = %+v, want ok+duplicate", rows)
+	}
+	batchID, err := env.importer.StageRegistry(ctx, "dup.xlsx", sha256Hex(data), RegistryProfile, rows, env.dispatcherID)
+	if err != nil {
+		t.Fatalf("StageRegistry: %v", err)
+	}
+	ids := env.batchRowIDs(batchID)
+	outcomes, err := env.importer.ConfirmRegistry(ctx, batchID, []int64{ids[1]}, env.dispatcherID)
+	if err != nil {
+		t.Fatalf("ConfirmRegistry duplicate-only: %v", err)
+	}
+	if len(outcomes) != 2 || outcomes[0].Status != StatusNotProcessed || outcomes[1].Status != StatusCreated || outcomes[1].ContainerID == nil {
+		t.Fatalf("duplicate-only outcomes = %+v", outcomes)
+	}
+	createdID := *outcomes[1].ContainerID
+	if n := env.containerCount(); n != 1 {
+		t.Fatalf("containers after duplicate-only = %d, want 1", n)
+	}
+	var number, sizeType string
+	if err := env.pool.QueryRow(ctx, `SELECT container_number, size_type_code FROM containers WHERE id = $1`, createdID).Scan(&number, &sizeType); err != nil {
+		t.Fatalf("query created container: %v", err)
+	}
+	if number != "CSQU3054383" || sizeType != "20'DC" {
+		t.Fatalf("created container = %s/%s, want CSQU3054383/20'DC", number, sizeType)
+	}
+	batch2, err := env.importer.StageRegistry(ctx, "dup2.xlsx", sha256Hex(data), RegistryProfile, rows, env.dispatcherID)
+	if err != nil {
+		t.Fatalf("StageRegistry batch2: %v", err)
+	}
+	ids2 := env.batchRowIDs(batch2)
+	outcomes2, err := env.importer.ConfirmRegistry(ctx, batch2, []int64{ids2[1]}, env.dispatcherID)
+	if err != nil {
+		t.Fatalf("ConfirmRegistry existing duplicate-only: %v", err)
+	}
+	if len(outcomes2) != 2 || outcomes2[0].Status != StatusNotProcessed || outcomes2[1].Status != StatusDuplicate || outcomes2[1].ContainerID == nil || *outcomes2[1].ContainerID != createdID {
+		t.Fatalf("existing duplicate-only outcomes = %+v", outcomes2)
+	}
+	if n := env.containerCount(); n != 1 {
+		t.Fatalf("containers after existing duplicate-only = %d, want 1", n)
 	}
 }
