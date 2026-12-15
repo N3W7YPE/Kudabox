@@ -29,7 +29,12 @@ func TestMain(m *testing.M) {
 	ctx := context.Background()
 	dsn := os.Getenv("KUDABOX_TEST_DSN")
 	if dsn == "" {
-		ctr, err := postgres.Run(ctx, "postgres:16-alpine")
+		ctr, err := postgres.Run(ctx, "postgres:16-alpine",
+			postgres.WithDatabase("kudabox_test"),
+			postgres.WithUsername("kudabox"),
+			postgres.WithPassword("kudabox"),
+			postgres.BasicWaitStrategies(),
+		)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "start postgres container: %v\n", err)
 			os.Exit(1)
@@ -42,14 +47,12 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 	}
-	pool, err := pgxpool.New(ctx, dsn)
+	pool, err := openTestPool(ctx, dsn)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "open postgres pool: %v\n", err)
-		os.Exit(1)
-	}
-	if err := pool.Ping(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "ping postgres: %v\n", err)
-		pool.Close()
+		fmt.Fprintf(os.Stderr, "connect postgres: %v\n", err)
+		if testPG != nil {
+			_ = testPG.Terminate(context.Background())
+		}
 		os.Exit(1)
 	}
 	if err := prepareTestDatabase(ctx, pool); err != nil {
@@ -67,6 +70,29 @@ func TestMain(m *testing.M) {
 		_ = testPG.Terminate(context.Background())
 	}
 	os.Exit(code)
+}
+
+func openTestPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+	deadline := time.Now().Add(30 * time.Second)
+	var lastErr error
+	for {
+		pool, err := pgxpool.New(ctx, dsn)
+		if err != nil {
+			return nil, err
+		}
+		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = pool.Ping(pingCtx)
+		cancel()
+		if err == nil {
+			return pool, nil
+		}
+		pool.Close()
+		lastErr = err
+		if time.Now().After(deadline) {
+			return nil, lastErr
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 func prepareTestDatabase(ctx context.Context, pool *pgxpool.Pool) error {
