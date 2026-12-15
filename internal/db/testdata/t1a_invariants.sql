@@ -91,10 +91,37 @@ INSERT INTO exchange_records
     (id, accrual_id, external_id, mode, correlation_id, request_payload, request_hash)
 VALUES (-3, -1, 't1a', 'mock', 't1a', '{"amount":300}', repeat('a', 64))
 ON CONFLICT (accrual_id) DO NOTHING;
-INSERT INTO exchange_records (id, accrual_id, external_id, mode, correlation_id)
-VALUES (-2, -2, 't1a-adjustment', 'mock', 't1a-adjustment');
+SELECT pg_temp.expect_error('exchange record requires request payload on insert', '23502', $$
+    INSERT INTO exchange_records (id, accrual_id, external_id, mode, correlation_id, request_hash)
+    VALUES (-2, -2, 't1a-adjustment', 'mock', 't1a-adjustment', repeat('a', 64))
+$$);
+SELECT pg_temp.expect_error('exchange record requires request hash on insert', '23502', $$
+    INSERT INTO exchange_records (id, accrual_id, external_id, mode, correlation_id, request_payload)
+    VALUES (-2, -2, 't1a-adjustment', 'mock', 't1a-adjustment', '{}')
+$$);
+SELECT pg_temp.expect_error('exchange record requires both request fields on insert', '23502', $$
+    INSERT INTO exchange_records (id, accrual_id, external_id, mode, correlation_id)
+    VALUES (-2, -2, 't1a-adjustment', 'mock', 't1a-adjustment')
+$$);
+INSERT INTO exchange_records
+    (id, accrual_id, external_id, mode, correlation_id, request_payload, request_hash)
+VALUES (-2, -2, 't1a-adjustment', 'mock', 't1a-adjustment', '{}', repeat('a', 64));
+UPDATE exchange_records SET transport_state = 'request_in_progress' WHERE id = -2;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM exchange_records
+        WHERE id = -2
+          AND transport_state = 'request_in_progress'
+          AND request_payload = '{}'::jsonb
+          AND request_hash = repeat('a', 64)
+    ) THEN
+        RAISE EXCEPTION 'request payload/hash must survive transition to request_in_progress';
+    END IF;
+END
+$$;
 SELECT pg_temp.expect_error('request fields must be set on insert, not initialized later', '23000',
-    $$UPDATE exchange_records SET request_payload = '{}', request_hash = repeat('a', 64) WHERE id = -2$$);
+    $$UPDATE exchange_records SET request_payload = '{"amount":301}', request_hash = repeat('b', 64) WHERE id = -2$$);
 
 -- The insert must complete before the deferred check is forced, otherwise
 -- an unexpectedly immediate trigger would break fixture setup here.

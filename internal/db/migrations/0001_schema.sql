@@ -270,10 +270,10 @@ CREATE TABLE exchange_records (
     first_observed_at TIMESTAMPTZ,
     current_invoice_number TEXT,
     current_ref_key TEXT,
-    request_payload JSONB
-        CHECK (request_payload IS NULL OR jsonb_typeof(request_payload) = 'object'),
-    request_hash TEXT
-        CHECK (request_hash IS NULL OR request_hash ~ '^[0-9a-f]{64}$'),
+    request_payload JSONB NOT NULL
+        CHECK (jsonb_typeof(request_payload) = 'object'),
+    request_hash TEXT NOT NULL
+        CHECK (request_hash ~ '^[0-9a-f]{64}$'),
     last_error TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
