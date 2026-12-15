@@ -230,6 +230,11 @@ func TestClassifyPriority(t *testing.T) {
 			want:  BucketUnavailable,
 		},
 		{
+			name:  "none trip with whitespace number stays idle",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "   ", "ok"),
+			want:  BucketIdle,
+		},
+		{
 			name:  "unavailable awaiting survey flag",
 			state: fleetIdleState(),
 			flags: Flags{AwaitingSurvey: true},
@@ -356,6 +361,21 @@ func TestClassifyConflictsAndUnknownAxes(t *testing.T) {
 			name:  "invalid trip status beats active lease",
 			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "done", "", "ok"),
 			flags: Flags{HasActiveLease: true},
+			want:  BucketOnReview,
+		},
+		{
+			name:  "negative last facility",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(-1), "full", "none", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "zero last facility",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(0), "full", "none", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "none trip with non-empty trip number",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "T-stale", "ok"),
 			want:  BucketOnReview,
 		},
 	}
