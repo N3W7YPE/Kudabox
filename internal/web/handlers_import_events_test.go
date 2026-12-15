@@ -150,42 +150,45 @@ func TestEventsImportHandlerRequiresDispatcherBeforeBody(t *testing.T) {
 	dispatcher := newHandler(t, 1, "dispatcher")
 	res := httptest.NewRecorder()
 	dispatcher.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/imports/events", nil))
-	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), "/imports/events/preview") {
+	if res.Code != http.StatusOK || !strings.Contains(res.Body.String(), `<form method="post" action="/imports/events/preview"`) {
 		t.Fatalf("GET dispatcher status = %d, want 200 upload form", res.Code)
 	}
 
 	leaseManager := newHandler(t, 2, "lease_manager")
 	res = httptest.NewRecorder()
 	leaseManager.Handler().ServeHTTP(res, httptest.NewRequest(http.MethodGet, "/imports/events", nil))
-	if res.Code != http.StatusForbidden {
-		t.Fatalf("GET lease_manager status = %d, want 403", res.Code)
-	}
-
-	body := &eventsCountingReadCloser{reader: strings.NewReader("multipart-body-must-not-be-read")}
-	req := httptest.NewRequest(http.MethodPost, "/imports/events/preview", nil)
-	req.Body = body
-	req.Header.Set("Content-Type", "multipart/form-data; boundary=unused")
-	res = httptest.NewRecorder()
-	leaseManager.Handler().ServeHTTP(res, req)
-	if res.Code != http.StatusForbidden {
-		t.Fatalf("POST preview lease_manager status = %d, want 403", res.Code)
-	}
-	if body.reads != 0 {
-		t.Fatalf("POST preview lease_manager read body %d times, want 0", body.reads)
+	if res.Code != http.StatusForbidden || strings.Contains(res.Body.String(), "<form") ||
+		strings.Contains(res.Body.String(), "/imports/events/preview") {
+		t.Errorf("GET lease_manager status = %d, want 403 without any upload form; body=%s", res.Code, res.Body.String())
 	}
 
 	unauthenticated := newHandler(t, 0, "dispatcher")
-	authBody := &eventsCountingReadCloser{reader: strings.NewReader("must-not-read")}
-	req = httptest.NewRequest(http.MethodPost, "/imports/events/preview", nil)
-	req.Body = authBody
-	req.Header.Set("Content-Type", "multipart/form-data; boundary=unused")
-	res = httptest.NewRecorder()
-	unauthenticated.Handler().ServeHTTP(res, req)
-	if res.Code != http.StatusUnauthorized {
-		t.Fatalf("POST preview unauthenticated status = %d, want 401", res.Code)
-	}
-	if authBody.reads != 0 {
-		t.Fatalf("POST preview unauthenticated read body %d times, want 0", authBody.reads)
+	for _, path := range []string{"/imports/events/preview", "/imports/events/confirm", "/reviews/7/accept", "/reviews/7/reject"} {
+		body := &eventsCountingReadCloser{reader: strings.NewReader("request-body-must-not-be-read")}
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.Body = body
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		res = httptest.NewRecorder()
+		leaseManager.Handler().ServeHTTP(res, req)
+		if res.Code != http.StatusForbidden {
+			t.Errorf("POST %s lease_manager status = %d, want 403", path, res.Code)
+		}
+		if body.reads != 0 {
+			t.Errorf("POST %s lease_manager read body %d times, want 0", path, body.reads)
+		}
+
+		authBody := &eventsCountingReadCloser{reader: strings.NewReader("must-not-read")}
+		req = httptest.NewRequest(http.MethodPost, path, nil)
+		req.Body = authBody
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		res = httptest.NewRecorder()
+		unauthenticated.Handler().ServeHTTP(res, req)
+		if res.Code != http.StatusUnauthorized {
+			t.Errorf("POST %s unauthenticated status = %d, want 401", path, res.Code)
+		}
+		if authBody.reads != 0 {
+			t.Errorf("POST %s unauthenticated read body %d times, want 0", path, authBody.reads)
+		}
 	}
 }
 
@@ -317,16 +320,19 @@ func TestEventsConfirmHandlerResolvedReviewHidesForms(t *testing.T) {
 	}
 	mux := handler.Handler()
 
-	confirm := func(batchID, rowID int64) string {
-		t.Helper()
+	confirmRequest := func(ctx context.Context, batchID, rowID int64) *http.Request {
 		form := url.Values{
 			"batch_id": {strconv.FormatInt(batchID, 10)},
 			"row_ids":  {strconv.FormatInt(rowID, 10)},
 		}
-		req := httptest.NewRequest(http.MethodPost, "/imports/events/confirm", strings.NewReader(form.Encode()))
+		req := httptest.NewRequest(http.MethodPost, "/imports/events/confirm", strings.NewReader(form.Encode())).WithContext(ctx)
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return req
+	}
+	confirm := func(batchID, rowID int64) string {
+		t.Helper()
 		res := httptest.NewRecorder()
-		mux.ServeHTTP(res, req)
+		mux.ServeHTTP(res, confirmRequest(ctx, batchID, rowID))
 		if res.Code != http.StatusOK {
 			t.Fatalf("confirm status = %d, want 200; body=%s", res.Code, res.Body.String())
 		}
@@ -363,8 +369,7 @@ ORDER BY r.id DESC LIMIT 1`).Scan(&batchID, &rowID); err != nil {
 		t.Helper()
 		var snapshot string
 		if err := pool.QueryRow(ctx, `
-SELECT concat_ws('|', version, location_mode, COALESCE(facility_id::text, ''), load_status, tech_condition, availability_reason)
-FROM container_state WHERE container_id = $1`, containerID).Scan(&snapshot); err != nil {
+SELECT to_jsonb(s)::text FROM container_state s WHERE container_id = $1`, containerID).Scan(&snapshot); err != nil {
 			t.Fatal(err)
 		}
 		return snapshot
@@ -413,23 +418,109 @@ FROM container_state WHERE container_id = $1`, containerID).Scan(&snapshot); err
 		"reason":             {"исправление диспетчера"},
 		"correction_payload": {correctionPayload},
 	}
-	req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/reviews/%d/accept", acceptReviewID), strings.NewReader(acceptForm.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	res := httptest.NewRecorder()
-	mux.ServeHTTP(res, req)
+	acceptPath := fmt.Sprintf("/reviews/%d/accept", acceptReviewID)
+	postReview := func(ctx context.Context, mux http.Handler, path string, form url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode())).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		res := httptest.NewRecorder()
+		mux.ServeHTTP(res, req)
+		return res
+	}
+	pendingSnapshot := projectionSnapshot(acceptContainerID)
+	for _, field := range []string{"tech_condition", "cost_minor", "survey_id", "repair_job_id"} {
+		badForm := url.Values{
+			"reason":             {"исправление"},
+			"correction_payload": {fmt.Sprintf(`%s,%q:1}`, strings.TrimSuffix(correctionPayload, "}"), field)},
+		}
+		bad := postReview(ctx, mux, acceptPath, badForm)
+		if bad.Code != http.StatusBadRequest || !strings.Contains(bad.Body.String(), field) ||
+			strings.Contains(bad.Body.String(), "только диспетчеру") {
+			t.Errorf("dispatcher correction with %s: status = %d, want 400 naming field; body=%s", field, bad.Code, bad.Body.String())
+		}
+	}
+	leaseHandler, err := NewEventsImportHandler(handler.Importer, func(*http.Request) (int64, string, error) {
+		return 2, "lease_manager", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaseRes := postReview(ctx, leaseHandler.Handler(), acceptPath, acceptForm)
+	if leaseRes.Code != http.StatusForbidden {
+		t.Errorf("accept by lease_manager = %d, want 403", leaseRes.Code)
+	}
+	var untouched bool
+	if err := pool.QueryRow(ctx, `SELECT status = 'pending' AND reviewed_by IS NULL AND reviewed_at IS NULL AND accepted_event_id IS NULL FROM event_reviews WHERE id = $1`, acceptReviewID).Scan(&untouched); err != nil {
+		t.Fatal(err)
+	}
+	if events, reviews := counts(acceptContainerID); !untouched || events != 1 || reviews != 1 || projectionSnapshot(acceptContainerID) != pendingSnapshot {
+		t.Fatalf("invalid review requests changed decision, events, or projection: pending=%v events=%d reviews=%d", untouched, events, reviews)
+	}
+
+	// Pause confirm at the final batch update, after it has loaded the pending
+	// review. Observe the actual lock wait before starting accept, not a sleep.
+	raceCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := pool.Exec(raceCtx, `UPDATE import_batches SET confirmed_at = NULL, confirmed_by = NULL WHERE id = $1`, acceptBatchID); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := pool.Begin(raceCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Rollback(ctx) }()
+	var blockerPID int32
+	if err := lock.QueryRow(raceCtx, `SELECT pg_backend_pid() FROM import_batches WHERE id = $1 FOR NO KEY UPDATE`, acceptBatchID).Scan(&blockerPID); err != nil {
+		t.Fatal(err)
+	}
+	raceResponse := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		mux.ServeHTTP(raceResponse, confirmRequest(raceCtx, acceptBatchID, acceptRowID))
+	}()
+	defer func() { cancel(); <-done }()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var blocked bool
+		err := pool.QueryRow(raceCtx, `SELECT EXISTS (
+SELECT 1 FROM pg_stat_activity
+WHERE wait_event_type = 'Lock' AND query LIKE '%UPDATE import_batches b%' AND $1 = ANY(pg_blocking_pids(pid)))`, blockerPID).Scan(&blocked)
+		if err != nil {
+			t.Fatalf("wait for confirm to block after reading reviews: %v", err)
+		}
+		if blocked {
+			break
+		}
+		select {
+		case <-done:
+			t.Fatalf("confirm finished before accept: %d %s", raceResponse.Code, raceResponse.Body.String())
+		case <-raceCtx.Done():
+			t.Fatal("confirm did not reach batch update")
+		case <-ticker.C:
+		}
+	}
+	res := postReview(raceCtx, mux, acceptPath, acceptForm)
 	if res.Code != http.StatusOK {
 		t.Fatalf("review accept status = %d, want 200; body=%s", res.Code, res.Body.String())
 	}
 	acceptEvents, acceptReviews := counts(acceptContainerID)
 	acceptSnapshot := projectionSnapshot(acceptContainerID)
-	resolvedAcceptBody := confirm(acceptBatchID, acceptRowID)
+	if err := lock.Commit(raceCtx); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if raceResponse.Code != http.StatusOK {
+		t.Fatalf("concurrent confirm = %d, want 200; body=%s", raceResponse.Code, raceResponse.Body.String())
+	}
+	resolvedAcceptBody := raceResponse.Body.String()
 	if strings.Contains(resolvedAcceptBody, fmt.Sprintf(`/reviews/%d/accept`, acceptReviewID)) ||
 		strings.Contains(resolvedAcceptBody, fmt.Sprintf(`/reviews/%d/reject`, acceptReviewID)) {
-		t.Fatalf("resolved accepted confirm still renders review forms: %s", resolvedAcceptBody)
+		t.Errorf("concurrent confirm still renders review forms: %s", resolvedAcceptBody)
 	}
 	if !strings.Contains(resolvedAcceptBody, `data-review-status="accepted"`) ||
 		!strings.Contains(resolvedAcceptBody, "accepted") || !strings.Contains(resolvedAcceptBody, "Принято") {
-		t.Fatalf("resolved accepted confirm missing final status: %s", resolvedAcceptBody)
+		t.Errorf("concurrent confirm missing final status: %s", resolvedAcceptBody)
 	}
 	acceptEventsAfter, acceptReviewsAfter := counts(acceptContainerID)
 	if acceptEventsAfter != acceptEvents || acceptReviewsAfter != acceptReviews || acceptEvents != 2 || acceptReviews != 1 {
@@ -437,6 +528,29 @@ FROM container_state WHERE container_id = $1`, containerID).Scan(&snapshot); err
 	}
 	if got := projectionSnapshot(acceptContainerID); got != acceptSnapshot {
 		t.Fatalf("repeat accepted confirm changed projection: %q -> %q", acceptSnapshot, got)
+	}
+	replaySame := postReview(ctx, mux, acceptPath, acceptForm)
+	if replaySame.Code != http.StatusOK {
+		t.Errorf("repeat accept with same payload status = %d, want 200; body=%s", replaySame.Code, replaySame.Body.String())
+	}
+	differentPayload := strings.Replace(correctionPayload, `"load_status":"empty"`, `"load_status":"full"`, 1)
+	replayDifferent := postReview(ctx, mux, acceptPath, url.Values{
+		"reason":             {"другое исправление"},
+		"correction_payload": {differentPayload},
+	})
+	if replayDifferent.Code != http.StatusConflict {
+		t.Errorf("repeat accept with different payload status = %d, want 409; body=%s", replayDifferent.Code, replayDifferent.Body.String())
+	}
+	replayReject := postReview(ctx, mux, fmt.Sprintf("/reviews/%d/reject", acceptReviewID), url.Values{"reason": {"отменить принятое"}})
+	if replayReject.Code != http.StatusConflict {
+		t.Errorf("reject after accept status = %d, want 409; body=%s", replayReject.Code, replayReject.Body.String())
+	}
+	acceptEventsReplay, acceptReviewsReplay := counts(acceptContainerID)
+	if acceptEventsReplay != acceptEvents || acceptReviewsReplay != acceptReviews {
+		t.Errorf("repeat decisions changed counts: events %d->%d reviews %d->%d", acceptEvents, acceptEventsReplay, acceptReviews, acceptReviewsReplay)
+	}
+	if got := projectionSnapshot(acceptContainerID); got != acceptSnapshot {
+		t.Errorf("repeat decisions changed projection: %q -> %q", acceptSnapshot, got)
 	}
 
 	// Reject flow: pending shows forms, rejected hides forms.
@@ -461,10 +575,7 @@ FROM container_state WHERE container_id = $1`, containerID).Scan(&snapshot); err
 		t.Fatalf("pending reject repeat confirm does not show review forms: %s", pendingRejectBody)
 	}
 	rejectForm := url.Values{"reason": {"дубль отклонён"}}
-	req = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/reviews/%d/reject", rejectReviewID), strings.NewReader(rejectForm.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	res = httptest.NewRecorder()
-	mux.ServeHTTP(res, req)
+	res = postReview(ctx, mux, fmt.Sprintf("/reviews/%d/reject", rejectReviewID), rejectForm)
 	if res.Code != http.StatusOK {
 		t.Fatalf("review reject status = %d, want 200; body=%s", res.Code, res.Body.String())
 	}
@@ -485,6 +596,62 @@ FROM container_state WHERE container_id = $1`, containerID).Scan(&snapshot); err
 	}
 	if got := projectionSnapshot(rejectContainerID); got != rejectSnapshot {
 		t.Fatalf("repeat rejected confirm changed projection: %q -> %q", rejectSnapshot, got)
+	}
+}
+
+func TestEventsPreviewAndConfirmRejectPlannedGates(t *testing.T) {
+	ctx := context.Background()
+	pool := eventsHandlerTestPool(t)
+	var dispatcherID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM users WHERE username = 'dispatcher'`).Scan(&dispatcherID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO containers (container_number, size_type_code) VALUES ('CSQU3054383', '22G1')`); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewEventsImportHandler(imports.NewEventsImporter(pool), func(*http.Request) (int64, string, error) {
+		return dispatcherID, "dispatcher", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := handler.Handler()
+	data := eventsHandlerWorkbook(t,
+		[]string{"CSQU3054383", "GATE_IN", "planned", "2026-12-01", "", "Терминал Северный", "full", "", "", "planned-in"},
+		[]string{"CSQU3054383", "GATE_OUT", "planned", "2026-12-02", "", "", "", "", "", "planned-out"},
+	)
+	assertInvalid := func(stage string, res *httptest.ResponseRecorder) {
+		t.Helper()
+		body := res.Body.String()
+		if res.Code != http.StatusOK || strings.Count(body, `<tr data-status="invalid"`) != 2 ||
+			!strings.Contains(body, "для GATE_IN planned_or_actual должен быть actual") ||
+			!strings.Contains(body, "для GATE_OUT planned_or_actual должен быть actual") {
+			t.Errorf("%s: expected both planned gates to be invalid with the same row-specific reason; status=%d body=%s", stage, res.Code, body)
+		}
+	}
+	preview := httptest.NewRecorder()
+	mux.ServeHTTP(preview, eventsMultipartPreviewRequest(t, data))
+	assertInvalid("preview", preview)
+
+	var batchID, firstID, lastID int64
+	if err := pool.QueryRow(ctx, `SELECT batch_id, min(id), max(id) FROM import_rows GROUP BY batch_id`).Scan(&batchID, &firstID, &lastID); err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{
+		"batch_id": {strconv.FormatInt(batchID, 10)},
+		"row_ids":  {strconv.FormatInt(firstID, 10), strconv.FormatInt(lastID, 10)},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/imports/events/confirm", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	confirm := httptest.NewRecorder()
+	mux.ServeHTTP(confirm, req)
+	assertInvalid("confirm", confirm)
+	var events, reviews, projections int
+	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM container_events), (SELECT count(*) FROM event_reviews), (SELECT count(*) FROM container_state)`).Scan(&events, &reviews, &projections); err != nil {
+		t.Fatal(err)
+	}
+	if events != 0 || reviews != 0 || projections != 0 {
+		t.Errorf("planned gate created events=%d reviews=%d projections=%d", events, reviews, projections)
 	}
 }
 

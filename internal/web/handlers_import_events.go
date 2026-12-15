@@ -163,8 +163,10 @@ func eventsStatusLabel(status string) string {
 
 func eventsReviewStatusLabel(status string) string {
 	switch status {
-	case "", "pending":
+	case "pending":
 		return "Ожидает решения"
+	case "":
+		return "Статус недоступен"
 	case "accepted":
 		return "Принято"
 	case "rejected":
@@ -205,14 +207,14 @@ func (h *EventsImportHandler) renderError(w http.ResponseWriter, status int, sta
 	h.render(w, status, page)
 }
 
-func (h *EventsImportHandler) dispatcherAuthor(w http.ResponseWriter, r *http.Request, stage string) (int64, string, bool) {
+func (h *EventsImportHandler) dispatcherAuthor(w http.ResponseWriter, r *http.Request) (int64, string, bool) {
 	id, role, err := h.CurrentAuthor(r)
 	if err != nil || id <= 0 {
 		http.Error(w, "Требуется вход.", http.StatusUnauthorized)
 		return 0, "", false
 	}
 	if role != "dispatcher" {
-		h.renderError(w, http.StatusForbidden, stage, "Недостаточно прав: импорт событий и разбор конфликтов доступны только диспетчеру.")
+		h.renderError(w, http.StatusForbidden, "error", "Недостаточно прав: импорт событий и разбор конфликтов доступны только диспетчеру.")
 		return 0, "", false
 	}
 	return id, role, true
@@ -221,8 +223,13 @@ func (h *EventsImportHandler) dispatcherAuthor(w http.ResponseWriter, r *http.Re
 func (h *EventsImportHandler) renderServiceError(w http.ResponseWriter, stage string, err error) {
 	status := http.StatusInternalServerError
 	message := "Не удалось выполнить операцию импорта событий. Повторите попытку."
+	var fieldErr imports.CorrectionFieldError
 	switch {
+	case errors.As(err, &fieldErr):
+		status = http.StatusBadRequest
+		message = fmt.Sprintf("Ошибка валидации коррекции: недопустимое поле %q.", fieldErr.Field)
 	case errors.Is(err, imports.ErrForbidden):
+		stage = "error"
 		status = http.StatusForbidden
 		message = "Недостаточно прав: импорт событий и разбор конфликтов доступны только диспетчеру."
 	case errors.Is(err, containers.ErrNotFound), errors.Is(err, imports.ErrBatchNotFound):
@@ -262,7 +269,7 @@ func (h *EventsImportHandler) handleEventsForm(w http.ResponseWriter, r *http.Re
 		http.Error(w, "Импорт событий недоступен.", http.StatusInternalServerError)
 		return
 	}
-	if _, _, ok := h.dispatcherAuthor(w, r, "upload"); !ok {
+	if _, _, ok := h.dispatcherAuthor(w, r); !ok {
 		return
 	}
 	h.render(w, http.StatusOK, h.newPage("upload"))
@@ -273,7 +280,7 @@ func (h *EventsImportHandler) handleEventsPreview(w http.ResponseWriter, r *http
 		http.Error(w, "Импорт событий недоступен.", http.StatusInternalServerError)
 		return
 	}
-	authorID, _, ok := h.dispatcherAuthor(w, r, "upload")
+	authorID, _, ok := h.dispatcherAuthor(w, r)
 	if !ok {
 		return
 	}
@@ -360,7 +367,7 @@ func (h *EventsImportHandler) handleEventsConfirm(w http.ResponseWriter, r *http
 		http.Error(w, "Импорт событий недоступен.", http.StatusInternalServerError)
 		return
 	}
-	authorID, _, ok := h.dispatcherAuthor(w, r, "upload")
+	authorID, _, ok := h.dispatcherAuthor(w, r)
 	if !ok {
 		return
 	}
@@ -421,7 +428,7 @@ func (h *EventsImportHandler) handleReviewAccept(w http.ResponseWriter, r *http.
 		http.Error(w, "Разбор конфликтов недоступен.", http.StatusInternalServerError)
 		return
 	}
-	authorID, role, ok := h.dispatcherAuthor(w, r, "review")
+	authorID, role, ok := h.dispatcherAuthor(w, r)
 	if !ok {
 		return
 	}
@@ -454,7 +461,7 @@ func (h *EventsImportHandler) handleReviewReject(w http.ResponseWriter, r *http.
 		http.Error(w, "Разбор конфликтов недоступен.", http.StatusInternalServerError)
 		return
 	}
-	authorID, role, ok := h.dispatcherAuthor(w, r, "review")
+	authorID, role, ok := h.dispatcherAuthor(w, r)
 	if !ok {
 		return
 	}

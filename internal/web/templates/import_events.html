@@ -102,7 +102,7 @@ code { word-break: break-all; }
 <section class="review" data-review-status="{{.ReviewStatus}}">
 <h3>Разбор конфликта №{{.ReviewID}} (строка {{.RowNo}})</h3>
 <p class="hint">{{.Reason}}</p>
-{{if or (eq .ReviewStatus "") (eq .ReviewStatus "pending")}}
+{{if eq .ReviewStatus "pending"}}
 <form method="post" action="/reviews/{{.ReviewID}}/accept">
 <p><label for="accept-reason-{{.ReviewID}}">Причина принятия</label><br><input id="accept-reason-{{.ReviewID}}" name="reason" type="text" required></p>
 <p><label for="accept-payload-{{.ReviewID}}">Новые значения осей (JSON-объект: target_event_id, location_mode, facility_id, last_facility_id, load_status, trip_status, trip_number)</label><br>

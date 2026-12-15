@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1021,8 +1022,8 @@ FROM event_reviews WHERE id = $1`, review1).Scan(
 		if marshalErr != nil {
 			t.Fatalf("marshal forbidden correction %s: %v", forbidden.field, marshalErr)
 		}
-		if err := env.events.AcceptReview(ctx, review1, env.dispatcherID, "dispatcher", "reason", payloadBytes); !errors.Is(err, ErrForbidden) {
-			t.Fatalf("accept correction with forbidden field %q error = %v, want ErrForbidden", forbidden.field, err)
+		if err := env.events.AcceptReview(ctx, review1, env.dispatcherID, "dispatcher", "reason", payloadBytes); !errors.Is(err, containers.ErrInvalid) || !strings.Contains(err.Error(), forbidden.field) {
+			t.Errorf("accept correction with forbidden field %q error = %v, want invalid naming field", forbidden.field, err)
 		}
 	}
 	if err := env.pool.QueryRow(ctx, `SELECT status, reviewed_by, reviewed_at, accepted_event_id FROM event_reviews WHERE id = $1`, review1).Scan(&reviewStatus, &reviewBy, &reviewAt, &acceptedEvent); err != nil {
@@ -1082,14 +1083,32 @@ FROM container_events WHERE container_id = $1 AND event_type = 'CORRECTION'`, ci
 		t.Fatalf("events after accept = %d, want 2", n)
 	}
 
-	if err := env.events.AcceptReview(ctx, review1, env.dispatcherID, "dispatcher", reason, correctionBytes); err != nil {
-		t.Fatalf("replay accept: %v", err)
+	if err := env.events.AcceptReview(ctx, review1, env.dispatcherID, "dispatcher", "changed reason", correctionBytes); err != nil {
+		t.Errorf("replay accept with same payload: %v", err)
+	}
+	for _, payload := range []json.RawMessage{
+		nil,
+		json.RawMessage(`null`),
+		json.RawMessage(`{"load_status":"empty","target_event_id":` + strconv.FormatInt(origEventID, 10) + `,"trip_status":"none","trip_number":"","location_mode":"at_facility","last_facility_id":` + strconv.FormatInt(env.facilitySouthID, 10) + `,"facility_id":` + strconv.FormatInt(env.facilitySouthID, 10) + `}`),
+	} {
+		if err := env.events.AcceptReview(ctx, review1, env.dispatcherID, "dispatcher", "changed reason", payload); err != nil {
+			t.Errorf("replay accept with empty/equivalent payload %s: %v", payload, err)
+		}
+	}
+	for _, payload := range []json.RawMessage{
+		json.RawMessage(`{"target_event_id":999999,"load_status":"full"}`),
+		json.RawMessage(`{"target_event_id":1,"location_mode":"at_facility","facility_id":1,"last_facility_id":1,"load_status":"empty","trip_status":"none","trip_number":"","tech_condition":"ok"}`),
+		json.RawMessage(`{`),
+	} {
+		if err := env.events.AcceptReview(ctx, review1, env.dispatcherID, "dispatcher", "changed reason", payload); !errors.Is(err, containers.ErrReviewDecided) {
+			t.Errorf("replay accept with different payload %s error = %v, want containers.ErrReviewDecided", payload, err)
+		}
 	}
 	if err := env.pool.QueryRow(ctx, `SELECT status, reviewed_by, reviewed_at, reason, accepted_event_id FROM event_reviews WHERE id = $1`, review1).Scan(&reviewStatus, &reviewBy, &reviewAt, &reviewReason, &acceptedEvent); err != nil {
 		t.Fatalf("reload accepted review: %v", err)
 	}
 	if reviewStatus != "accepted" || reviewBy == nil || *reviewBy != env.dispatcherID || reviewAt == nil ||
-		!reviewAt.Equal(acceptedAt) || acceptedEvent == nil || *acceptedEvent != corrID {
+		!reviewAt.Equal(acceptedAt) || reviewReason != reason || acceptedEvent == nil || *acceptedEvent != corrID {
 		t.Fatalf("review changed on replay accept: status=%q by=%v at=%v accepted=%v", reviewStatus, reviewBy, reviewAt, acceptedEvent)
 	}
 	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 2 {
@@ -1162,8 +1181,10 @@ FROM container_events WHERE container_id = $1 AND event_type = 'CORRECTION'`, ci
 	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 2 {
 		t.Fatalf("events after reject = %d, want 2", n)
 	}
-	if err := env.events.RejectReview(ctx, review2, env.dispatcherID, "dispatcher", rejectReason); err != nil {
-		t.Fatalf("replay reject: %v", err)
+	for _, reason := range []string{rejectReason, "changed rejection", ""} {
+		if err := env.events.RejectReview(ctx, review2, env.dispatcherID, "dispatcher", reason); err != nil {
+			t.Errorf("replay reject with reason %q: %v", reason, err)
+		}
 	}
 	if err := env.pool.QueryRow(ctx, `SELECT status, reviewed_at, reason FROM event_reviews WHERE id = $1`, review2).Scan(&reviewStatus, &reviewAt, &reviewReason); err != nil {
 		t.Fatalf("reload rejected review: %v", err)
@@ -1187,8 +1208,10 @@ FROM container_events WHERE container_id = $1 AND event_type = 'CORRECTION'`, ci
 		t.Fatalf("reviews after repeat confirm reject = %d, want 2", n)
 	}
 	env.assertProjection(cid, afterAccept)
-	if err := env.events.AcceptReview(ctx, review2, env.dispatcherID, "dispatcher", "accept after reject", correctionBytes); !errors.Is(err, containers.ErrReviewDecided) {
-		t.Fatalf("accept after reject error = %v, want containers.ErrReviewDecided", err)
+	for _, payload := range []json.RawMessage{correctionBytes, nil, json.RawMessage(`{"target_event_id":999999}`)} {
+		if err := env.events.AcceptReview(ctx, review2, env.dispatcherID, "dispatcher", "accept after reject", payload); !errors.Is(err, containers.ErrReviewDecided) {
+			t.Errorf("accept after reject with %s: %v, want ErrReviewDecided", payload, err)
+		}
 	}
 	env.assertProjection(cid, afterAccept)
 	if n := env.countRows(`SELECT COALESCE(MAX(append_seq), 0) FROM container_events WHERE container_id = $1`, cid); n != 2 {
@@ -1211,6 +1234,14 @@ func TestConfirmEventsDispatcherCorrectionFieldsAndTechPreservation(t *testing.T
 	if _, err := env.pool.Exec(ctx, `UPDATE container_state SET tech_condition = 'damaged' WHERE container_id = $1`, cid); err != nil {
 		t.Fatalf("set current tech condition: %v", err)
 	}
+	_, extraEvents := env.stageAndConfirm(ctx, "fields-extra.xlsx", DefaultEventsProducer, []eventTestRow{{
+		containerName: "CSQU3054383", eventType: "GATE_OUT", planned: "actual",
+		factDate: "2026-12-02", reason: "выезд перед коррекцией", rowID: "fields-extra",
+	}})
+	if len(extraEvents) != 1 || extraEvents[0].Status != StatusCreated || extraEvents[0].EventID == nil {
+		t.Fatalf("extra same-container event outcome = %+v", extraEvents)
+	}
+	extraEventID := *extraEvents[0].EventID
 	before, ok := env.projection(cid)
 	if !ok {
 		t.Fatal("projection missing after tech condition setup")
@@ -1249,8 +1280,8 @@ FROM event_reviews WHERE id = $1`, reviewID).Scan(&status, &reviewedBy, &reviewe
 		if status != "pending" || reviewedBy != nil || reviewedAt != nil || acceptedEvent != nil {
 			t.Fatalf("%s: review changed: status=%q by=%v at=%v accepted=%v", stage, status, reviewedBy, reviewedAt, acceptedEvent)
 		}
-		if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 1 {
-			t.Fatalf("%s: events = %d, want 1", stage, n)
+		if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 2 {
+			t.Fatalf("%s: events = %d, want 2", stage, n)
 		}
 		if n := env.countRows(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid); n != 1 {
 			t.Fatalf("%s: reviews = %d, want 1", stage, n)
@@ -1279,8 +1310,8 @@ FROM event_reviews WHERE id = $1`, reviewID).Scan(&status, &reviewedBy, &reviewe
 		if marshalErr != nil {
 			t.Fatalf("marshal forbidden field %s: %v", forbidden.field, marshalErr)
 		}
-		if err := env.events.AcceptReview(ctx, reviewID, env.dispatcherID, "dispatcher", "reason", payloadBytes); !errors.Is(err, ErrForbidden) {
-			t.Fatalf("forbidden field %q error = %v, want ErrForbidden", forbidden.field, err)
+		if err := env.events.AcceptReview(ctx, reviewID, env.dispatcherID, "dispatcher", "reason", payloadBytes); !errors.Is(err, containers.ErrInvalid) || !strings.Contains(err.Error(), forbidden.field) {
+			t.Fatalf("forbidden field %q error = %v, want invalid naming field", forbidden.field, err)
 		}
 		assertUnchanged("forbidden field " + forbidden.field)
 	}
@@ -1304,6 +1335,34 @@ FROM event_reviews WHERE id = $1`, reviewID).Scan(&status, &reviewedBy, &reviewe
 		assertUnchanged(fmt.Sprintf("invalid payload %d", i))
 	}
 
+	env.createContainer("CSQU3050080")
+	_, other := env.stageAndConfirm(ctx, "fields-other.xlsx", DefaultEventsProducer, []eventTestRow{{
+		containerName: "CSQU3050080", eventType: "GATE_IN", planned: "actual",
+		factDate: "2026-12-01", facility: "Терминал Северный", load: "full", rowID: "fields-other",
+	}})
+	if len(other) != 1 || other[0].EventID == nil {
+		t.Fatalf("other container outcome = %+v", other)
+	}
+	base["target_event_id"] = *other[0].EventID
+	foreignTarget, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.events.AcceptReview(ctx, reviewID, env.dispatcherID, "dispatcher", "foreign target", foreignTarget); !errors.Is(err, containers.ErrInvalid) {
+		t.Fatalf("correction targeting another container error = %v, want containers.ErrInvalid", err)
+	}
+	assertUnchanged("foreign target")
+	base["target_event_id"] = extraEventID
+	nonSourceTarget, err := json.Marshal(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.events.AcceptReview(ctx, reviewID, env.dispatcherID, "dispatcher", "non-source target", nonSourceTarget); !errors.Is(err, containers.ErrInvalid) {
+		t.Fatalf("correction targeting another container event error = %v, want containers.ErrInvalid", err)
+	}
+	assertUnchanged("non-source target")
+	base["target_event_id"] = origEventID
+
 	allowedBytes, err := json.Marshal(base)
 	if err != nil {
 		t.Fatalf("marshal allowed correction: %v", err)
@@ -1321,6 +1380,9 @@ SELECT id, payload FROM container_events WHERE container_id = $1 AND event_type 
 	if err := json.Unmarshal(corrPayload, &corrPayloadObj); err != nil {
 		t.Fatalf("decode correction payload: %v", err)
 	}
+	if corrPayloadObj["target_event_id"] != float64(origEventID) {
+		t.Fatalf("correction target_event_id = %v, want original event %d", corrPayloadObj["target_event_id"], origEventID)
+	}
 	if corrPayloadObj["tech_condition"] != "damaged" {
 		t.Fatalf("correction payload tech_condition = %v, want preserved damaged", corrPayloadObj["tech_condition"])
 	}
@@ -1336,8 +1398,38 @@ SELECT id, payload FROM container_events WHERE container_id = $1 AND event_type 
 		TechCondition: "damaged", Version: before.Version + 1,
 	}
 	env.assertProjection(cid, after)
-	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 2 {
-		t.Fatalf("events after movement correction = %d, want 2", n)
+	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 3 {
+		t.Fatalf("events after movement correction = %d, want 3", n)
+	}
+	var techEventID *int64
+	var techAt *time.Time
+	if err := env.pool.QueryRow(ctx, `SELECT tech_event_id, tech_at FROM container_state WHERE container_id = $1`, cid).Scan(&techEventID, &techAt); err != nil {
+		t.Fatalf("load technical axis refs: %v", err)
+	}
+	// Current T5 applies a full CORRECTION to all four axes, so the technical
+	// refs point at the correction event. The review contract for T5 may keep
+	// untouched-axis refs; accept either consistent representation here.
+	if techEventID == nil && techAt != nil || techEventID != nil && techAt == nil {
+		t.Fatalf("technical refs are inconsistent: event=%v at=%v", techEventID, techAt)
+	}
+	if techEventID != nil && *techEventID != corrID {
+		t.Fatalf("technical event ref = %d, want %d", *techEventID, corrID)
+	}
+	mismatch, err := env.store.RebuildAndCompare(ctx, cid)
+	if err != nil || mismatch {
+		t.Fatalf("RebuildAndCompare after correction = %v, %v, want false, nil", mismatch, err)
+	}
+	futureDate := time.Now().UTC().Add(48 * time.Hour).Format("2006-01-02")
+	_, lateOutcomes := env.stageAndConfirm(ctx, "fields-after.xlsx", DefaultEventsProducer, []eventTestRow{{
+		containerName: "CSQU3054383", eventType: "GATE_OUT", planned: "actual",
+		factDate: futureDate, reason: "выезд после коррекции", rowID: "fields-after",
+	}})
+	if len(lateOutcomes) != 1 || lateOutcomes[0].Status != StatusCreated || lateOutcomes[0].EventID == nil {
+		t.Fatalf("late-check after correction outcome = %+v, want created", lateOutcomes)
+	}
+	mismatch, err = env.store.RebuildAndCompare(ctx, cid)
+	if err != nil || mismatch {
+		t.Fatalf("RebuildAndCompare after late-check flow = %v, %v, want false, nil", mismatch, err)
 	}
 }
 
