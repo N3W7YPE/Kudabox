@@ -1,0 +1,3 @@
+database_url: postgres://kudabox:kudabox@localhost:5432/kudabox?sslmode=disable
+listen_addr: ":8080"
+photo_dir: ./data/photos
