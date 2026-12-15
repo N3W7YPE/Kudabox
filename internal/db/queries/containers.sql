@@ -47,7 +47,30 @@ WHERE source = $1 AND external_id = $2;
 INSERT INTO event_reviews (
     container_id, candidate_payload, source, external_id, status
 ) VALUES ($1, $2::jsonb, $3, $4, 'pending')
+ON CONFLICT DO NOTHING
 RETURNING id;
+
+-- name: FindPendingEventReview :one
+SELECT id
+FROM event_reviews
+WHERE container_id = $1
+  AND source = $2
+  AND external_id = $3
+  AND status = 'pending'
+  AND candidate_payload->>'payload_hash' = $4
+ORDER BY id
+LIMIT 1;
+
+-- name: GetConfirmingEventFact :one
+SELECT fact_date, date_only
+FROM container_events
+WHERE id = $1;
+
+-- name: ActiveLeaseFlag :one
+SELECT EXISTS (
+    SELECT 1 FROM leases
+    WHERE container_id = $1 AND status = 'active'
+) AS has_active_lease;
 
 -- name: ActiveContainerFlags :one
 SELECT
@@ -106,12 +129,28 @@ ON CONFLICT (container_id) DO UPDATE SET
     version = EXCLUDED.version,
     updated_at = now();
 
--- name: GetReducedState :one
+-- name: GetReducedStateSnapshot :one
 SELECT
-    location_mode, facility_id, last_facility_id,
-    load_status, trip_status, trip_number, tech_condition
-FROM container_state
-WHERE container_id = $1;
+    c.id IS NOT NULL AS container_exists,
+    cs.container_id IS NOT NULL AS has_state,
+    COALESCE(cs.location_mode, '') AS location_mode,
+    cs.facility_id,
+    cs.last_facility_id,
+    COALESCE(cs.load_status, '') AS load_status,
+    COALESCE(cs.trip_status, '') AS trip_status,
+    COALESCE(cs.trip_number, '') AS trip_number,
+    COALESCE(cs.tech_condition, '') AS tech_condition,
+    EXISTS (
+        SELECT 1 FROM leases l
+        WHERE l.container_id = c.id AND l.status = 'active'
+    ) AS has_active_lease,
+    EXISTS (
+        SELECT 1 FROM repair_jobs r
+        WHERE r.container_id = c.id AND r.completed_at IS NULL
+    ) AS has_active_repair
+FROM (SELECT $1::bigint AS id) AS q
+LEFT JOIN containers c ON c.id = q.id
+LEFT JOIN container_state cs ON cs.container_id = c.id;
 
 -- name: LockReviewForUpdate :one
 SELECT status

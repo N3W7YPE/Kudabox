@@ -34,6 +34,26 @@ var (
 	ErrInvalid       = errors.New("containers: invalid input")
 )
 
+// ConflictError описывает спорное событие, сохранённое в event_reviews.
+type ConflictError struct {
+	ReviewID        int64
+	ExistingEventID int64
+	Reason          string
+}
+
+// Error возвращает описание конфликта.
+func (e ConflictError) Error() string {
+	if e.Reason == "" {
+		return fmt.Sprintf("%v: review %d", ErrConflict, e.ReviewID)
+	}
+	return fmt.Sprintf("%v: %s (review %d)", ErrConflict, e.Reason, e.ReviewID)
+}
+
+// Unwrap связывает ConflictError с ErrConflict.
+func (e ConflictError) Unwrap() error {
+	return ErrConflict
+}
+
 // Gateway выполняет одну бизнес-команду в одной транзакции PostgreSQL под
 // блокировкой строки containers.
 type Gateway struct {
