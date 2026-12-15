@@ -1410,7 +1410,8 @@ func TestIsLateOrAmbiguousFact(t *testing.T) {
 		{"datetime incoming same day as date-only existing pending", at(15, 10, 0), false, at(15, 0, 0), true, true},
 		{"datetime incoming early local same local day as date-only existing pending", local(15, 0, 30), false, at(15, 0, 0), true, true},
 		{"datetime incoming at next local day start allowed", local(16, 0, 30), false, at(15, 0, 0), true, false},
-		{"datetime incoming at next UTC day start still same local day pending", at(15, 22, 30), false, at(15, 0, 0), true, true},
+		{"datetime incoming late local same local day as date-only existing pending", at(15, 21, 30), false, at(15, 0, 0), true, true},
+		{"datetime incoming at next local day UTC boundary allowed", at(15, 22, 30), false, at(15, 0, 0), true, false},
 		{"datetime incoming earlier than date-only existing pending", at(14, 23, 0), false, at(15, 0, 0), true, true},
 		{"date-only same day pending", at(15, 0, 0), true, at(15, 0, 0), true, true},
 		{"date-only next day allowed", at(16, 0, 0), true, at(15, 0, 0), true, false},
@@ -2947,7 +2948,6 @@ func TestRepeatCandidateAfterDecisionIsIdempotent(t *testing.T) {
 }
 
 func TestInvalidCandidateDoesNotCreateReview(t *testing.T) {
-	ctx := context.Background()
 	seed := func(t *testing.T, env *testEnv, cid int64, actor Actor) int64 {
 		t.Helper()
 		id, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "import", "sheet:1", "inv-candidate-seed", gateInEvent(env.facilityNorthID, "full", time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)))
