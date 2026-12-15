@@ -8,6 +8,7 @@ import (
 	"image"
 	_ "image/jpeg"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -27,6 +28,22 @@ func readTestdataFixture(t *testing.T, name string) []byte {
 
 func TestDemoRegistryFixtureParseAndImport(t *testing.T) {
 	data := readTestdataFixture(t, "demo_registry.xlsx")
+	rows := assertDemoRegistry(t, data)
+	limit := DefaultRowLimit()
+
+	swapped := SheetProfile{SheetName: "БПК Репозиция", NumberColumn: "B", TypeColumn: "C"}
+	if err := ValidateLayout([][]string{{"№", "Тип", "Номер контейнера"}}, swapped); !errors.Is(err, ErrLayout) {
+		t.Fatalf("ValidateLayout(swapped) error = %v, want ErrLayout", err)
+	}
+	if swappedRows, err := ParseRegistry(bytes.NewReader(data), swapped, limit); !errors.Is(err, ErrLayout) || swappedRows != nil {
+		t.Fatalf("ParseRegistry(swapped) rows=%d err=%v, want nil ErrLayout", len(swappedRows), err)
+	}
+
+	assertDemoRegistryImport(t, data, rows)
+}
+
+func assertDemoRegistry(t *testing.T, data []byte) []RegistryRow {
+	t.Helper()
 	limit := DefaultRowLimit()
 	if len(data) == 0 || int64(len(data)) > limit.MaxBytes {
 		t.Fatalf("demo_registry.xlsx size = %d bytes, want 1..%d", len(data), limit.MaxBytes)
@@ -40,21 +57,21 @@ func TestDemoRegistryFixtureParseAndImport(t *testing.T) {
 		t.Fatalf("ParseRegistry rows = %d, want 1002", len(rows))
 	}
 	parseCounts := make(map[string]int)
-	hasCSQU := false
 	for i, row := range rows {
 		parseCounts[row.Status]++
 		if row.RowNo != i+2 || row.Sheet != "БПК Репозиция" {
 			t.Fatalf("row[%d] row_no=%d sheet=%q, want row_no=%d sheet=БПК Репозиция", i, row.RowNo, row.Sheet, i+2)
 		}
-		if row.Status == StatusOK && row.NumberRaw == "CSQU3054383" {
-			hasCSQU = true
+		if i < 1000 {
+			// The demo series must contain only the designated synthetic IDs.
+			prefix := fmt.Sprintf("CSQU%06d", 305438+i)
+			if row.Status != StatusOK || len(row.NumberRaw) != 11 || row.NumberRaw[:10] != prefix || row.SizeTypeRaw != "20'DC" {
+				t.Fatalf("row[%d] = %+v, want valid %s with check digit and type 20'DC", i, row, prefix)
+			}
 		}
 	}
 	if parseCounts[StatusOK] != 1000 || parseCounts[StatusDuplicate] != 1 || parseCounts[StatusError] != 1 || len(parseCounts) != 3 {
 		t.Fatalf("parse counts = %v, want ok=1000 duplicate=1 error=1", parseCounts)
-	}
-	if !hasCSQU {
-		t.Fatalf("valid rows do not include CSQU3054383")
 	}
 	if rows[0].NumberRaw != "CSQU3054383" || rows[0].SizeTypeRaw != "20'DC" || rows[0].Status != StatusOK {
 		t.Fatalf("first valid row = %+v", rows[0])
@@ -68,14 +85,11 @@ func TestDemoRegistryFixtureParseAndImport(t *testing.T) {
 		t.Fatalf("bad checksum row = %+v", bad)
 	}
 
-	swapped := SheetProfile{SheetName: "БПК Репозиция", NumberColumn: "B", TypeColumn: "C"}
-	if err := ValidateLayout([][]string{{"№", "Тип", "Номер контейнера"}}, swapped); !errors.Is(err, ErrLayout) {
-		t.Fatalf("ValidateLayout(swapped) error = %v, want ErrLayout", err)
-	}
-	if swappedRows, err := ParseRegistry(bytes.NewReader(data), swapped, limit); !errors.Is(err, ErrLayout) || swappedRows != nil {
-		t.Fatalf("ParseRegistry(swapped) rows=%d err=%v, want nil ErrLayout", len(swappedRows), err)
-	}
+	return rows
+}
 
+func assertDemoRegistryImport(t *testing.T, data []byte, rows []RegistryRow) {
+	t.Helper()
 	env := newImportTestEnv(t)
 	ctx := context.Background()
 	hash := sha256Hex(data)
@@ -151,6 +165,12 @@ func TestDemoEventsFixtureParseAndImport(t *testing.T) {
 	}
 
 	data := readTestdataFixture(t, "demo_events.xlsx")
+	rows := assertDemoEvents(t, data)
+	assertDemoEventsImport(t, env, data, rows)
+}
+
+func assertDemoEvents(t *testing.T, data []byte) []EventRow {
+	t.Helper()
 	limit := DefaultRowLimit()
 	if len(data) == 0 || int64(len(data)) > limit.MaxBytes {
 		t.Fatalf("demo_events.xlsx size = %d bytes, want 1..%d", len(data), limit.MaxBytes)
@@ -176,8 +196,8 @@ func TestDemoEventsFixtureParseAndImport(t *testing.T) {
 		if row.Status != StatusOK || row.ParseReason != "" {
 			t.Fatalf("row[%d] status=%q reason=%q, want ok", i, row.Status, row.ParseReason)
 		}
-		if row.ContainerNumberNormalized != "CSQU3054383" {
-			t.Fatalf("row[%d] normalized container = %q, want CSQU3054383", i, row.ContainerNumberNormalized)
+		if row.ContainerNumberRaw != "CSQU3054383" || row.ContainerNumberNormalized != "CSQU3054383" {
+			t.Fatalf("row[%d] container raw=%q normalized=%q, want CSQU3054383", i, row.ContainerNumberRaw, row.ContainerNumberNormalized)
 		}
 		if row.EventType != wantTypes[i] {
 			t.Fatalf("row[%d] event_type = %q, want %q", i, row.EventType, wantTypes[i])
@@ -192,7 +212,7 @@ func TestDemoEventsFixtureParseAndImport(t *testing.T) {
 			t.Fatalf("row[%d] FactDate = %v (%v), want %v UTC", i, row.FactDate, row.FactDate.Location(), wantTimes[i])
 		}
 	}
-	if rows[0].PlannedOrActual != domain.Actual || rows[0].Facility != "Терминал Северный" || rows[0].LoadStatus != "empty" || rows[0].Reason != "Прибытие на терминал" {
+	if rows[0].PlannedOrActual != domain.Actual || rows[0].Facility != "Терминал Северный" || rows[0].LoadStatus != "empty" || rows[0].TripNumber != "" || rows[0].Reason != "Прибытие на терминал" {
 		t.Fatalf("row0 = %+v", rows[0])
 	}
 	if rows[1].PlannedOrActual != domain.Planned || rows[1].TripNumber != "TRIP-2048" || rows[1].Facility != "" || rows[1].LoadStatus != "" || rows[1].Reason != "Назначение перевозки" {
@@ -201,10 +221,16 @@ func TestDemoEventsFixtureParseAndImport(t *testing.T) {
 	if rows[2].PlannedOrActual != domain.Actual || rows[2].TripNumber != "TRIP-2048" || rows[2].Reason != "Перевозка отменена" || rows[2].Facility != "" || rows[2].LoadStatus != "" {
 		t.Fatalf("row2 = %+v", rows[2])
 	}
-	if rows[3].PlannedOrActual != domain.Actual || rows[3].Facility != "Терминал Северный" || rows[3].LoadStatus != "empty" || rows[3].Reason != "Прибытие на терминал" {
+	if rows[3].PlannedOrActual != domain.Actual || rows[3].Facility != "Терминал Северный" || rows[3].LoadStatus != "empty" || rows[3].TripNumber != "" || rows[3].Reason != "Прибытие на терминал" {
 		t.Fatalf("row3 = %+v", rows[3])
 	}
 
+	return rows
+}
+
+func assertDemoEventsImport(t *testing.T, env *eventsTestEnv, data []byte, rows []EventRow) {
+	t.Helper()
+	ctx := context.Background()
 	producer := "excel-v1"
 	eventsHash := sha256Hex(data)
 	eventsBatch, err := env.events.StageEvents(ctx, "demo_events.xlsx", eventsHash, producer, rows, env.dispatcherID)
@@ -304,7 +330,11 @@ func TestDemoEventsFixtureParseAndImport(t *testing.T) {
 }
 
 func TestDemoSampleJPEG(t *testing.T) {
-	data := readTestdataFixture(t, "sample.jpg")
+	assertDemoSampleJPEG(t, readTestdataFixture(t, "sample.jpg"))
+}
+
+func assertDemoSampleJPEG(t *testing.T, data []byte) {
+	t.Helper()
 	if len(data) == 0 || len(data) > 10<<20 {
 		t.Fatalf("sample.jpg size = %d bytes, want 1..%d", len(data), 10<<20)
 	}
@@ -315,8 +345,8 @@ func TestDemoSampleJPEG(t *testing.T) {
 	if err != nil {
 		t.Fatalf("image.DecodeConfig(sample.jpg): %v", err)
 	}
-	if format != "jpeg" || cfg.Width <= 0 || cfg.Height <= 0 {
-		t.Fatalf("DecodeConfig = format %q size %dx%d, want jpeg with positive size", format, cfg.Width, cfg.Height)
+	if format != "jpeg" || cfg.Width != 64 || cfg.Height != 64 {
+		t.Fatalf("DecodeConfig = format %q size %dx%d, want 64x64 jpeg", format, cfg.Width, cfg.Height)
 	}
 	img, decodedFormat, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
@@ -332,4 +362,89 @@ func TestDemoSampleJPEG(t *testing.T) {
 	if bytes.Contains(data, []byte("Exif\x00\x00")) {
 		t.Fatalf("sample.jpg unexpectedly contains EXIF metadata")
 	}
+}
+
+func TestDemoRegistryGenerator(t *testing.T) {
+	assertDemoRegistry(t, runDemoGenerator(t, "make_demo_registry.go", "registry.xlsx"))
+}
+
+func TestDemoEventsGenerator(t *testing.T) {
+	assertDemoEvents(t, runDemoGenerator(t, "make_demo_events.go", "events.xlsx"))
+}
+
+func TestDemoSampleGenerator(t *testing.T) {
+	assertDemoSampleJPEG(t, runDemoGenerator(t, "make_sample.go", "sample.jpg"))
+}
+
+func runDemoGenerator(t *testing.T, script, filename string) []byte {
+	t.Helper()
+	// go test runs from internal/imports; resolve go.mod from the module root.
+	out := filepath.Join(t.TempDir(), filename)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "run", filepath.Join("testdata", script), "-out", out)
+	cmd.Dir = filepath.Join("..", "..")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("run %s: %v\n%s", script, err, output)
+	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("read output of %s: %v", script, err)
+	}
+	return data
+}
+
+func TestDemoConflictFixtureParseAndImport(t *testing.T) {
+	data := readTestdataFixture(t, "demo_registry_conflict.xlsx")
+	rows := assertDemoConflictRegistry(t, data)
+	env := newImportTestEnv(t)
+	ctx := context.Background()
+	batchID, err := env.importer.StageRegistry(ctx, "demo_registry_conflict.xlsx", sha256Hex(data), RegistryProfile, rows, env.dispatcherID)
+	if err != nil {
+		t.Fatalf("StageRegistry conflict fixture: %v", err)
+	}
+	outcomes, err := env.importer.ConfirmRegistry(ctx, batchID, env.batchRowIDs(batchID), env.dispatcherID)
+	if err != nil {
+		t.Fatalf("ConfirmRegistry conflict fixture: %v", err)
+	}
+	wantOutcomes := []string{StatusCreated, StatusConflict, StatusCreated, StatusDuplicate}
+	if len(outcomes) != len(wantOutcomes) {
+		t.Fatalf("conflict outcomes len = %d, want %d", len(outcomes), len(wantOutcomes))
+	}
+	for i, want := range wantOutcomes {
+		if outcomes[i].RowNo != i+2 || outcomes[i].Status != want {
+			t.Fatalf("conflict outcome[%d] = %+v, want row %d status %q", i, outcomes[i], i+2, want)
+		}
+	}
+	if outcomes[1].Reason == "" {
+		t.Fatalf("conflict outcome reason empty")
+	}
+	if got := env.containerCount(); got != 2 {
+		t.Fatalf("containers after conflict fixture = %d, want 2", got)
+	}
+}
+
+func TestDemoConflictGenerator(t *testing.T) {
+	assertDemoConflictRegistry(t, runDemoGenerator(t, "make_demo_conflict.go", "registry_conflict.xlsx"))
+}
+
+func assertDemoConflictRegistry(t *testing.T, data []byte) []RegistryRow {
+	t.Helper()
+	rows, err := ParseRegistry(bytes.NewReader(data), RegistryProfile, DefaultRowLimit())
+	if err != nil {
+		t.Fatalf("ParseRegistry conflict fixture: %v", err)
+	}
+	if len(rows) != 4 {
+		t.Fatalf("conflict fixture rows = %d, want 4", len(rows))
+	}
+	wantStatuses := []string{StatusOK, StatusConflict, StatusOK, StatusDuplicate}
+	for i, want := range wantStatuses {
+		if rows[i].RowNo != i+2 || rows[i].Sheet != "БПК Репозиция" || rows[i].Status != want {
+			t.Fatalf("conflict row[%d] = %+v, want row %d status %q", i, rows[i], i+2, want)
+		}
+	}
+	if rows[1].Reason == "" {
+		t.Fatalf("conflict row reason empty")
+	}
+	return rows
 }
