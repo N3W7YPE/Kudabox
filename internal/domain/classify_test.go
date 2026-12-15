@@ -1,0 +1,371 @@
+package domain
+
+import (
+	"reflect"
+	"testing"
+)
+
+func clsState(location string, facility *int64, last *int64, load, trip, tripNumber, tech string) AxisState {
+	return AxisState{
+		LocationMode:   location,
+		FacilityID:     facility,
+		LastFacilityID: last,
+		LoadStatus:     load,
+		TripStatus:     trip,
+		TripNumber:     tripNumber,
+		TechCondition:  tech,
+	}
+}
+
+func fleetIdleState() AxisState {
+	return clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "ok")
+}
+
+func TestClassifyFleetMatrix(t *testing.T) {
+	idleZeroTrip := fleetIdleState()
+	idleZeroTrip.TripStatus = ""
+
+	matrix := []struct {
+		name    string
+		state   AxisState
+		flags   Flags
+		pending bool
+		want    Bucket
+	}{
+		{
+			name:    "pending review overrides idle",
+			state:   fleetIdleState(),
+			pending: true,
+			want:    BucketOnReview,
+		},
+		{
+			name:  "fresh imported unknown axes",
+			state: AxisState{},
+			want:  BucketOnReview,
+		},
+		{
+			name:  "active repair",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "in_repair"),
+			want:  BucketInRepair,
+		},
+		{
+			name:  "active trip",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "active", "T-1", "ok"),
+			want:  BucketInUse,
+		},
+		{
+			name:  "physical transit",
+			state: clsState("in_transit", nil, int64Ptr(1), "empty", "none", "", "ok"),
+			want:  BucketInUse,
+		},
+		{
+			name:  "active lease",
+			state: fleetIdleState(),
+			flags: Flags{HasActiveLease: true},
+			want:  BucketInUse,
+		},
+		{
+			name:  "confirmed idle",
+			state: fleetIdleState(),
+			want:  BucketIdle,
+		},
+		{
+			name:  "awaiting survey",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "empty", "none", "", "awaiting_survey"),
+			want:  BucketUnavailable,
+		},
+	}
+
+	counts := make(map[Bucket]int)
+	for _, tc := range matrix {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Classify(tc.state, tc.flags, tc.pending)
+			counts[got]++
+			if got != tc.want {
+				t.Errorf("Classify(%+v, %+v, %v) = %q, want %q", tc.state, tc.flags, tc.pending, got, tc.want)
+			}
+		})
+	}
+
+	sum := 0
+	for _, count := range counts {
+		sum += count
+	}
+	if sum != len(matrix) {
+		t.Errorf("bucket sum = %d, want fleet size %d", sum, len(matrix))
+	}
+	wantCounts := map[Bucket]int{
+		BucketOnReview:    2,
+		BucketInRepair:    1,
+		BucketInUse:       3,
+		BucketIdle:        1,
+		BucketUnavailable: 1,
+	}
+	if !reflect.DeepEqual(counts, wantCounts) {
+		t.Errorf("bucket counts = %v, want %v", counts, wantCounts)
+	}
+
+	zeroTripState := clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "ok")
+	if got := Classify(idleZeroTrip, Flags{}, false); got != BucketIdle {
+		t.Errorf("empty trip status treated as idle = %q, want %q", got, BucketIdle)
+	}
+	if got := Classify(zeroTripState, Flags{}, false); got != BucketIdle {
+		t.Errorf("idle state = %q, want %q", got, BucketIdle)
+	}
+}
+
+func TestClassifyPriority(t *testing.T) {
+	idleZeroTrip := fleetIdleState()
+	idleZeroTrip.TripStatus = ""
+
+	tests := []struct {
+		name    string
+		state   AxisState
+		flags   Flags
+		pending bool
+		want    Bucket
+	}{
+		{
+			name:    "on_review beats in_repair by pending flag",
+			state:   clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "in_repair"),
+			flags:   Flags{HasActiveRepair: true},
+			pending: true,
+			want:    BucketOnReview,
+		},
+		{
+			name:  "on_review beats in_repair by conflict",
+			state: clsState("at_facility", nil, int64Ptr(1), "full", "none", "", "in_repair"),
+			flags: Flags{HasActiveRepair: true},
+			want:  BucketOnReview,
+		},
+		{
+			name:  "on_review beats in_use by conflict",
+			state: clsState("at_facility", nil, int64Ptr(1), "full", "active", "T-1", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:    "on_review beats in_use by pending flag",
+			state:   clsState("in_transit", nil, int64Ptr(1), "empty", "none", "", "ok"),
+			pending: true,
+			want:    BucketOnReview,
+		},
+		{
+			name:    "on_review beats idle by pending flag",
+			state:   fleetIdleState(),
+			pending: true,
+			want:    BucketOnReview,
+		},
+		{
+			name:  "on_review beats idle by invalid enum",
+			state: clsState("warehouse", nil, int64Ptr(1), "full", "none", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "in_repair beats in_use",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "active", "T-1", "in_repair"),
+			want:  BucketInRepair,
+		},
+		{
+			name:  "in_repair flag beats in_use",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "active", "T-1", "ok"),
+			flags: Flags{HasActiveRepair: true, HasActiveLease: true},
+			want:  BucketInRepair,
+		},
+		{
+			name:  "in_repair beats idle by flag",
+			state: fleetIdleState(),
+			flags: Flags{HasActiveRepair: true},
+			want:  BucketInRepair,
+		},
+		{
+			name:  "in_use beats idle by trip",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "active", "T-1", "ok"),
+			want:  BucketInUse,
+		},
+		{
+			name:  "in_use beats idle by transit",
+			state: clsState("in_transit", nil, int64Ptr(1), "full", "none", "", "ok"),
+			want:  BucketInUse,
+		},
+		{
+			name:  "in_use beats idle by lease",
+			state: fleetIdleState(),
+			flags: Flags{HasActiveLease: true},
+			want:  BucketInUse,
+		},
+		{
+			name:  "in_use beats unavailable by trip",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "active", "T-1", "damaged"),
+			want:  BucketInUse,
+		},
+		{
+			name:  "in_use beats unavailable by transit",
+			state: clsState("in_transit", nil, int64Ptr(1), "empty", "none", "", "awaiting_survey"),
+			want:  BucketInUse,
+		},
+		{
+			name:  "in_use beats unavailable by lease",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "awaiting_survey"),
+			flags: Flags{HasActiveLease: true},
+			want:  BucketInUse,
+		},
+		{
+			name:  "idle confirmed",
+			state: fleetIdleState(),
+			want:  BucketIdle,
+		},
+		{
+			name:  "zero trip status means none",
+			state: idleZeroTrip,
+			want:  BucketIdle,
+		},
+		{
+			name:  "unavailable awaiting survey",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "empty", "none", "", "awaiting_survey"),
+			want:  BucketUnavailable,
+		},
+		{
+			name:  "unavailable damaged without repair",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "damaged"),
+			want:  BucketUnavailable,
+		},
+		{
+			name:  "unavailable awaiting survey flag",
+			state: fleetIdleState(),
+			flags: Flags{AwaitingSurvey: true},
+			want:  BucketUnavailable,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Classify(tc.state, tc.flags, tc.pending)
+			if got != tc.want {
+				t.Errorf("Classify(%+v, %+v, %v) = %q, want %q", tc.state, tc.flags, tc.pending, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifyConflictsAndUnknownAxes(t *testing.T) {
+	tests := []struct {
+		name    string
+		state   AxisState
+		flags   Flags
+		pending bool
+		want    Bucket
+	}{
+		{
+			name:    "pending review flag",
+			state:   fleetIdleState(),
+			pending: true,
+			want:    BucketOnReview,
+		},
+		{
+			name:  "zero axis state",
+			state: AxisState{},
+			want:  BucketOnReview,
+		},
+		{
+			name:  "location unknown",
+			state: clsState("unknown", nil, int64Ptr(1), "full", "none", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "location invalid enum",
+			state: clsState("warehouse", nil, int64Ptr(1), "full", "none", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "empty location means unknown",
+			state: clsState("", nil, int64Ptr(1), "full", "none", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "load unknown",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "unknown", "none", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "load invalid enum",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "half", "none", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "empty load means unknown",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "", "none", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "tech unknown",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "unknown"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "tech invalid enum",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "broken"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "empty tech means unknown",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", ""),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "at_facility without facility",
+			state: clsState("at_facility", nil, int64Ptr(1), "full", "none", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "at_facility with zero facility",
+			state: clsState("at_facility", int64Ptr(0), int64Ptr(1), "full", "none", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "unknown location with facility",
+			state: clsState("unknown", int64Ptr(1), int64Ptr(1), "full", "none", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "in_transit with facility",
+			state: clsState("in_transit", int64Ptr(1), int64Ptr(1), "empty", "none", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "trip status invalid enum",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "done", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "active trip with empty number",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "active", "", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "active trip with whitespace number",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "active", "   ", "ok"),
+			want:  BucketOnReview,
+		},
+		{
+			name:  "unknown load beats active lease",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "unknown", "none", "", "ok"),
+			flags: Flags{HasActiveLease: true},
+			want:  BucketOnReview,
+		},
+		{
+			name:  "invalid trip status beats active lease",
+			state: clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "done", "", "ok"),
+			flags: Flags{HasActiveLease: true},
+			want:  BucketOnReview,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Classify(tc.state, tc.flags, tc.pending)
+			if got != tc.want {
+				t.Errorf("Classify(%+v, %+v, %v) = %q, want %q", tc.state, tc.flags, tc.pending, got, tc.want)
+			}
+		})
+	}
+}
