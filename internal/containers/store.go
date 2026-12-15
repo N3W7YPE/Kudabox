@@ -71,7 +71,9 @@ ON CONFLICT DO NOTHING
 RETURNING id`
 
 	selectReviewByCandidateSQL = `
-SELECT id, status
+SELECT id, status,
+       COALESCE((candidate_payload->>'existing_event_id')::bigint, 0),
+       COALESCE(candidate_payload->>'pending_reason', '')
 FROM event_reviews
 WHERE container_id = $1
   AND source = $2
@@ -80,7 +82,7 @@ WHERE container_id = $1
 ORDER BY id
 LIMIT 1`
 
-	markAvailabilityNeedsReviewSQL = `
+	updateAvailabilityReasonSQL = `
 UPDATE container_state
 SET availability_reason = $2
 WHERE container_id = $1
@@ -605,6 +607,10 @@ func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 		return nil
 	}
 
+	var (
+		identityConflict        bool
+		identityExistingEventID int64
+	)
 	if externalID != "" {
 		existingID, existingContainerID, existingHash, found, err := findExistingEvent(ctx, tx.tx, source, externalID)
 		if err != nil {
@@ -614,11 +620,30 @@ func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 			if existingHash == payloadHash && existingContainerID == containerID {
 				return 0, 0, ErrDuplicate
 			}
-			if err := ensureValidated(); err != nil {
-				return 0, 0, err
-			}
-			return 0, 0, s.insertOrGetConflictReview(ctx, tx, containerID, authorID, source, sourceRef, externalID, externalID, ev, canonicalPayload, payloadHash, factDate, existingID, conflictReasonIdentity)
+			identityConflict = true
+			identityExistingEventID = existingID
 		}
+	}
+
+	reviewExternalID := externalID
+	if reviewExternalID == "" {
+		reviewExternalID = "late:" + payloadHash
+	}
+	candidateReason := conflictReasonLate
+	candidateExistingEventID := int64(0)
+	if identityConflict {
+		candidateReason = conflictReasonIdentity
+		candidateExistingEventID = identityExistingEventID
+	}
+	if err := s.existingCandidateReviewError(ctx, tx, containerID, source, reviewExternalID, payloadHash, candidateExistingEventID, candidateReason); err != nil {
+		return 0, 0, err
+	}
+
+	if identityConflict {
+		if err := ensureValidated(); err != nil {
+			return 0, 0, err
+		}
+		return 0, 0, s.insertOrGetConflictReview(ctx, tx, containerID, authorID, source, sourceRef, reviewExternalID, externalID, ev, canonicalPayload, payloadHash, factDate, identityExistingEventID, conflictReasonIdentity)
 	}
 
 	if err := ensureValidated(); err != nil {
@@ -631,10 +656,6 @@ func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 			return 0, 0, fmt.Errorf("check late event: %w", err)
 		}
 		if late {
-			reviewExternalID := externalID
-			if reviewExternalID == "" {
-				reviewExternalID = "late:" + payloadHash
-			}
 			return 0, 0, s.insertOrGetConflictReview(ctx, tx, containerID, authorID, source, sourceRef, reviewExternalID, externalID, ev, canonicalPayload, payloadHash, factDate, blockingEventID, conflictReasonLate)
 		}
 	}
@@ -706,14 +727,45 @@ func (s *Store) insertOrGetConflictReview(ctx context.Context, tx *Tx, container
 	reviewStatus := "pending"
 	err = tx.tx.QueryRow(ctx, insertPendingReviewSQL, containerID, string(candidateBytes), source, reviewExternalID).Scan(&reviewID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		err = tx.tx.QueryRow(ctx, selectReviewByCandidateSQL, containerID, source, reviewExternalID, payloadHash).Scan(&reviewID, &reviewStatus)
+		var storedExistingEventID int64
+		var storedReason string
+		err = tx.tx.QueryRow(ctx, selectReviewByCandidateSQL, containerID, source, reviewExternalID, payloadHash).Scan(&reviewID, &reviewStatus, &storedExistingEventID, &storedReason)
+		if storedExistingEventID > 0 {
+			existingEventID = storedExistingEventID
+		}
+		if storedReason != "" {
+			pendingReason = storedReason
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("insert pending event review: %w", err)
 	}
+	return finalizeConflictReview(ctx, tx, containerID, reviewID, reviewStatus, existingEventID, pendingReason)
+}
+
+func (s *Store) existingCandidateReviewError(ctx context.Context, tx *Tx, containerID int64, source, reviewExternalID, payloadHash string, existingEventID int64, pendingReason string) error {
+	var reviewID, storedExistingEventID int64
+	var reviewStatus, storedReason string
+	err := tx.tx.QueryRow(ctx, selectReviewByCandidateSQL, containerID, source, reviewExternalID, payloadHash).Scan(&reviewID, &reviewStatus, &storedExistingEventID, &storedReason)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lookup existing event review: %w", err)
+	}
+	if storedExistingEventID > 0 {
+		existingEventID = storedExistingEventID
+	}
+	if storedReason != "" {
+		pendingReason = storedReason
+	}
+	return finalizeConflictReview(ctx, tx, containerID, reviewID, reviewStatus, existingEventID, pendingReason)
+}
+
+func finalizeConflictReview(ctx context.Context, tx *Tx, containerID, reviewID int64, reviewStatus string, existingEventID int64, reason string) error {
 	switch reviewStatus {
 	case "pending":
-		if _, err := tx.tx.Exec(ctx, markAvailabilityNeedsReviewSQL, containerID, availabilityNeedsReview); err != nil {
+		if _, err := tx.tx.Exec(ctx, updateAvailabilityReasonSQL, containerID, availabilityNeedsReview); err != nil {
 			return fmt.Errorf("mark container availability needs_review: %w", err)
 		}
 	case "accepted", "rejected":
@@ -723,7 +775,38 @@ func (s *Store) insertOrGetConflictReview(ctx context.Context, tx *Tx, container
 		return fmt.Errorf("%w: review %d has invalid status %q", ErrInvalid, reviewID, reviewStatus)
 	}
 	tx.conflictReviewInserted = true
-	return ConflictError{ReviewID: reviewID, ExistingEventID: existingEventID, Reason: pendingReason, ReviewStatus: reviewStatus}
+	return ConflictError{ReviewID: reviewID, ExistingEventID: existingEventID, Reason: reason, ReviewStatus: reviewStatus}
+}
+
+// refreshAvailabilityReason пересчитывает availability_reason по текущей
+// проекции, активным флагам и оставшимся pending-ревью, не меняя оси,
+// ссылки и версию. Если строки проекции нет, обновление пропускается.
+func (s *Store) refreshAvailabilityReason(ctx context.Context, tx *Tx, containerID, excludePendingReviewID int64) error {
+	proj, found, err := loadProjection(ctx, tx.tx, containerID)
+	if err != nil {
+		return fmt.Errorf("load container projection: %w", err)
+	}
+	if !found {
+		return nil
+	}
+	var hasActiveLease, hasActiveRepair bool
+	if err := tx.tx.QueryRow(ctx, activeFlagsSQL, containerID, 0).Scan(&hasActiveLease, &hasActiveRepair); err != nil {
+		return fmt.Errorf("load active flags: %w", err)
+	}
+	flags := domain.Flags{
+		HasActiveLease:  hasActiveLease,
+		HasActiveRepair: hasActiveRepair,
+		AwaitingSurvey:  proj.state.TechCondition == "awaiting_survey",
+	}
+	var pending bool
+	if err := tx.tx.QueryRow(ctx, hasPendingReviewSQL, containerID, excludePendingReviewID).Scan(&pending); err != nil {
+		return fmt.Errorf("load pending review flag: %w", err)
+	}
+	reason := availabilityReasonForState(proj.state, flags, pending)
+	if _, err := tx.tx.Exec(ctx, updateAvailabilityReasonSQL, containerID, reason); err != nil {
+		return fmt.Errorf("update container availability reason: %w", err)
+	}
+	return nil
 }
 
 func buildCandidatePayload(containerID, authorID int64, source, sourceRef, candidateExternalID string, ev domain.Event, canonicalPayload []byte, payloadHash string, factDate time.Time, existingEventID int64, pendingReason string) ([]byte, error) {
@@ -1037,6 +1120,9 @@ func (s *Store) ApplyAcceptedReview(ctx context.Context, tx *Tx, reviewID, revie
 		}
 		if tag.RowsAffected() != 1 {
 			return fmt.Errorf("reject review %d affected %d rows", reviewID, tag.RowsAffected())
+		}
+		if err := s.refreshAvailabilityReason(ctx, tx, tx.containerID, reviewID); err != nil {
+			return err
 		}
 		tx.otherMutation = true
 		return nil
