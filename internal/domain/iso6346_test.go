@@ -203,3 +203,36 @@ func TestNormalizeForSearch(t *testing.T) {
 		})
 	}
 }
+
+func TestContainerNumberWhitespaceContract(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr error
+	}{
+		{name: "ASCII spaces inside and at edges", raw: "  csqu  305  4383  ", want: "CSQU3054383"},
+		{name: "outer tab newline and NBSP", raw: "\t\u00a0csqu3054383\u00a0\n", want: "CSQU3054383"},
+		{name: "internal tab", raw: "csqu\t3054383", want: "CSQU\t3054383", wantErr: ErrFormat},
+		{name: "internal newline", raw: "csqu\n3054383", want: "CSQU\n3054383", wantErr: ErrFormat},
+		{name: "internal NBSP", raw: "csqu\u00a03054383", want: "CSQU\u00a03054383", wantErr: ErrFormat},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Normalize(tc.raw); got != tc.want {
+				t.Errorf("Normalize(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+			if got := NormalizeForSearch(tc.raw); got != tc.want {
+				t.Errorf("NormalizeForSearch(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+			got, err := ValidateContainerNumber(tc.raw)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ValidateContainerNumber(%q) error = %v, want %v", tc.raw, err, tc.wantErr)
+			}
+			if tc.wantErr == nil && got.Number != tc.want {
+				t.Errorf("ValidateContainerNumber(%q).Number = %q, want %q", tc.raw, got.Number, tc.want)
+			}
+		})
+	}
+}
