@@ -123,6 +123,7 @@ type importEventsOutcomeView struct {
 	ReviewID          *int64
 	ReviewStatus      string
 	ReviewStatusLabel string
+	ReviewRejectOnly  bool
 }
 
 type importEventsPage struct {
@@ -224,7 +225,11 @@ func (h *EventsImportHandler) renderServiceError(w http.ResponseWriter, stage st
 	status := http.StatusInternalServerError
 	message := "Не удалось выполнить операцию импорта событий. Повторите попытку."
 	var fieldErr imports.CorrectionFieldError
+	var rejectOnlyErr imports.ReviewRejectOnlyError
 	switch {
+	case errors.As(err, &rejectOnlyErr):
+		status = http.StatusBadRequest
+		message = "Конфликт external_id между контейнерами можно только отклонить; принятие недоступно."
 	case errors.As(err, &fieldErr):
 		status = http.StatusBadRequest
 		message = fmt.Sprintf("Ошибка валидации коррекции: недопустимое поле %q.", fieldErr.Field)
@@ -412,6 +417,7 @@ func (h *EventsImportHandler) handleEventsConfirm(w http.ResponseWriter, r *http
 			ReviewID:          outcome.ReviewID,
 			ReviewStatus:      outcome.ReviewStatus,
 			ReviewStatusLabel: eventsReviewStatusLabel(outcome.ReviewStatus),
+			ReviewRejectOnly:  outcome.ReviewRejectOnly,
 		})
 	}
 	h.render(w, http.StatusOK, page)

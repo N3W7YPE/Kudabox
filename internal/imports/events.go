@@ -54,6 +54,23 @@ func (e CorrectionFieldError) Error() string {
 
 func (e CorrectionFieldError) Unwrap() error { return containers.ErrInvalid }
 
+// ReviewRejectOnlyError сообщает, что конфликт external_id относится к разным
+// контейнерам: принятие такого кандидата запрещено контрактом T5/T8, решение
+// может быть только отклонено (reject). Ошибка валидации, а не запрета роли.
+type ReviewRejectOnlyError struct {
+	ReviewID int64
+	Reason   string
+}
+
+func (e ReviewRejectOnlyError) Error() string {
+	if e.Reason == "" {
+		return fmt.Sprintf("review %d: cross-container external_id conflict is reject-only", e.ReviewID)
+	}
+	return fmt.Sprintf("review %d: %s", e.ReviewID, e.Reason)
+}
+
+func (e ReviewRejectOnlyError) Unwrap() error { return containers.ErrInvalid }
+
 var producerNamespacePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 // EventRow описывает одну разобранную строку шаблона событий v1.
@@ -85,6 +102,9 @@ type EventOutcome struct {
 	EventID      *int64
 	ReviewID     *int64
 	ReviewStatus string
+	// ReviewRejectOnly означает cross-container external_id conflict:
+	// принятие запрещено (ReviewRejectOnlyError), T9 показывает только reject.
+	ReviewRejectOnly bool
 }
 
 // StagedEventRow описывает сохраненную сервером строку загрузки событий.
@@ -109,7 +129,10 @@ type StagedEventRow struct {
 	EventID                   *int64
 	ReviewID                  *int64
 	ReviewStatus              string
-	Processed                 bool
+	// ReviewRejectOnly отмечает cross-container external_id conflict для T9:
+	// в интерфейсе доступно только отклонение, без формы принятия.
+	ReviewRejectOnly bool
+	Processed        bool
 }
 
 type eventValidationInput struct {
@@ -171,8 +194,17 @@ func classifyEventInput(in eventValidationInput) (string, string) {
 	if planned != string(domain.Planned) && planned != string(domain.Actual) {
 		return StatusError, "planned_or_actual должен быть planned или actual"
 	}
-	if planned == string(domain.Planned) && (eventType == domain.EventGateIn || eventType == domain.EventGateOut) {
-		return StatusInvalid, fmt.Sprintf("для %s planned_or_actual должен быть actual", eventType)
+	switch eventType {
+	case domain.EventGateIn, domain.EventGateOut:
+		if planned != string(domain.Actual) {
+			return StatusInvalid, fmt.Sprintf("для %s planned_or_actual должен быть actual", eventType)
+		}
+	case domain.EventTripAssigned:
+		if planned != string(domain.Planned) {
+			return StatusInvalid, "для TRIP_ASSIGNED planned_or_actual должен быть planned"
+		}
+	case domain.EventTripReleased:
+		// TRIP_RELEASED допускает planned и actual.
 	}
 	if in.FactDateError != "" {
 		return StatusError, in.FactDateError
@@ -705,9 +737,14 @@ func (im *EventsImporter) EventsBatchRows(ctx context.Context, batchID int64, au
 	rows, err := im.pool.Query(ctx, `
 SELECT r.id, r.row_no, r.sheet_name, r.raw_payload, r.status, r.reason,
        r.container_id, r.created_event_id, r.event_review_id, r.processed_at IS NOT NULL,
-       COALESCE(er.status, '')
+       COALESCE(er.status, ''),
+       COALESCE(ce.container_id IS NOT NULL AND ce.container_id <> er.container_id, false)
 FROM import_rows r
 LEFT JOIN event_reviews er ON er.id = r.event_review_id
+LEFT JOIN container_events ce ON ce.id = CASE
+    WHEN (er.candidate_payload->>'existing_event_id') ~ '^[0-9]+$'
+    THEN (er.candidate_payload->>'existing_event_id')::bigint
+END
 WHERE r.batch_id = $1
 ORDER BY r.row_no, r.id`, batchID)
 	if err != nil {
@@ -724,9 +761,10 @@ ORDER BY r.row_no, r.id`, batchID)
 			containerID, eventID, reviewID        *int64
 			processed                             bool
 			reviewStatus                          string
+			reviewRejectOnly                      bool
 		)
 		if err := rows.Scan(&id, &rowNoInt, &sheetName, &rawBytes, &storedStatus, &storedReason,
-			&containerID, &eventID, &reviewID, &processed, &reviewStatus); err != nil {
+			&containerID, &eventID, &reviewID, &processed, &reviewStatus, &reviewRejectOnly); err != nil {
 			return nil, fmt.Errorf("scan import row: %w", err)
 		}
 		row, err := eventRowFromPayload(rawBytes)
@@ -754,6 +792,7 @@ ORDER BY r.row_no, r.id`, batchID)
 			EventID:                   eventID,
 			ReviewID:                  reviewID,
 			ReviewStatus:              reviewStatus,
+			ReviewRejectOnly:          reviewRejectOnly,
 			Processed:                 processed,
 		})
 	}
@@ -1056,19 +1095,30 @@ func (im *EventsImporter) refreshOutcomeReviewStatuses(ctx context.Context, outc
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := im.pool.Query(ctx, `SELECT id, status FROM event_reviews WHERE id = ANY($1::bigint[])`, ids)
+	rows, err := im.pool.Query(ctx, `
+SELECT er.id, er.status,
+       COALESCE(ce.container_id IS NOT NULL AND ce.container_id <> er.container_id, false)
+FROM event_reviews er
+LEFT JOIN container_events ce ON ce.id = CASE
+    WHEN (er.candidate_payload->>'existing_event_id') ~ '^[0-9]+$'
+    THEN (er.candidate_payload->>'existing_event_id')::bigint
+END
+WHERE er.id = ANY($1::bigint[])`, ids)
 	if err != nil {
 		return fmt.Errorf("load review statuses: %w", err)
 	}
 	defer rows.Close()
 	statuses := make(map[int64]string, len(ids))
+	rejectOnly := make(map[int64]bool, len(ids))
 	for rows.Next() {
 		var id int64
 		var status string
-		if err := rows.Scan(&id, &status); err != nil {
+		var isRejectOnly bool
+		if err := rows.Scan(&id, &status, &isRejectOnly); err != nil {
 			return fmt.Errorf("scan review status: %w", err)
 		}
 		statuses[id] = status
+		rejectOnly[id] = isRejectOnly
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("iterate review statuses: %w", err)
@@ -1076,6 +1126,7 @@ func (im *EventsImporter) refreshOutcomeReviewStatuses(ctx context.Context, outc
 	for i := range outcomes {
 		if id := outcomes[i].ReviewID; id != nil {
 			outcomes[i].ReviewStatus = statuses[*id]
+			outcomes[i].ReviewRejectOnly = rejectOnly[*id]
 		}
 	}
 	return nil
@@ -1137,6 +1188,11 @@ FROM event_reviews WHERE id = $1 AND container_id = $2 FOR UPDATE`, reviewID, co
 }
 
 // AcceptReview принимает pending-запись event_reviews с явной операционной коррекцией.
+//
+// Cross-container external_id conflict (candidate existing_event_id указывает
+// на событие другого контейнера) является reject-only: возвращается
+// ReviewRejectOnlyError, запись остаётся pending, RejectReview при этом
+// разрешён. Для T9: при ReviewRejectOnly показывать только отклонение.
 func (im *EventsImporter) AcceptReview(ctx context.Context, reviewID, reviewerID int64, actorRole, reason string, correctionPayload json.RawMessage) error {
 	return im.decideReview(ctx, reviewID, reviewerID, actorRole, true, reason, correctionPayload)
 }
@@ -1154,11 +1210,6 @@ var dispatcherOperationalCorrectionFields = map[string]struct{}{
 	"load_status":      {},
 	"trip_status":      {},
 	"trip_number":      {},
-}
-
-func isBlankCorrectionPayload(raw json.RawMessage) bool {
-	trimmed := bytes.TrimSpace(raw)
-	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
 }
 
 func correctionTargetEventID(fields map[string]json.RawMessage) (int64, error) {
@@ -1300,13 +1351,29 @@ func (im *EventsImporter) decideReview(ctx context.Context, reviewID, reviewerID
 		if err != nil {
 			return err
 		}
+		if accept && status == "pending" && existingEventID > 0 {
+			var sourceContainerID int64
+			err := tx.QueryRow(ctx, `SELECT container_id FROM container_events WHERE id = $1`, existingEventID).Scan(&sourceContainerID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("%w: conflict source event %d not found", containers.ErrInvalid, existingEventID)
+			}
+			if err != nil {
+				return fmt.Errorf("load conflict source event %d: %w", existingEventID, err)
+			}
+			if sourceContainerID != containerID {
+				return ReviewRejectOnlyError{
+					ReviewID: reviewID,
+					Reason:   "cross-container external_id conflict is reject-only",
+				}
+			}
+		}
 		if !accept || status != "pending" {
 			// T5 decides replays by action, before validating reason or payload.
 			// For an already accepted review with a non-empty repeat payload,
 			// recreate the server-enriched payload so T5's canonical comparison
 			// treats the original dispatcher payload as the same payload.
 			if accept && status == "accepted" {
-				if isBlankCorrectionPayload(correctionPayload) {
+				if len(correctionPayload) == 0 {
 					return im.store.ApplyAcceptedReview(ctx, tx, reviewID, reviewerID, accept, reason, nil)
 				}
 				fields, parseErr := parseDispatcherCorrectionPayload(correctionPayload)
@@ -1338,8 +1405,10 @@ func (im *EventsImporter) decideReview(ctx context.Context, reviewID, reviewerID
 		if existingEventID > 0 && targetEventID != existingEventID {
 			return fmt.Errorf("%w: correction target_event_id %d must reference conflict source event %d", containers.ErrInvalid, targetEventID, existingEventID)
 		}
-		// Current T5 expects a full state. Only the server supplies the
-		// technical value; it is not editable by the dispatcher.
+		// T8 injects current tech_condition only to satisfy the full state
+		// required by domain.Reduce; the dispatcher cannot edit it. T5 preserves
+		// tech_event_id/tech_at for unchanged axes, so a movement-only correction
+		// keeps the original technical fact provenance.
 		techCondition, err := currentContainerTechCondition(ctx, tx, containerID)
 		if err != nil {
 			return err

@@ -99,16 +99,20 @@ code { word-break: break-all; }
 </table>
 </div>
 {{range .Outcomes}}{{if .ReviewID}}
-<section class="review" data-review-status="{{.ReviewStatus}}">
+<section class="review" data-review-status="{{.ReviewStatus}}"{{if .ReviewRejectOnly}} data-review-reject-only="true"{{end}}>
 <h3>Разбор конфликта №{{.ReviewID}} (строка {{.RowNo}})</h3>
 <p class="hint">{{.Reason}}</p>
 {{if eq .ReviewStatus "pending"}}
+{{if .ReviewRejectOnly}}
+<p class="hint" role="status">Конфликт external_id между контейнерами можно только отклонить; принятие недоступно.</p>
+{{else}}
 <form method="post" action="/reviews/{{.ReviewID}}/accept">
 <p><label for="accept-reason-{{.ReviewID}}">Причина принятия</label><br><input id="accept-reason-{{.ReviewID}}" name="reason" type="text" required></p>
 <p><label for="accept-payload-{{.ReviewID}}">Новые значения осей (JSON-объект: target_event_id, location_mode, facility_id, last_facility_id, load_status, trip_status, trip_number)</label><br>
 <textarea id="accept-payload-{{.ReviewID}}" name="correction_payload" rows="5" cols="60" required placeholder='{"target_event_id":1,"location_mode":"at_facility","facility_id":1,"last_facility_id":1,"load_status":"full","trip_status":"none","trip_number":""}'></textarea></p>
 <button type="submit">Принять с исправлением</button>
 </form>
+{{end}}
 <form method="post" action="/reviews/{{.ReviewID}}/reject">
 <p><label for="reject-reason-{{.ReviewID}}">Причина отклонения</label><br><input id="reject-reason-{{.ReviewID}}" name="reason" type="text" required></p>
 <button type="submit">Отклонить</button>

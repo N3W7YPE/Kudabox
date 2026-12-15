@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"mime/multipart"
 	"net/http"
@@ -721,4 +722,136 @@ func eventsHandlerTestPool(t *testing.T) *pgxpool.Pool {
 		}
 	}
 	return pool
+}
+
+func TestEventsCrossContainerConflictHandlerRejectOnly(t *testing.T) {
+	ctx := context.Background()
+	pool := eventsHandlerTestPool(t)
+	var dispatcherID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM users WHERE username = 'dispatcher'`).Scan(&dispatcherID); err != nil {
+		t.Fatal(err)
+	}
+	var containerAID, containerBID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO containers (container_number, size_type_code) VALUES ('CSQU3054383', '22G1') RETURNING id`).Scan(&containerAID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `INSERT INTO containers (container_number, size_type_code) VALUES ('CSQU3050080', '22G1') RETURNING id`).Scan(&containerBID); err != nil {
+		t.Fatal(err)
+	}
+	var southID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM facilities WHERE name_normalized = 'terminal-yuzhny'`).Scan(&southID); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewEventsImportHandler(imports.NewEventsImporter(pool), func(*http.Request) (int64, string, error) {
+		return dispatcherID, "dispatcher", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := handler.Handler()
+	uploadAndConfirm := func(row []string) (int64, int64, string) {
+		t.Helper()
+		res := httptest.NewRecorder()
+		mux.ServeHTTP(res, eventsMultipartPreviewRequest(t, eventsHandlerWorkbook(t, row)))
+		if res.Code != http.StatusOK {
+			t.Fatalf("preview status = %d, want 200; body=%s", res.Code, res.Body.String())
+		}
+		var batchID, rowID int64
+		if err := pool.QueryRow(ctx, `
+SELECT b.id, r.id
+FROM import_batches b JOIN import_rows r ON r.batch_id = b.id
+ORDER BY r.id DESC LIMIT 1`).Scan(&batchID, &rowID); err != nil {
+			t.Fatal(err)
+		}
+		form := url.Values{
+			"batch_id": {strconv.FormatInt(batchID, 10)},
+			"row_ids":  {strconv.FormatInt(rowID, 10)},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/imports/events/confirm", strings.NewReader(form.Encode())).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		res = httptest.NewRecorder()
+		mux.ServeHTTP(res, req)
+		if res.Code != http.StatusOK {
+			t.Fatalf("confirm status = %d, want 200; body=%s", res.Code, res.Body.String())
+		}
+		return batchID, rowID, res.Body.String()
+	}
+	_, _, bodyA := uploadAndConfirm([]string{"CSQU3054383", "GATE_IN", "actual", "2026-12-01", "", "Терминал Северный", "full", "", "", "handler-cross"})
+	if !strings.Contains(bodyA, `data-status="created"`) {
+		t.Fatalf("container A confirm missing created outcome: %s", bodyA)
+	}
+	var eventAID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM container_events WHERE container_id = $1 ORDER BY id LIMIT 1`, containerAID).Scan(&eventAID); err != nil {
+		t.Fatal(err)
+	}
+	_, _, bodyB := uploadAndConfirm([]string{"CSQU3050080", "GATE_IN", "actual", "2026-12-01", "", "Терминал Южный", "empty", "", "", "handler-cross"})
+	if !strings.Contains(bodyB, `data-status="conflict"`) {
+		t.Fatalf("container B confirm missing conflict outcome: %s", bodyB)
+	}
+	var reviewID int64
+	if err := pool.QueryRow(ctx, `
+SELECT er.id
+FROM event_reviews er
+JOIN import_rows r ON r.event_review_id = er.id
+WHERE er.container_id = $1
+ORDER BY er.id DESC LIMIT 1`, containerBID).Scan(&reviewID); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(bodyB, `data-review-reject-only="true"`) ||
+		!strings.Contains(bodyB, "только отклонить") ||
+		!strings.Contains(bodyB, fmt.Sprintf(`action="/reviews/%d/reject"`, reviewID)) ||
+		strings.Contains(bodyB, fmt.Sprintf(`action="/reviews/%d/accept"`, reviewID)) {
+		t.Fatalf("cross-container confirm body does not show reject-only UI: %s", bodyB)
+	}
+	payloadBytes, err := json.Marshal(map[string]any{
+		"target_event_id":  eventAID,
+		"location_mode":    "at_facility",
+		"facility_id":      southID,
+		"last_facility_id": southID,
+		"load_status":      "empty",
+		"trip_status":      "none",
+		"trip_number":      "",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	postReview := func(path string, form url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(form.Encode())).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		res := httptest.NewRecorder()
+		mux.ServeHTTP(res, req)
+		return res
+	}
+	res := postReview(fmt.Sprintf("/reviews/%d/accept", reviewID), url.Values{
+		"reason":             {"попытка принять"},
+		"correction_payload": {string(payloadBytes)},
+	})
+	if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), "только отклонить") ||
+		strings.Contains(res.Body.String(), "только диспетчеру") {
+		t.Fatalf("cross-container accept handler = %d; body=%s", res.Code, res.Body.String())
+	}
+	var status string
+	var reviewedBy, acceptedEventID *int64
+	var reviewedAt *time.Time
+	if err := pool.QueryRow(ctx, `SELECT status, reviewed_by, reviewed_at, accepted_event_id FROM event_reviews WHERE id = $1`, reviewID).Scan(&status, &reviewedBy, &reviewedAt, &acceptedEventID); err != nil {
+		t.Fatal(err)
+	}
+	if status != "pending" || reviewedBy != nil || reviewedAt != nil || acceptedEventID != nil {
+		t.Fatalf("cross review changed after handler accept: status=%q by=%v at=%v accepted=%v", status, reviewedBy, reviewedAt, acceptedEventID)
+	}
+	var eventsB int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM container_events WHERE container_id = $1`, containerBID).Scan(&eventsB); err != nil {
+		t.Fatal(err)
+	}
+	var projectionsB int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM container_state WHERE container_id = $1`, containerBID).Scan(&projectionsB); err != nil {
+		t.Fatal(err)
+	}
+	if eventsB != 0 || projectionsB != 0 {
+		t.Fatalf("cross receive accept changed B: events=%d projections=%d", eventsB, projectionsB)
+	}
+	res = postReview(fmt.Sprintf("/reviews/%d/reject", reviewID), url.Values{"reason": {"отклоняю cross-container"}})
+	if res.Code != http.StatusOK {
+		t.Fatalf("cross-container reject handler = %d; body=%s", res.Code, res.Body.String())
+	}
 }

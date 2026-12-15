@@ -101,6 +101,8 @@ type eventsProjection struct {
 	TripNumber      string
 	TripEventID     *int64
 	TechCondition   string
+	TechEventID     *int64
+	TechAt          *time.Time
 	Version         int64
 }
 
@@ -110,11 +112,11 @@ func (e *eventsTestEnv) projection(containerID int64) (eventsProjection, bool) {
 	err := e.pool.QueryRow(context.Background(), `
 SELECT location_mode, facility_id, last_facility_id, location_event_id,
        load_status, load_event_id, trip_status, trip_number, trip_event_id,
-       tech_condition, version
+       tech_condition, tech_event_id, tech_at, version
 FROM container_state WHERE container_id = $1`, containerID).Scan(
 		&p.LocationMode, &p.FacilityID, &p.LastFacilityID, &p.LocationEventID,
 		&p.LoadStatus, &p.LoadEventID, &p.TripStatus, &p.TripNumber, &p.TripEventID,
-		&p.TechCondition, &p.Version,
+		&p.TechCondition, &p.TechEventID, &p.TechAt, &p.Version,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, false
@@ -132,6 +134,13 @@ func eventsInt64PtrEqual(a, b *int64) bool {
 	return *a == *b
 }
 
+func eventsTimePtrEqual(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
+}
+
 func (e *eventsTestEnv) assertProjection(containerID int64, want eventsProjection) {
 	e.t.Helper()
 	got, ok := e.projection(containerID)
@@ -145,7 +154,9 @@ func (e *eventsTestEnv) assertProjection(containerID int64, want eventsProjectio
 		!eventsInt64PtrEqual(got.LastFacilityID, want.LastFacilityID) ||
 		!eventsInt64PtrEqual(got.LocationEventID, want.LocationEventID) ||
 		!eventsInt64PtrEqual(got.LoadEventID, want.LoadEventID) ||
-		!eventsInt64PtrEqual(got.TripEventID, want.TripEventID) {
+		!eventsInt64PtrEqual(got.TripEventID, want.TripEventID) ||
+		!eventsInt64PtrEqual(got.TechEventID, want.TechEventID) ||
+		!eventsTimePtrEqual(got.TechAt, want.TechAt) {
 		e.t.Fatalf("projection mismatch:\n got=%+v\nwant=%+v", got, want)
 	}
 }
@@ -480,6 +491,19 @@ func TestParseEventsValidationErrors(t *testing.T) {
 		{"bad fact date", with(func(r *eventTestRow) { r.factDate = "2026-12-99"; r.rowID = "e10" }), StatusError, "дата"},
 		{"bad fact time", with(func(r *eventTestRow) { r.factTime = "25:00"; r.rowID = "e11" }), StatusError, "время"},
 		{"bad planned actual", with(func(r *eventTestRow) { r.planned = "maybe"; r.rowID = "e12" }), StatusError, "planned"},
+		{"trip assigned actual invalid", with(func(r *eventTestRow) {
+			r.eventType = "TRIP_ASSIGNED"
+			r.planned = "actual"
+			r.trip = "T-1"
+			r.rowID = "e21"
+		}), StatusInvalid, "planned"},
+		{"trip released planned valid", with(func(r *eventTestRow) {
+			r.eventType = "TRIP_RELEASED"
+			r.planned = "planned"
+			r.trip = "T-1"
+			r.reason = "отмена"
+			r.rowID = "e22"
+		}), StatusOK, ""},
 		{"gate in missing facility", with(func(r *eventTestRow) {
 			r.eventType = "GATE_IN"
 			r.load = "full"
@@ -914,7 +938,7 @@ func TestConfirmEventsConflictAndReviewDecisions(t *testing.T) {
 	}})
 	if len(conflicts) != 1 || conflicts[0].Status != StatusConflict || conflicts[0].ReviewID == nil ||
 		conflicts[0].EventID != nil || conflicts[0].ContainerID == nil || *conflicts[0].ContainerID != cid ||
-		conflicts[0].Reason == "" || conflicts[0].ReviewStatus != "pending" {
+		conflicts[0].Reason == "" || conflicts[0].ReviewStatus != "pending" || conflicts[0].ReviewRejectOnly {
 		t.Fatalf("conflict outcome = %+v", conflicts)
 	}
 	review1 := *conflicts[0].ReviewID
@@ -1075,7 +1099,7 @@ FROM container_events WHERE container_id = $1 AND event_type = 'CORRECTION'`, ci
 	afterAccept := eventsProjection{
 		LocationMode: "at_facility", FacilityID: &env.facilitySouthID, LastFacilityID: &env.facilitySouthID,
 		LocationEventID: &corrID, LoadStatus: "empty", LoadEventID: &corrID,
-		TripStatus: "none", TripNumber: "", TripEventID: &corrID,
+		TripStatus: "none", TripNumber: "", TripEventID: nil,
 		TechCondition: "unknown", Version: 2,
 	}
 	env.assertProjection(cid, afterAccept)
@@ -1088,14 +1112,15 @@ FROM container_events WHERE container_id = $1 AND event_type = 'CORRECTION'`, ci
 	}
 	for _, payload := range []json.RawMessage{
 		nil,
-		json.RawMessage(`null`),
 		json.RawMessage(`{"load_status":"empty","target_event_id":` + strconv.FormatInt(origEventID, 10) + `,"trip_status":"none","trip_number":"","location_mode":"at_facility","last_facility_id":` + strconv.FormatInt(env.facilitySouthID, 10) + `,"facility_id":` + strconv.FormatInt(env.facilitySouthID, 10) + `}`),
 	} {
 		if err := env.events.AcceptReview(ctx, review1, env.dispatcherID, "dispatcher", "changed reason", payload); err != nil {
-			t.Errorf("replay accept with empty/equivalent payload %s: %v", payload, err)
+			t.Errorf("replay accept with nil/equivalent payload %s: %v", payload, err)
 		}
 	}
 	for _, payload := range []json.RawMessage{
+		json.RawMessage(`null`),
+		json.RawMessage(`{}`),
 		json.RawMessage(`{"target_event_id":999999,"load_status":"full"}`),
 		json.RawMessage(`{"target_event_id":1,"location_mode":"at_facility","facility_id":1,"last_facility_id":1,"load_status":"empty","trip_status":"none","trip_number":"","tech_condition":"ok"}`),
 		json.RawMessage(`{`),
@@ -1231,9 +1256,6 @@ func TestConfirmEventsDispatcherCorrectionFieldsAndTechPreservation(t *testing.T
 		t.Fatalf("initial created outcome = %+v", created)
 	}
 	origEventID := *created[0].EventID
-	if _, err := env.pool.Exec(ctx, `UPDATE container_state SET tech_condition = 'damaged' WHERE container_id = $1`, cid); err != nil {
-		t.Fatalf("set current tech condition: %v", err)
-	}
 	_, extraEvents := env.stageAndConfirm(ctx, "fields-extra.xlsx", DefaultEventsProducer, []eventTestRow{{
 		containerName: "CSQU3054383", eventType: "GATE_OUT", planned: "actual",
 		factDate: "2026-12-02", reason: "выезд перед коррекцией", rowID: "fields-extra",
@@ -1242,9 +1264,42 @@ func TestConfirmEventsDispatcherCorrectionFieldsAndTechPreservation(t *testing.T
 		t.Fatalf("extra same-container event outcome = %+v", extraEvents)
 	}
 	extraEventID := *extraEvents[0].EventID
+	techPayload, err := json.Marshal(domain.InventoryConfirmedPayload{
+		LocationMode:   "at_facility",
+		FacilityID:     &env.facilityNorthID,
+		LastFacilityID: &env.facilityNorthID,
+		LoadStatus:     "full",
+		TripStatus:     "none",
+		TripNumber:     "",
+		TechCondition:  "damaged",
+	})
+	if err != nil {
+		t.Fatalf("marshal tech fixture payload: %v", err)
+	}
+	techFact := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	var techEventID int64
+	gateway := containers.NewGateway(env.pool, env.store)
+	if err := gateway.WithCommand(ctx, cid, containers.Actor{ID: env.dispatcherID, Role: "dispatcher"}, func(tx *containers.Tx, locked containers.Container) error {
+		id, _, appendErr := env.store.AppendEvent(ctx, tx, locked.ID, env.dispatcherID, "form", "form:tech", "form:tech-damage", domain.Event{
+			Type:     domain.EventInventoryConfirmed,
+			Planned:  domain.Actual,
+			FactDate: techFact,
+			DateOnly: true,
+			Reason:   "tech damage fixture",
+			Payload:  techPayload,
+		})
+		techEventID = id
+		return appendErr
+	}); err != nil {
+		t.Fatalf("append tech fixture event: %v", err)
+	}
 	before, ok := env.projection(cid)
 	if !ok {
 		t.Fatal("projection missing after tech condition setup")
+	}
+	if before.TechCondition != "damaged" || before.TechEventID == nil || *before.TechEventID != techEventID ||
+		before.TechAt == nil || !before.TechAt.Equal(techFact) {
+		t.Fatalf("tech provenance fixture = %+v, want event %d at %v", before, techEventID, techFact)
 	}
 
 	_, conflicts := env.stageAndConfirm(ctx, "fields-2.xlsx", DefaultEventsProducer, []eventTestRow{{
@@ -1280,8 +1335,8 @@ FROM event_reviews WHERE id = $1`, reviewID).Scan(&status, &reviewedBy, &reviewe
 		if status != "pending" || reviewedBy != nil || reviewedAt != nil || acceptedEvent != nil {
 			t.Fatalf("%s: review changed: status=%q by=%v at=%v accepted=%v", stage, status, reviewedBy, reviewedAt, acceptedEvent)
 		}
-		if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 2 {
-			t.Fatalf("%s: events = %d, want 2", stage, n)
+		if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 3 {
+			t.Fatalf("%s: events = %d, want 3", stage, n)
 		}
 		if n := env.countRows(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid); n != 1 {
 			t.Fatalf("%s: reviews = %d, want 1", stage, n)
@@ -1394,26 +1449,23 @@ SELECT id, payload FROM container_events WHERE container_id = $1 AND event_type 
 	after := eventsProjection{
 		LocationMode: "at_facility", FacilityID: &env.facilitySouthID, LastFacilityID: &env.facilitySouthID,
 		LocationEventID: &corrID, LoadStatus: "empty", LoadEventID: &corrID,
-		TripStatus: "none", TripNumber: "", TripEventID: &corrID,
-		TechCondition: "damaged", Version: before.Version + 1,
+		TripStatus: "none", TripNumber: "", TripEventID: before.TripEventID,
+		TechCondition: "damaged", TechEventID: before.TechEventID, TechAt: before.TechAt,
+		Version: before.Version + 1,
 	}
 	env.assertProjection(cid, after)
-	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 3 {
-		t.Fatalf("events after movement correction = %d, want 3", n)
+	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 4 {
+		t.Fatalf("events after movement correction = %d, want 4", n)
 	}
-	var techEventID *int64
-	var techAt *time.Time
-	if err := env.pool.QueryRow(ctx, `SELECT tech_event_id, tech_at FROM container_state WHERE container_id = $1`, cid).Scan(&techEventID, &techAt); err != nil {
-		t.Fatalf("load technical axis refs: %v", err)
+	gotAfter, ok := env.projection(cid)
+	if !ok {
+		t.Fatal("projection missing after movement correction")
 	}
-	// Current T5 applies a full CORRECTION to all four axes, so the technical
-	// refs point at the correction event. The review contract for T5 may keep
-	// untouched-axis refs; accept either consistent representation here.
-	if techEventID == nil && techAt != nil || techEventID != nil && techAt == nil {
-		t.Fatalf("technical refs are inconsistent: event=%v at=%v", techEventID, techAt)
-	}
-	if techEventID != nil && *techEventID != corrID {
-		t.Fatalf("technical event ref = %d, want %d", *techEventID, corrID)
+	// T5 preserves tech provenance for movement-only correction: exact equality
+	// with pre-correction tech_event_id/tech_at, not the correction event.
+	if !eventsInt64PtrEqual(gotAfter.TechEventID, before.TechEventID) || !eventsTimePtrEqual(gotAfter.TechAt, before.TechAt) {
+		t.Fatalf("movement-only correction changed tech provenance: before event=%v at=%v; after event=%v at=%v",
+			before.TechEventID, before.TechAt, gotAfter.TechEventID, gotAfter.TechAt)
 	}
 	mismatch, err := env.store.RebuildAndCompare(ctx, cid)
 	if err != nil || mismatch {
@@ -1999,7 +2051,7 @@ FROM container_events WHERE id = $1`, corrID).Scan(&corrSeq, &corrType, &corrExt
 	afterAccept := eventsProjection{
 		LocationMode: "at_facility", FacilityID: &env.facilitySouthID, LastFacilityID: &env.facilitySouthID,
 		LocationEventID: &corrID, LoadStatus: "empty", LoadEventID: &corrID,
-		TripStatus: "none", TripNumber: "", TripEventID: &corrID,
+		TripStatus: "none", TripNumber: "", TripEventID: nil,
 		TechCondition: "unknown", Version: 2,
 	}
 	env.assertProjection(cid, afterAccept)
@@ -2044,5 +2096,150 @@ RETURNING id`, cid, string(candidateBytes)).Scan(&financialReviewID); err != nil
 	env.assertProjection(cid, afterAccept)
 	if err := env.events.AcceptReview(ctx, 999999, env.dispatcherID, "dispatcher", "missing", correctionBytes); !errors.Is(err, containers.ErrNotFound) {
 		t.Fatalf("AcceptReview missing review error = %v, want containers.ErrNotFound", err)
+	}
+}
+
+func TestEventsCrossContainerConflictRejectOnly(t *testing.T) {
+	env := newEventsTestEnv(t)
+	ctx := context.Background()
+	cidA := env.createContainer("CSQU3054383")
+	cidB := env.createContainer("CSQU3050080")
+	_, createdA := env.stageAndConfirm(ctx, "cross-a.xlsx", DefaultEventsProducer, []eventTestRow{{
+		containerName: "CSQU3054383", eventType: "GATE_IN", planned: "actual",
+		factDate: "2026-12-01", facility: "Терминал Северный", load: "full", rowID: "cross-row",
+	}})
+	if len(createdA) != 1 || createdA[0].Status != StatusCreated || createdA[0].EventID == nil {
+		t.Fatalf("container A created outcome = %+v", createdA)
+	}
+	eventAID := *createdA[0].EventID
+	batchB, conflictsB := env.stageAndConfirm(ctx, "cross-b.xlsx", DefaultEventsProducer, []eventTestRow{{
+		containerName: "CSQU3050080", eventType: "GATE_IN", planned: "actual",
+		factDate: "2026-12-01", facility: "Терминал Южный", load: "empty", rowID: "cross-row",
+	}})
+	if len(conflictsB) != 1 || conflictsB[0].Status != StatusConflict || conflictsB[0].ReviewID == nil ||
+		conflictsB[0].ReviewStatus != "pending" || !conflictsB[0].ReviewRejectOnly {
+		t.Fatalf("container B cross-container conflict outcome = %+v", conflictsB)
+	}
+	reviewID := *conflictsB[0].ReviewID
+	staged, err := env.events.EventsBatchRows(ctx, batchB, env.dispatcherID)
+	if err != nil {
+		t.Fatalf("EventsBatchRows after cross conflict: %v", err)
+	}
+	if len(staged) != 1 || staged[0].ReviewID == nil || *staged[0].ReviewID != reviewID ||
+		staged[0].ReviewStatus != "pending" || !staged[0].ReviewRejectOnly {
+		t.Fatalf("staged cross-container review row = %+v", staged)
+	}
+	payload, err := json.Marshal(map[string]any{
+		"target_event_id":  eventAID,
+		"location_mode":    "at_facility",
+		"facility_id":      env.facilitySouthID,
+		"last_facility_id": env.facilitySouthID,
+		"load_status":      "empty",
+		"trip_status":      "none",
+		"trip_number":      "",
+	})
+	if err != nil {
+		t.Fatalf("marshal cross correction: %v", err)
+	}
+	err = env.events.AcceptReview(ctx, reviewID, env.dispatcherID, "dispatcher", "try cross accept", payload)
+	var rejectOnly ReviewRejectOnlyError
+	if !errors.As(err, &rejectOnly) || rejectOnly.ReviewID != reviewID || !strings.Contains(err.Error(), "reject-only") {
+		t.Fatalf("cross-container AcceptReview error = %v, want ReviewRejectOnlyError", err)
+	}
+	if !errors.Is(err, containers.ErrInvalid) {
+		t.Fatalf("cross-container AcceptReview error = %v, want unwrap containers.ErrInvalid", err)
+	}
+	var status string
+	var reviewedBy, acceptedEventID *int64
+	var reviewedAt *time.Time
+	if err := env.pool.QueryRow(ctx, `SELECT status, reviewed_by, reviewed_at, accepted_event_id FROM event_reviews WHERE id = $1`, reviewID).Scan(&status, &reviewedBy, &reviewedAt, &acceptedEventID); err != nil {
+		t.Fatalf("load cross review: %v", err)
+	}
+	if status != "pending" || reviewedBy != nil || reviewedAt != nil || acceptedEventID != nil {
+		t.Fatalf("cross review changed after rejected accept: status=%q by=%v at=%v accepted=%v", status, reviewedBy, reviewedAt, acceptedEventID)
+	}
+	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cidB); n != 0 {
+		t.Fatalf("events in container B after rejected accept = %d, want 0", n)
+	}
+	if _, ok := env.projection(cidB); ok {
+		t.Fatal("projection created for container B after rejected accept")
+	}
+	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cidA); n != 1 {
+		t.Fatalf("events in container A after rejected accept = %d, want 1", n)
+	}
+	if err := env.events.RejectReview(ctx, reviewID, env.dispatcherID, "dispatcher", "cross-container reject allowed"); err != nil {
+		t.Fatalf("RejectReview cross-container conflict: %v", err)
+	}
+	if err := env.pool.QueryRow(ctx, `SELECT status, reviewed_by, accepted_event_id FROM event_reviews WHERE id = $1`, reviewID).Scan(&status, &reviewedBy, &acceptedEventID); err != nil {
+		t.Fatalf("reload cross review after reject: %v", err)
+	}
+	if status != "rejected" || reviewedBy == nil || *reviewedBy != env.dispatcherID || acceptedEventID != nil {
+		t.Fatalf("cross review after reject = status=%q by=%v accepted=%v", status, reviewedBy, acceptedEventID)
+	}
+}
+
+func TestEventsPlannedActualMatrixPreviewAndConfirm(t *testing.T) {
+	env := newEventsTestEnv(t)
+	ctx := context.Background()
+	cid := env.createContainer("CSQU3054383")
+	batchID, parsed, _ := env.stageEventsRows(ctx, "matrix.xlsx", DefaultEventsProducer, []eventTestRow{
+		{containerName: "CSQU3054383", eventType: "TRIP_ASSIGNED", planned: "actual", factDate: "2026-12-01", trip: "T-BAD", rowID: "matrix-bad-assign"},
+		{containerName: "CSQU3054383", eventType: "GATE_IN", planned: "planned", factDate: "2026-12-01", facility: "Терминал Северный", load: "full", rowID: "matrix-bad-gate"},
+		{containerName: "CSQU3054383", eventType: "TRIP_ASSIGNED", planned: "planned", factDate: "2026-12-02", trip: "T-1", rowID: "matrix-assign"},
+		{containerName: "CSQU3054383", eventType: "TRIP_RELEASED", planned: "planned", factDate: "2026-12-03", trip: "T-1", reason: "отмена", rowID: "matrix-release"},
+	})
+	wantStatuses := []string{StatusInvalid, StatusInvalid, StatusOK, StatusOK}
+	if len(parsed) != len(wantStatuses) {
+		t.Fatalf("parsed matrix rows = %d, want %d", len(parsed), len(wantStatuses))
+	}
+	for i, want := range wantStatuses {
+		if parsed[i].Status != want {
+			t.Fatalf("parsed row %d status = %q (%s), want %q", i, parsed[i].Status, parsed[i].ParseReason, want)
+		}
+	}
+	if !strings.Contains(parsed[0].ParseReason, "planned") || !strings.Contains(parsed[1].ParseReason, "actual") {
+		t.Fatalf("matrix parse reasons = %q / %q", parsed[0].ParseReason, parsed[1].ParseReason)
+	}
+	staged, err := env.events.EventsBatchRows(ctx, batchID, env.dispatcherID)
+	if err != nil {
+		t.Fatalf("EventsBatchRows matrix: %v", err)
+	}
+	if len(staged) != len(wantStatuses) {
+		t.Fatalf("staged matrix rows = %d, want %d", len(staged), len(wantStatuses))
+	}
+	for i, want := range wantStatuses {
+		if staged[i].Status != want {
+			t.Fatalf("staged row %d status = %q, want %q", i, staged[i].Status, want)
+		}
+	}
+	ids := env.batchImportRowIDs(batchID)
+	outcomes, err := env.events.ConfirmEvents(ctx, batchID, ids, env.dispatcherID)
+	if err != nil {
+		t.Fatalf("ConfirmEvents matrix: %v", err)
+	}
+	wantOutcomes := []string{StatusInvalid, StatusInvalid, StatusCreated, StatusCreated}
+	if len(outcomes) != len(wantOutcomes) {
+		t.Fatalf("matrix outcomes = %d, want %d", len(outcomes), len(wantOutcomes))
+	}
+	for i, want := range wantOutcomes {
+		if outcomes[i].Status != want {
+			t.Fatalf("outcome row %d status = %q (%s), want %q", i, outcomes[i].Status, outcomes[i].Reason, want)
+		}
+	}
+	if outcomes[0].EventID != nil || outcomes[1].EventID != nil {
+		t.Fatalf("invalid matrix rows created events: %+v", outcomes)
+	}
+	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 2 {
+		t.Fatalf("matrix events = %d, want 2", n)
+	}
+	if n := env.countRows(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid); n != 0 {
+		t.Fatalf("matrix reviews = %d, want 0", n)
+	}
+	snap, ok := env.projection(cid)
+	if !ok || snap.TripStatus != "none" || snap.TripNumber != "" || snap.TripEventID == nil {
+		t.Fatalf("matrix projection = %+v (ok=%v), want released trip none with ref", snap, ok)
+	}
+	if mismatch, err := env.store.RebuildAndCompare(ctx, cid); err != nil || mismatch {
+		t.Fatalf("RebuildAndCompare matrix = %v, %v, want false, nil", mismatch, err)
 	}
 }
