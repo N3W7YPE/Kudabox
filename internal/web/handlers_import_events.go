@@ -23,6 +23,29 @@ var importEventsTemplateFS embed.FS
 
 const importEventsTemplatePath = "templates/import_events.html"
 
+const (
+	// eventsMultipartOverheadAllowance отделяет лимит файла XLSX от общего
+	// лимита тела multipart-запроса: границы, заголовки частей и служебные
+	// поля формы не должны уменьшать допустимый размер самого файла.
+	eventsMultipartOverheadAllowance int64 = 1 << 20
+	// eventsMultipartParseMemory ограничивает память, которую
+	// ParseMultipartForm держит в RAM; более крупные части идут через файлы.
+	eventsMultipartParseMemory int64 = 1 << 20
+)
+
+// eventsRequestBodyLimit возвращает предел тела multipart-запроса с запасом
+// на служебную оболочку вокруг файла XLSX.
+func eventsRequestBodyLimit(fileLimit int64) int64 {
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if fileLimit <= 0 {
+		return eventsMultipartOverheadAllowance
+	}
+	if fileLimit > maxInt64-eventsMultipartOverheadAllowance {
+		return maxInt64
+	}
+	return fileLimit + eventsMultipartOverheadAllowance
+}
+
 // EventsImportHandler реализует загрузку событий v1, подтверждение и разбор конфликтов.
 type EventsImportHandler struct {
 	// Importer выполняет серверные операции импорта и решений по конфликтам.
@@ -90,14 +113,16 @@ type importEventsRowView struct {
 }
 
 type importEventsOutcomeView struct {
-	RowID       int64
-	RowNo       int
-	Status      string
-	StatusLabel string
-	Reason      string
-	ContainerID *int64
-	EventID     *int64
-	ReviewID    *int64
+	RowID             int64
+	RowNo             int
+	Status            string
+	StatusLabel       string
+	Reason            string
+	ContainerID       *int64
+	EventID           *int64
+	ReviewID          *int64
+	ReviewStatus      string
+	ReviewStatusLabel string
 }
 
 type importEventsPage struct {
@@ -131,6 +156,19 @@ func eventsStatusLabel(status string) string {
 		return "Некорректная строка"
 	case imports.StatusNotProcessed:
 		return "Не обработана"
+	default:
+		return status
+	}
+}
+
+func eventsReviewStatusLabel(status string) string {
+	switch status {
+	case "", "pending":
+		return "Ожидает решения"
+	case "accepted":
+		return "Принято"
+	case "rejected":
+		return "Отклонено"
 	default:
 		return status
 	}
@@ -239,8 +277,8 @@ func (h *EventsImportHandler) handleEventsPreview(w http.ResponseWriter, r *http
 	if !ok {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, h.Limit.MaxBytes)
-	if err := r.ParseMultipartForm(h.Limit.MaxBytes); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, eventsRequestBodyLimit(h.Limit.MaxBytes))
+	if err := r.ParseMultipartForm(eventsMultipartParseMemory); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			h.renderError(w, http.StatusRequestEntityTooLarge, "upload", fmt.Sprintf("Файл больше %d МБ.", (h.Limit.MaxBytes+(1<<20)-1)>>20))
@@ -357,14 +395,16 @@ func (h *EventsImportHandler) handleEventsConfirm(w http.ResponseWriter, r *http
 	page.BatchID = batchID
 	for _, outcome := range outcomes {
 		page.Outcomes = append(page.Outcomes, importEventsOutcomeView{
-			RowID:       outcome.RowID,
-			RowNo:       outcome.RowNo,
-			Status:      outcome.Status,
-			StatusLabel: eventsStatusLabel(outcome.Status),
-			Reason:      outcome.Reason,
-			ContainerID: outcome.ContainerID,
-			EventID:     outcome.EventID,
-			ReviewID:    outcome.ReviewID,
+			RowID:             outcome.RowID,
+			RowNo:             outcome.RowNo,
+			Status:            outcome.Status,
+			StatusLabel:       eventsStatusLabel(outcome.Status),
+			Reason:            outcome.Reason,
+			ContainerID:       outcome.ContainerID,
+			EventID:           outcome.EventID,
+			ReviewID:          outcome.ReviewID,
+			ReviewStatus:      outcome.ReviewStatus,
+			ReviewStatusLabel: eventsReviewStatusLabel(outcome.ReviewStatus),
 		})
 	}
 	h.render(w, http.StatusOK, page)

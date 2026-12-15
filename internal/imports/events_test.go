@@ -1,11 +1,13 @@
 package imports
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -205,6 +207,91 @@ func buildEventsWorkbook(t *testing.T, sheetName string, rows [][]string) []byte
 	buf, err := f.WriteToBuffer()
 	if err != nil {
 		t.Fatalf("write workbook: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// buildEventsWorkbookWithCells собирает книгу событий с базовым заголовком и
+// одной валидной строкой, дополняя её указанными ячейками и пустыми строками.
+func buildEventsWorkbookWithCells(t *testing.T, headerCells, dataCells map[string]string, emptyRows ...int) []byte {
+	t.Helper()
+	f := excelize.NewFile()
+	defer func() { _ = f.Close() }()
+	const sheet = "События"
+	if err := f.SetSheetName("Sheet1", sheet); err != nil {
+		t.Fatalf("rename sheet: %v", err)
+	}
+	base := make(map[string]string)
+	for i, header := range EventsHeader {
+		base[fmt.Sprintf("%s1", eventColumnName(i))] = header
+	}
+	for i, value := range []string{"CSQU3054383", "GATE_OUT", "actual", "2026-12-01", "", "", "", "", "", "limit-1"} {
+		if value != "" {
+			base[fmt.Sprintf("%s2", eventColumnName(i))] = value
+		}
+	}
+	for cell, value := range base {
+		if err := f.SetCellValue(sheet, cell, value); err != nil {
+			t.Fatalf("set %s: %v", cell, err)
+		}
+	}
+	for cell, value := range headerCells {
+		if err := f.SetCellValue(sheet, cell, value); err != nil {
+			t.Fatalf("set header cell %s: %v", cell, err)
+		}
+	}
+	for cell, value := range dataCells {
+		if err := f.SetCellValue(sheet, cell, value); err != nil {
+			t.Fatalf("set data cell %s: %v", cell, err)
+		}
+	}
+	for _, row := range emptyRows {
+		if err := f.SetRowHeight(sheet, row, 20); err != nil {
+			t.Fatalf("style empty row %d: %v", row, err)
+		}
+	}
+	buf, err := f.WriteToBuffer()
+	if err != nil {
+		t.Fatalf("write workbook: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func buildPaddedEventsWorkbook(t *testing.T, payloadSize int) []byte {
+	t.Helper()
+	base := buildEventsWorkbookWithCells(t, nil, nil)
+	zr, err := zip.NewReader(bytes.NewReader(base), int64(len(base)))
+	if err != nil {
+		t.Fatalf("open workbook zip: %v", err)
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, entry := range zr.File {
+		w, err := zw.Create(entry.Name)
+		if err != nil {
+			t.Fatalf("copy zip entry %s: %v", entry.Name, err)
+		}
+		rc, err := entry.Open()
+		if err != nil {
+			t.Fatalf("open zip entry %s: %v", entry.Name, err)
+		}
+		if _, err := io.Copy(w, rc); err != nil {
+			_ = rc.Close()
+			t.Fatalf("read zip entry %s: %v", entry.Name, err)
+		}
+		if err := rc.Close(); err != nil {
+			t.Fatalf("close zip entry %s: %v", entry.Name, err)
+		}
+	}
+	pad, err := zw.Create("xl/media/pad.bin")
+	if err != nil {
+		t.Fatalf("create pad entry: %v", err)
+	}
+	if _, err := pad.Write(make([]byte, payloadSize)); err != nil {
+		t.Fatalf("write pad entry: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close padded workbook zip: %v", err)
 	}
 	return buf.Bytes()
 }
@@ -508,6 +595,95 @@ func TestParseEventsLimits(t *testing.T) {
 	}
 }
 
+func TestParseEventsColumnLimit(t *testing.T) {
+	limit := DefaultRowLimit()
+	limit.MaxColumns = len(EventsHeader)
+
+	exact := buildEventsWorkbookWithCells(t, nil, nil)
+	rows, err := ParseEvents(bytes.NewReader(exact), limit)
+	if err != nil {
+		t.Fatalf("ParseEvents(header width %d) error = %v, want nil", limit.MaxColumns, err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("ParseEvents(header width %d) rows = %d, want 1", limit.MaxColumns, len(rows))
+	}
+
+	overHeader := buildEventsWorkbookWithCells(t, map[string]string{"K1": "Лишнее"}, nil)
+	rows, err = ParseEvents(bytes.NewReader(overHeader), limit)
+	if !errors.Is(err, ErrLimit) || rows != nil {
+		t.Fatalf("ParseEvents(header width %d) rows=%d err=%v, want ErrLimit and nil", limit.MaxColumns+1, len(rows), err)
+	}
+
+	overRow := buildEventsWorkbookWithCells(t, nil, map[string]string{"K2": "x"})
+	rows, err = ParseEvents(bytes.NewReader(overRow), limit)
+	if !errors.Is(err, ErrLimit) || rows != nil {
+		t.Fatalf("ParseEvents(row width %d) rows=%d err=%v, want ErrLimit and nil", limit.MaxColumns+1, len(rows), err)
+	}
+}
+
+func TestParseEventsCellLimit(t *testing.T) {
+	limit := DefaultRowLimit()
+	limit.MaxCells = int64(2 * len(EventsHeader))
+
+	exact := buildEventsWorkbookWithCells(t, nil, nil)
+	rows, err := ParseEvents(bytes.NewReader(exact), limit)
+	if err != nil {
+		t.Fatalf("ParseEvents(%d cells) error = %v, want nil", limit.MaxCells, err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("ParseEvents(%d cells) rows = %d, want 1", limit.MaxCells, len(rows))
+	}
+
+	over := buildEventsWorkbookWithCells(t, nil, map[string]string{"K2": "x"})
+	rows, err = ParseEvents(bytes.NewReader(over), limit)
+	if !errors.Is(err, ErrLimit) || rows != nil {
+		t.Fatalf("ParseEvents(%d cells) rows=%d err=%v, want ErrLimit and nil", limit.MaxCells+1, len(rows), err)
+	}
+
+	emptyRowCells := buildEventsWorkbookWithCells(t, nil, map[string]string{"A3": "   "})
+	rows, err = ParseEvents(bytes.NewReader(emptyRowCells), limit)
+	if !errors.Is(err, ErrLimit) || rows != nil {
+		t.Fatalf("ParseEvents(empty row cells) rows=%d err=%v, want ErrLimit and nil", len(rows), err)
+	}
+}
+
+func TestParseEventsScannedRowLimit(t *testing.T) {
+	limit := DefaultRowLimit()
+	limit.MaxScannedRows = 2
+
+	exact := buildEventsWorkbookWithCells(t, nil, nil)
+	rows, err := ParseEvents(bytes.NewReader(exact), limit)
+	if err != nil {
+		t.Fatalf("ParseEvents(%d scanned rows) error = %v, want nil", limit.MaxScannedRows, err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("ParseEvents(%d scanned rows) rows = %d, want 1", limit.MaxScannedRows, len(rows))
+	}
+
+	over := buildEventsWorkbookWithCells(t, nil, nil, 3)
+	rows, err = ParseEvents(bytes.NewReader(over), limit)
+	if !errors.Is(err, ErrLimit) || rows != nil {
+		t.Fatalf("ParseEvents(%d scanned rows) rows=%d err=%v, want ErrLimit and nil", limit.MaxScannedRows+1, len(rows), err)
+	}
+}
+
+func TestParseEventsUnpackedSizeLimit(t *testing.T) {
+	padded := buildPaddedEventsWorkbook(t, 1<<20)
+	limit := DefaultRowLimit()
+	limit.MaxBytes = int64(len(padded))
+
+	rows, err := ParseEvents(bytes.NewReader(padded), limit)
+	if !errors.Is(err, ErrLimit) {
+		t.Fatalf("ParseEvents(unpacked size) error = %v, want ErrLimit", err)
+	}
+	if rows != nil {
+		t.Fatalf("ParseEvents(unpacked size) rows = %d, want nil", len(rows))
+	}
+	if !strings.Contains(err.Error(), "unpacked") {
+		t.Fatalf("ParseEvents(unpacked size) error = %v, want clear unpacked size message", err)
+	}
+}
+
 func TestConfirmEventsStageCreateGateInAndReplay(t *testing.T) {
 	env := newEventsTestEnv(t)
 	ctx := context.Background()
@@ -731,13 +907,13 @@ func TestConfirmEventsConflictAndReviewDecisions(t *testing.T) {
 	}
 	env.assertProjection(cid, beforeConflict)
 
-	_, conflicts := env.stageAndConfirm(ctx, "events-2.xlsx", DefaultEventsProducer, []eventTestRow{{
+	conflictBatchID, conflicts := env.stageAndConfirm(ctx, "events-2.xlsx", DefaultEventsProducer, []eventTestRow{{
 		containerName: "csqu 3054383", eventType: "GATE_IN", planned: "actual",
 		factDate: "2026-12-01", facility: "Терминал Южный", load: "empty", rowID: "r-1",
 	}})
 	if len(conflicts) != 1 || conflicts[0].Status != StatusConflict || conflicts[0].ReviewID == nil ||
 		conflicts[0].EventID != nil || conflicts[0].ContainerID == nil || *conflicts[0].ContainerID != cid ||
-		conflicts[0].Reason == "" {
+		conflicts[0].Reason == "" || conflicts[0].ReviewStatus != "pending" {
 		t.Fatalf("conflict outcome = %+v", conflicts)
 	}
 	review1 := *conflicts[0].ReviewID
@@ -778,15 +954,14 @@ FROM event_reviews WHERE id = $1`, review1).Scan(
 		t.Fatalf("candidate payload = %v", candidatePayload)
 	}
 
-	correction := domain.CorrectionPayload{
-		TargetEventID:  origEventID,
-		LocationMode:   "at_facility",
-		FacilityID:     &env.facilitySouthID,
-		LastFacilityID: &env.facilitySouthID,
-		LoadStatus:     "empty",
-		TripStatus:     "none",
-		TripNumber:     "",
-		TechCondition:  "ok",
+	correction := map[string]any{
+		"target_event_id":  origEventID,
+		"location_mode":    "at_facility",
+		"facility_id":      env.facilitySouthID,
+		"last_facility_id": env.facilitySouthID,
+		"load_status":      "empty",
+		"trip_status":      "none",
+		"trip_number":      "",
 	}
 	correctionBytes, err := json.Marshal(correction)
 	if err != nil {
@@ -825,11 +1000,39 @@ FROM event_reviews WHERE id = $1`, review1).Scan(
 	if err := env.events.AcceptReview(ctx, review1, env.dispatcherID, "dispatcher", "reason", json.RawMessage(`{}`)); !errors.Is(err, containers.ErrInvalid) {
 		t.Fatalf("accept empty object correction error = %v, want containers.ErrInvalid", err)
 	}
+	for _, forbidden := range []struct {
+		field string
+		value any
+	}{
+		{"tech_condition", "ok"},
+		{"company_share_minor", int64(0)},
+		{"payer", "company"},
+		{"cost_minor", int64(0)},
+		{"survey_id", int64(1)},
+		{"repair_job_id", int64(1)},
+		{"result_condition", "ok"},
+	} {
+		payloadMap := make(map[string]any, len(correction)+1)
+		for k, v := range correction {
+			payloadMap[k] = v
+		}
+		payloadMap[forbidden.field] = forbidden.value
+		payloadBytes, marshalErr := json.Marshal(payloadMap)
+		if marshalErr != nil {
+			t.Fatalf("marshal forbidden correction %s: %v", forbidden.field, marshalErr)
+		}
+		if err := env.events.AcceptReview(ctx, review1, env.dispatcherID, "dispatcher", "reason", payloadBytes); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("accept correction with forbidden field %q error = %v, want ErrForbidden", forbidden.field, err)
+		}
+	}
 	if err := env.pool.QueryRow(ctx, `SELECT status, reviewed_by, reviewed_at, accepted_event_id FROM event_reviews WHERE id = $1`, review1).Scan(&reviewStatus, &reviewBy, &reviewAt, &acceptedEvent); err != nil {
 		t.Fatalf("reload pending review: %v", err)
 	}
 	if reviewStatus != "pending" || reviewBy != nil || reviewAt != nil || acceptedEvent != nil {
 		t.Fatalf("review changed after rejected attempts: %+v", reviewStatus)
+	}
+	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 1 {
+		t.Fatalf("events after forbidden correction attempts = %d, want 1", n)
 	}
 
 	reason := "подтверждено диспетчером"
@@ -856,7 +1059,7 @@ FROM container_events WHERE container_id = $1 AND event_type = 'CORRECTION'`, ci
 		t.Fatalf("decode correction payload: %v", err)
 	}
 	if corrPayloadObj["target_event_id"] != float64(origEventID) || corrPayloadObj["load_status"] != "empty" ||
-		corrPayloadObj["tech_condition"] != "ok" {
+		corrPayloadObj["tech_condition"] != "unknown" {
 		t.Fatalf("correction payload = %v", corrPayloadObj)
 	}
 	if err := env.pool.QueryRow(ctx, `SELECT status, reviewed_by, reviewed_at, reason, accepted_event_id FROM event_reviews WHERE id = $1`, review1).Scan(&reviewStatus, &reviewBy, &reviewAt, &reviewReason, &acceptedEvent); err != nil {
@@ -872,7 +1075,7 @@ FROM container_events WHERE container_id = $1 AND event_type = 'CORRECTION'`, ci
 		LocationMode: "at_facility", FacilityID: &env.facilitySouthID, LastFacilityID: &env.facilitySouthID,
 		LocationEventID: &corrID, LoadStatus: "empty", LoadEventID: &corrID,
 		TripStatus: "none", TripNumber: "", TripEventID: &corrID,
-		TechCondition: "ok", Version: 2,
+		TechCondition: "unknown", Version: 2,
 	}
 	env.assertProjection(cid, afterAccept)
 	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 2 {
@@ -896,17 +1099,33 @@ FROM container_events WHERE container_id = $1 AND event_type = 'CORRECTION'`, ci
 		t.Fatalf("max seq after replay accept = %d, want 2", n)
 	}
 	env.assertProjection(cid, afterAccept)
+	conflictIDs := env.batchImportRowIDs(conflictBatchID)
+	repeatAccepted, err := env.events.ConfirmEvents(ctx, conflictBatchID, conflictIDs, env.dispatcherID)
+	if err != nil {
+		t.Fatalf("repeat ConfirmEvents after accept: %v", err)
+	}
+	if len(repeatAccepted) != 1 || repeatAccepted[0].Status != StatusConflict || repeatAccepted[0].ReviewID == nil ||
+		*repeatAccepted[0].ReviewID != review1 || repeatAccepted[0].ReviewStatus != "accepted" {
+		t.Fatalf("repeat ConfirmEvents after accept = %+v, want review %d accepted", repeatAccepted, review1)
+	}
+	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 2 {
+		t.Fatalf("events after repeat confirm accept = %d, want 2", n)
+	}
+	if n := env.countRows(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid); n != 1 {
+		t.Fatalf("reviews after repeat confirm accept = %d, want 1", n)
+	}
+	env.assertProjection(cid, afterAccept)
 	if err := env.events.RejectReview(ctx, review1, env.dispatcherID, "dispatcher", "reject after accept"); !errors.Is(err, containers.ErrReviewDecided) {
 		t.Fatalf("reject after accept error = %v, want containers.ErrReviewDecided", err)
 	}
 	env.assertProjection(cid, afterAccept)
 
-	_, conflicts2 := env.stageAndConfirm(ctx, "events-3.xlsx", DefaultEventsProducer, []eventTestRow{{
+	conflict2BatchID, conflicts2 := env.stageAndConfirm(ctx, "events-3.xlsx", DefaultEventsProducer, []eventTestRow{{
 		containerName: "CSQU3054383", eventType: "GATE_IN", planned: "actual",
 		factDate: "2026-12-01", facility: "Терминал Северный", load: "empty", rowID: "r-1",
 	}})
 	if len(conflicts2) != 1 || conflicts2[0].Status != StatusConflict || conflicts2[0].ReviewID == nil ||
-		*conflicts2[0].ReviewID == review1 {
+		*conflicts2[0].ReviewID == review1 || conflicts2[0].ReviewStatus != "pending" {
 		t.Fatalf("second conflict outcome = %+v", conflicts2)
 	}
 	review2 := *conflicts2[0].ReviewID
@@ -952,12 +1171,173 @@ FROM container_events WHERE container_id = $1 AND event_type = 'CORRECTION'`, ci
 	if reviewStatus != "rejected" || reviewAt == nil || !reviewAt.Equal(rejectedAt) || reviewReason != rejectReason {
 		t.Fatalf("review changed on replay reject: status=%q at=%v reason=%q", reviewStatus, reviewAt, reviewReason)
 	}
+	conflict2IDs := env.batchImportRowIDs(conflict2BatchID)
+	repeatRejected, err := env.events.ConfirmEvents(ctx, conflict2BatchID, conflict2IDs, env.dispatcherID)
+	if err != nil {
+		t.Fatalf("repeat ConfirmEvents after reject: %v", err)
+	}
+	if len(repeatRejected) != 1 || repeatRejected[0].Status != StatusConflict || repeatRejected[0].ReviewID == nil ||
+		*repeatRejected[0].ReviewID != review2 || repeatRejected[0].ReviewStatus != "rejected" {
+		t.Fatalf("repeat ConfirmEvents after reject = %+v, want review %d rejected", repeatRejected, review2)
+	}
+	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 2 {
+		t.Fatalf("events after repeat confirm reject = %d, want 2", n)
+	}
+	if n := env.countRows(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid); n != 2 {
+		t.Fatalf("reviews after repeat confirm reject = %d, want 2", n)
+	}
+	env.assertProjection(cid, afterAccept)
 	if err := env.events.AcceptReview(ctx, review2, env.dispatcherID, "dispatcher", "accept after reject", correctionBytes); !errors.Is(err, containers.ErrReviewDecided) {
 		t.Fatalf("accept after reject error = %v, want containers.ErrReviewDecided", err)
 	}
 	env.assertProjection(cid, afterAccept)
 	if n := env.countRows(`SELECT COALESCE(MAX(append_seq), 0) FROM container_events WHERE container_id = $1`, cid); n != 2 {
 		t.Fatalf("max seq after reject flow = %d, want 2", n)
+	}
+}
+
+func TestConfirmEventsDispatcherCorrectionFieldsAndTechPreservation(t *testing.T) {
+	env := newEventsTestEnv(t)
+	ctx := context.Background()
+	cid := env.createContainer("CSQU3054383")
+	_, created := env.stageAndConfirm(ctx, "fields-1.xlsx", DefaultEventsProducer, []eventTestRow{{
+		containerName: "CSQU3054383", eventType: "GATE_IN", planned: "actual",
+		factDate: "2026-12-01", facility: "Терминал Северный", load: "full", rowID: "fields-1",
+	}})
+	if len(created) != 1 || created[0].EventID == nil {
+		t.Fatalf("initial created outcome = %+v", created)
+	}
+	origEventID := *created[0].EventID
+	if _, err := env.pool.Exec(ctx, `UPDATE container_state SET tech_condition = 'damaged' WHERE container_id = $1`, cid); err != nil {
+		t.Fatalf("set current tech condition: %v", err)
+	}
+	before, ok := env.projection(cid)
+	if !ok {
+		t.Fatal("projection missing after tech condition setup")
+	}
+
+	_, conflicts := env.stageAndConfirm(ctx, "fields-2.xlsx", DefaultEventsProducer, []eventTestRow{{
+		containerName: "CSQU3054383", eventType: "GATE_IN", planned: "actual",
+		factDate: "2026-12-01", facility: "Терминал Южный", load: "empty", rowID: "fields-1",
+	}})
+	if len(conflicts) != 1 || conflicts[0].Status != StatusConflict || conflicts[0].ReviewID == nil ||
+		conflicts[0].ReviewStatus != "pending" {
+		t.Fatalf("conflict outcome = %+v", conflicts)
+	}
+	reviewID := *conflicts[0].ReviewID
+	base := map[string]any{
+		"target_event_id":  origEventID,
+		"location_mode":    "at_facility",
+		"facility_id":      env.facilitySouthID,
+		"last_facility_id": env.facilitySouthID,
+		"load_status":      "empty",
+		"trip_status":      "none",
+		"trip_number":      "",
+	}
+
+	assertUnchanged := func(stage string) {
+		t.Helper()
+		var status string
+		var reviewedBy *int64
+		var reviewedAt *time.Time
+		var acceptedEvent *int64
+		if err := env.pool.QueryRow(ctx, `
+SELECT status, reviewed_by, reviewed_at, accepted_event_id
+FROM event_reviews WHERE id = $1`, reviewID).Scan(&status, &reviewedBy, &reviewedAt, &acceptedEvent); err != nil {
+			t.Fatalf("%s: load review: %v", stage, err)
+		}
+		if status != "pending" || reviewedBy != nil || reviewedAt != nil || acceptedEvent != nil {
+			t.Fatalf("%s: review changed: status=%q by=%v at=%v accepted=%v", stage, status, reviewedBy, reviewedAt, acceptedEvent)
+		}
+		if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 1 {
+			t.Fatalf("%s: events = %d, want 1", stage, n)
+		}
+		if n := env.countRows(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid); n != 1 {
+			t.Fatalf("%s: reviews = %d, want 1", stage, n)
+		}
+		env.assertProjection(cid, before)
+	}
+
+	for _, forbidden := range []struct {
+		field string
+		value any
+	}{
+		{"tech_condition", "ok"},
+		{"company_share_minor", int64(0)},
+		{"payer", "company"},
+		{"cost_minor", int64(0)},
+		{"survey_id", int64(1)},
+		{"repair_job_id", int64(1)},
+		{"result_condition", "ok"},
+	} {
+		payloadMap := make(map[string]any, len(base)+1)
+		for k, v := range base {
+			payloadMap[k] = v
+		}
+		payloadMap[forbidden.field] = forbidden.value
+		payloadBytes, marshalErr := json.Marshal(payloadMap)
+		if marshalErr != nil {
+			t.Fatalf("marshal forbidden field %s: %v", forbidden.field, marshalErr)
+		}
+		if err := env.events.AcceptReview(ctx, reviewID, env.dispatcherID, "dispatcher", "reason", payloadBytes); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("forbidden field %q error = %v, want ErrForbidden", forbidden.field, err)
+		}
+		assertUnchanged("forbidden field " + forbidden.field)
+	}
+
+	invalidPayloads := []json.RawMessage{
+		nil,
+		json.RawMessage(``),
+		json.RawMessage(`{`),
+		json.RawMessage(`[]`),
+		json.RawMessage(`{}`),
+		json.RawMessage(`{"location_mode":"at_facility","facility_id":1,"load_status":"empty","trip_status":"none"}`),
+		json.RawMessage(`{"target_event_id":0,"location_mode":"at_facility","facility_id":1,"load_status":"empty","trip_status":"none"}`),
+		json.RawMessage(`{"target_event_id":"1","location_mode":"at_facility","facility_id":1,"load_status":"empty","trip_status":"none"}`),
+		json.RawMessage(`{"target_event_id":1.5,"location_mode":"at_facility","facility_id":1,"load_status":"empty","trip_status":"none"}`),
+		json.RawMessage(`{"target_event_id":1,"location_mode":"at_facility","facility_id":1,"load_status":"empty","trip_status":"none"} trailing`),
+	}
+	for i, payload := range invalidPayloads {
+		if err := env.events.AcceptReview(ctx, reviewID, env.dispatcherID, "dispatcher", "reason", payload); !errors.Is(err, containers.ErrInvalid) {
+			t.Fatalf("invalid correction payload[%d] %q error = %v, want containers.ErrInvalid", i, payload, err)
+		}
+		assertUnchanged(fmt.Sprintf("invalid payload %d", i))
+	}
+
+	allowedBytes, err := json.Marshal(base)
+	if err != nil {
+		t.Fatalf("marshal allowed correction: %v", err)
+	}
+	if err := env.events.AcceptReview(ctx, reviewID, env.dispatcherID, "dispatcher", "movement correction", allowedBytes); err != nil {
+		t.Fatalf("AcceptReview movement correction: %v", err)
+	}
+	var corrID int64
+	var corrPayload []byte
+	if err := env.pool.QueryRow(ctx, `
+SELECT id, payload FROM container_events WHERE container_id = $1 AND event_type = 'CORRECTION'`, cid).Scan(&corrID, &corrPayload); err != nil {
+		t.Fatalf("query correction event: %v", err)
+	}
+	var corrPayloadObj map[string]any
+	if err := json.Unmarshal(corrPayload, &corrPayloadObj); err != nil {
+		t.Fatalf("decode correction payload: %v", err)
+	}
+	if corrPayloadObj["tech_condition"] != "damaged" {
+		t.Fatalf("correction payload tech_condition = %v, want preserved damaged", corrPayloadObj["tech_condition"])
+	}
+	for _, key := range []string{"company_share_minor", "payer", "cost_minor", "survey_id", "repair_job_id", "result_condition"} {
+		if _, exists := corrPayloadObj[key]; exists {
+			t.Fatalf("correction payload unexpectedly contains %q: %v", key, corrPayloadObj)
+		}
+	}
+	after := eventsProjection{
+		LocationMode: "at_facility", FacilityID: &env.facilitySouthID, LastFacilityID: &env.facilitySouthID,
+		LocationEventID: &corrID, LoadStatus: "empty", LoadEventID: &corrID,
+		TripStatus: "none", TripNumber: "", TripEventID: &corrID,
+		TechCondition: "damaged", Version: before.Version + 1,
+	}
+	env.assertProjection(cid, after)
+	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 2 {
+		t.Fatalf("events after movement correction = %d, want 2", n)
 	}
 }
 
@@ -1479,10 +1859,14 @@ func TestConfirmEventsAcceptReviewDateOnlyTodayAndCandidateGuard(t *testing.T) {
 		t.Fatalf("today conflict outcome = %+v", conflicts)
 	}
 	reviewID := *conflicts[0].ReviewID
-	correction := domain.CorrectionPayload{
-		TargetEventID: origEventID, LocationMode: "at_facility",
-		FacilityID: &env.facilitySouthID, LastFacilityID: &env.facilitySouthID,
-		LoadStatus: "empty", TripStatus: "none", TripNumber: "", TechCondition: "ok",
+	correction := map[string]any{
+		"target_event_id":  origEventID,
+		"location_mode":    "at_facility",
+		"facility_id":      env.facilitySouthID,
+		"last_facility_id": env.facilitySouthID,
+		"load_status":      "empty",
+		"trip_status":      "none",
+		"trip_number":      "",
 	}
 	correctionBytes, err := json.Marshal(correction)
 	if err != nil {
@@ -1524,7 +1908,7 @@ FROM container_events WHERE id = $1`, corrID).Scan(&corrSeq, &corrType, &corrExt
 		LocationMode: "at_facility", FacilityID: &env.facilitySouthID, LastFacilityID: &env.facilitySouthID,
 		LocationEventID: &corrID, LoadStatus: "empty", LoadEventID: &corrID,
 		TripStatus: "none", TripNumber: "", TripEventID: &corrID,
-		TechCondition: "ok", Version: 2,
+		TechCondition: "unknown", Version: 2,
 	}
 	env.assertProjection(cid, afterAccept)
 	if err := env.events.AcceptReview(ctx, reviewID, env.dispatcherID, "dispatcher", "confirmed today correction", correctionBytes); err != nil {

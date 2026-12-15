@@ -66,13 +66,14 @@ type EventRow struct {
 
 // EventOutcome описывает результат подтверждения выбранной строки загрузки событий.
 type EventOutcome struct {
-	RowID       int64
-	RowNo       int
-	Status      string
-	Reason      string
-	ContainerID *int64
-	EventID     *int64
-	ReviewID    *int64
+	RowID        int64
+	RowNo        int
+	Status       string
+	Reason       string
+	ContainerID  *int64
+	EventID      *int64
+	ReviewID     *int64
+	ReviewStatus string
 }
 
 // StagedEventRow описывает сохраненную сервером строку загрузки событий.
@@ -96,6 +97,7 @@ type StagedEventRow struct {
 	ContainerID               *int64
 	EventID                   *int64
 	ReviewID                  *int64
+	ReviewStatus              string
 	Processed                 bool
 }
 
@@ -267,6 +269,9 @@ func ParseEvents(r io.Reader, limit RowLimit) ([]EventRow, error) {
 	}
 	workbook, err := excelize.OpenReader(bytes.NewReader(data), options)
 	if err != nil {
+		if isExcelizeSizeLimitError(err) {
+			return nil, fmt.Errorf("%w: unpacked workbook exceeds the safe size limit: %v", ErrLimit, err)
+		}
 		return nil, fmt.Errorf("open xlsx: %w", err)
 	}
 	defer func() { _ = workbook.Close() }()
@@ -295,9 +300,17 @@ func ParseEvents(r io.Reader, limit RowLimit) ([]EventRow, error) {
 		}
 		return nil, fmt.Errorf("%w: header row is missing", ErrLayout)
 	}
+	scannedRows := 1
 	header, err := rowsIter.Columns()
 	if err != nil {
 		return nil, fmt.Errorf("read header row: %w", err)
+	}
+	if len(header) > limit.MaxColumns {
+		return nil, fmt.Errorf("%w: header row has %d columns, limit %d", ErrLimit, len(header), limit.MaxColumns)
+	}
+	cells := int64(len(header))
+	if cells > limit.MaxCells {
+		return nil, fmt.Errorf("%w: sheet has more than %d cells", ErrLimit, limit.MaxCells)
 	}
 	if err := validateEventsHeader(header); err != nil {
 		return nil, err
@@ -307,10 +320,21 @@ func ParseEvents(r io.Reader, limit RowLimit) ([]EventRow, error) {
 	dataRows := 0
 	for rowsIter.Next() {
 		rowNo++
+		scannedRows++
+		if scannedRows > limit.MaxScannedRows {
+			return nil, fmt.Errorf("%w: sheet has more than %d scanned rows", ErrLimit, limit.MaxScannedRows)
+		}
 		columns, err := rowsIter.Columns()
 		if err != nil {
 			return nil, fmt.Errorf("read row %d: %w", rowNo, err)
 		}
+		if len(columns) > limit.MaxColumns {
+			return nil, fmt.Errorf("%w: row %d has %d columns, limit %d", ErrLimit, rowNo, len(columns), limit.MaxColumns)
+		}
+		if int64(len(columns)) > limit.MaxCells-cells {
+			return nil, fmt.Errorf("%w: sheet has more than %d cells", ErrLimit, limit.MaxCells)
+		}
+		cells += int64(len(columns))
 		if isFullyEmptyRow(columns) {
 			continue
 		}
@@ -589,6 +613,7 @@ type eventBatchRow struct {
 	ContainerID    *int64
 	CreatedEventID *int64
 	EventReviewID  *int64
+	ReviewStatus   string
 	Processed      bool
 }
 
@@ -617,10 +642,13 @@ func loadEventsBatchProfile(ctx context.Context, q queryRower, batchID, authorID
 
 func loadEventBatchRows(ctx context.Context, pool *pgxpool.Pool, batchID int64) (map[int64]eventBatchRow, error) {
 	rows, err := pool.Query(ctx, `
-SELECT id, row_no, raw_payload, status, reason, container_id, created_event_id, event_review_id, processed_at IS NOT NULL
-FROM import_rows
-WHERE batch_id = $1
-ORDER BY row_no, id`, batchID)
+SELECT r.id, r.row_no, r.raw_payload, r.status, r.reason,
+       r.container_id, r.created_event_id, r.event_review_id, r.processed_at IS NOT NULL,
+       COALESCE(er.status, '')
+FROM import_rows r
+LEFT JOIN event_reviews er ON er.id = r.event_review_id
+WHERE r.batch_id = $1
+ORDER BY r.row_no, r.id`, batchID)
 	if err != nil {
 		return nil, fmt.Errorf("load import rows: %w", err)
 	}
@@ -629,7 +657,8 @@ ORDER BY row_no, id`, batchID)
 	for rows.Next() {
 		var row eventBatchRow
 		if err := rows.Scan(&row.ID, &row.RowNo, &row.Raw, &row.StoredStatus, &row.StoredReason,
-			&row.ContainerID, &row.CreatedEventID, &row.EventReviewID, &row.Processed); err != nil {
+			&row.ContainerID, &row.CreatedEventID, &row.EventReviewID, &row.Processed,
+			&row.ReviewStatus); err != nil {
 			return nil, fmt.Errorf("scan import row: %w", err)
 		}
 		byID[row.ID] = row
@@ -642,13 +671,14 @@ ORDER BY row_no, id`, batchID)
 
 func storedEventOutcome(row eventBatchRow) EventOutcome {
 	return EventOutcome{
-		RowID:       row.ID,
-		RowNo:       row.RowNo,
-		Status:      row.StoredStatus,
-		Reason:      row.StoredReason,
-		ContainerID: row.ContainerID,
-		EventID:     row.CreatedEventID,
-		ReviewID:    row.EventReviewID,
+		RowID:        row.ID,
+		RowNo:        row.RowNo,
+		Status:       row.StoredStatus,
+		Reason:       row.StoredReason,
+		ContainerID:  row.ContainerID,
+		EventID:      row.CreatedEventID,
+		ReviewID:     row.EventReviewID,
+		ReviewStatus: row.ReviewStatus,
 	}
 }
 
@@ -664,10 +694,13 @@ func (im *EventsImporter) EventsBatchRows(ctx context.Context, batchID int64, au
 		return nil, err
 	}
 	rows, err := im.pool.Query(ctx, `
-SELECT id, row_no, sheet_name, raw_payload, status, reason, container_id, created_event_id, event_review_id, processed_at IS NOT NULL
-FROM import_rows
-WHERE batch_id = $1
-ORDER BY row_no, id`, batchID)
+SELECT r.id, r.row_no, r.sheet_name, r.raw_payload, r.status, r.reason,
+       r.container_id, r.created_event_id, r.event_review_id, r.processed_at IS NOT NULL,
+       COALESCE(er.status, '')
+FROM import_rows r
+LEFT JOIN event_reviews er ON er.id = r.event_review_id
+WHERE r.batch_id = $1
+ORDER BY r.row_no, r.id`, batchID)
 	if err != nil {
 		return nil, fmt.Errorf("load import rows: %w", err)
 	}
@@ -681,9 +714,10 @@ ORDER BY row_no, id`, batchID)
 			rawBytes                              []byte
 			containerID, eventID, reviewID        *int64
 			processed                             bool
+			reviewStatus                          string
 		)
 		if err := rows.Scan(&id, &rowNoInt, &sheetName, &rawBytes, &storedStatus, &storedReason,
-			&containerID, &eventID, &reviewID, &processed); err != nil {
+			&containerID, &eventID, &reviewID, &processed, &reviewStatus); err != nil {
 			return nil, fmt.Errorf("scan import row: %w", err)
 		}
 		row, err := eventRowFromPayload(rawBytes)
@@ -710,6 +744,7 @@ ORDER BY row_no, id`, batchID)
 			ContainerID:               containerID,
 			EventID:                   eventID,
 			ReviewID:                  reviewID,
+			ReviewStatus:              reviewStatus,
 			Processed:                 processed,
 		})
 	}
@@ -974,9 +1009,14 @@ FROM import_rows WHERE id = $1 AND batch_id = $2 FOR UPDATE`, rowID, batchID).Sc
 		return EventOutcome{}, fmt.Errorf("lock import row %d: %w", rowID, err)
 	}
 	if processed {
+		reviewStatus, err := loadEventReviewStatus(ctx, tx, storedReview)
+		if err != nil {
+			return EventOutcome{}, err
+		}
 		return EventOutcome{
 			RowID: rowID, RowNo: rowNo, Status: storedStatus, Reason: storedReason,
 			ContainerID: storedContainer, EventID: storedEvent, ReviewID: storedReview,
+			ReviewStatus: reviewStatus,
 		}, nil
 	}
 	if _, err := tx.Exec(ctx, `
@@ -988,24 +1028,48 @@ WHERE id = $1 AND batch_id = $2`,
 		eventInt64Arg(reviewID), authorID); err != nil {
 		return EventOutcome{}, fmt.Errorf("update import row %d: %w", rowID, err)
 	}
+	reviewStatus, err := loadEventReviewStatus(ctx, tx, reviewID)
+	if err != nil {
+		return EventOutcome{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return EventOutcome{}, fmt.Errorf("commit import row %d: %w", rowID, err)
 	}
 	return EventOutcome{
 		RowID: rowID, RowNo: rowNo, Status: status, Reason: reason,
 		ContainerID: containerID, EventID: eventID, ReviewID: reviewID,
+		ReviewStatus: reviewStatus,
 	}, nil
+}
+
+func loadEventReviewStatus(ctx context.Context, q queryRower, reviewID *int64) (string, error) {
+	if reviewID == nil || *reviewID <= 0 {
+		return "", nil
+	}
+	var status string
+	err := q.QueryRow(ctx, `SELECT status FROM event_reviews WHERE id = $1`, *reviewID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("load review %d status: %w", *reviewID, err)
+	}
+	return status, nil
 }
 
 func (im *EventsImporter) loadStoredEventOutcome(ctx context.Context, batchID, rowID int64) (EventOutcome, bool, error) {
 	var rowNo int
 	var processed bool
-	var status, reason string
+	var status, reason, reviewStatus string
 	var containerID, eventID, reviewID *int64
 	err := im.pool.QueryRow(ctx, `
-SELECT row_no, processed_at IS NOT NULL, status, reason, container_id, created_event_id, event_review_id
-FROM import_rows WHERE id = $1 AND batch_id = $2`, rowID, batchID).Scan(
-		&rowNo, &processed, &status, &reason, &containerID, &eventID, &reviewID)
+SELECT r.row_no, r.processed_at IS NOT NULL, r.status, r.reason,
+       r.container_id, r.created_event_id, r.event_review_id,
+       COALESCE(er.status, '')
+FROM import_rows r
+LEFT JOIN event_reviews er ON er.id = r.event_review_id
+WHERE r.id = $1 AND r.batch_id = $2`, rowID, batchID).Scan(
+		&rowNo, &processed, &status, &reason, &containerID, &eventID, &reviewID, &reviewStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return EventOutcome{}, false, fmt.Errorf("%w: row %d", ErrRowNotInBatch, rowID)
 	}
@@ -1018,6 +1082,7 @@ FROM import_rows WHERE id = $1 AND batch_id = $2`, rowID, batchID).Scan(
 	return EventOutcome{
 		RowID: rowID, RowNo: rowNo, Status: status, Reason: reason,
 		ContainerID: containerID, EventID: eventID, ReviewID: reviewID,
+		ReviewStatus: reviewStatus,
 	}, true, nil
 }
 
@@ -1055,6 +1120,89 @@ func (im *EventsImporter) RejectReview(ctx context.Context, reviewID, reviewerID
 	return im.decideReview(ctx, reviewID, reviewerID, actorRole, false, reason, nil)
 }
 
+var dispatcherOperationalCorrectionFields = map[string]struct{}{
+	"target_event_id":  {},
+	"location_mode":    {},
+	"facility_id":      {},
+	"last_facility_id": {},
+	"load_status":      {},
+	"trip_status":      {},
+	"trip_number":      {},
+}
+
+func parseDispatcherCorrectionPayload(raw json.RawMessage) (map[string]json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, fmt.Errorf("%w: correction payload must be a JSON object", containers.ErrInvalid)
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	var fields map[string]json.RawMessage
+	if err := dec.Decode(&fields); err != nil {
+		return nil, fmt.Errorf("%w: malformed correction payload: %v", containers.ErrInvalid, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: trailing data in correction payload", containers.ErrInvalid)
+	}
+	if fields == nil {
+		return nil, fmt.Errorf("%w: correction payload must be a JSON object", containers.ErrInvalid)
+	}
+	if len(fields) == 0 {
+		return nil, fmt.Errorf("%w: correction payload must be a non-empty JSON object", containers.ErrInvalid)
+	}
+	keys := make([]string, 0, len(fields))
+	for key := range fields {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if _, ok := dispatcherOperationalCorrectionFields[key]; !ok {
+			return nil, fmt.Errorf("%w: correction field %q is not allowed for dispatcher operational correction", ErrForbidden, key)
+		}
+	}
+	rawTarget, ok := fields["target_event_id"]
+	if !ok {
+		return nil, fmt.Errorf("%w: correction payload requires target_event_id", containers.ErrInvalid)
+	}
+	var targetEventID int64
+	if err := json.Unmarshal(rawTarget, &targetEventID); err != nil || targetEventID <= 0 {
+		return nil, fmt.Errorf("%w: correction target_event_id must be a positive integer", containers.ErrInvalid)
+	}
+	return fields, nil
+}
+
+func currentContainerTechCondition(ctx context.Context, q queryRower, containerID int64) (string, error) {
+	var techCondition string
+	err := q.QueryRow(ctx, `SELECT tech_condition FROM container_state WHERE container_id = $1`, containerID).Scan(&techCondition)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "unknown", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("load container %d tech_condition: %w", containerID, err)
+	}
+	if strings.TrimSpace(techCondition) == "" {
+		return "unknown", nil
+	}
+	return techCondition, nil
+}
+
+func dispatcherCorrectionPayloadWithTechCondition(fields map[string]json.RawMessage, techCondition string) (json.RawMessage, error) {
+	encodedTech, err := json.Marshal(techCondition)
+	if err != nil {
+		return nil, fmt.Errorf("encode current tech_condition: %w", err)
+	}
+	merged := make(map[string]json.RawMessage, len(fields)+1)
+	for key, value := range fields {
+		merged[key] = value
+	}
+	merged["tech_condition"] = encodedTech
+	payload, err := json.Marshal(merged)
+	if err != nil {
+		return nil, fmt.Errorf("%w: encode correction payload: %v", containers.ErrInvalid, err)
+	}
+	return payload, nil
+}
+
 func (im *EventsImporter) decideReview(ctx context.Context, reviewID, reviewerID int64, actorRole string, accept bool, reason string, correctionPayload json.RawMessage) error {
 	if im == nil || im.pool == nil || im.store == nil || im.gateway == nil {
 		return errors.New("imports: events importer is not configured")
@@ -1077,6 +1225,14 @@ func (im *EventsImporter) decideReview(ctx context.Context, reviewID, reviewerID
 	if !operationalReviewCandidateType(candidateType) {
 		return fmt.Errorf("%w: review %d candidate event_type %q is not an operational event", ErrForbidden, reviewID, candidateType)
 	}
+	var correctionFields map[string]json.RawMessage
+	if accept {
+		var parseErr error
+		correctionFields, parseErr = parseDispatcherCorrectionPayload(correctionPayload)
+		if parseErr != nil {
+			return parseErr
+		}
+	}
 	err = im.gateway.WithCommand(ctx, containerID, containers.Actor{ID: reviewerID, Role: "dispatcher"}, func(tx *containers.Tx, locked containers.Container) error {
 		if err := requireActiveDispatcher(ctx, tx, reviewerID); err != nil {
 			return err
@@ -1084,7 +1240,18 @@ func (im *EventsImporter) decideReview(ctx context.Context, reviewID, reviewerID
 		if err := validateReviewCandidateForDecision(ctx, tx, reviewID, containerID); err != nil {
 			return err
 		}
-		return im.store.ApplyAcceptedReview(ctx, tx, reviewID, reviewerID, accept, reason, correctionPayload)
+		payload := correctionPayload
+		if accept {
+			techCondition, err := currentContainerTechCondition(ctx, tx, containerID)
+			if err != nil {
+				return err
+			}
+			payload, err = dispatcherCorrectionPayloadWithTechCondition(correctionFields, techCondition)
+			if err != nil {
+				return err
+			}
+		}
+		return im.store.ApplyAcceptedReview(ctx, tx, reviewID, reviewerID, accept, reason, payload)
 	})
 	if err != nil {
 		return fmt.Errorf("decide review %d: %w", reviewID, err)
