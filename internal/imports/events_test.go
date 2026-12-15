@@ -1084,6 +1084,42 @@ func TestConfirmEventsAuthorizationAndBatchValidation(t *testing.T) {
 	}
 }
 
+func TestEventsBatchBelongsToUploader(t *testing.T) {
+	env := newEventsTestEnv(t)
+	ctx := context.Background()
+	env.createContainer("CSQU3054383")
+	batchID, _, _ := env.stageEventsRows(ctx, "owned.xlsx", DefaultEventsProducer, []eventTestRow{{
+		containerName: "CSQU3054383", eventType: "GATE_OUT", planned: "actual",
+		factDate: "2026-12-01", rowID: "owned-1",
+	}})
+	ids := env.batchImportRowIDs(batchID)
+	var otherID int64
+	if err := env.pool.QueryRow(ctx, `
+INSERT INTO users (username, password_hash, role)
+SELECT 'other_dispatcher', password_hash, 'dispatcher' FROM users WHERE id = $1
+RETURNING id`, env.dispatcherID).Scan(&otherID); err != nil {
+		t.Fatalf("insert second dispatcher: %v", err)
+	}
+	t.Cleanup(func() {
+		if _, err := env.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, otherID); err != nil {
+			t.Errorf("remove second dispatcher: %v", err)
+		}
+	})
+	t.Run("preview", func(t *testing.T) {
+		if rows, err := env.events.EventsBatchRows(ctx, batchID, otherID); !errors.Is(err, ErrForbidden) || len(rows) != 0 {
+			t.Errorf("another dispatcher's preview returned %d rows, error = %v; want ErrForbidden and no rows", len(rows), err)
+		}
+	})
+	t.Run("confirm", func(t *testing.T) {
+		if outcomes, err := env.events.ConfirmEvents(ctx, batchID, ids, otherID); !errors.Is(err, ErrForbidden) || len(outcomes) != 0 {
+			t.Errorf("another dispatcher's confirm returned %d outcomes, error = %v; want ErrForbidden and no outcomes", len(outcomes), err)
+		}
+	})
+	if n := env.countRows(`SELECT count(*) FROM import_rows WHERE batch_id = $1 AND processed_at IS NOT NULL`, batchID); n != 0 {
+		t.Errorf("processed rows after denied confirmation = %d, want 0", n)
+	}
+}
+
 func TestConfirmEventsMissingContainerFacilityAndInvalidRows(t *testing.T) {
 	env := newEventsTestEnv(t)
 	ctx := context.Background()
@@ -1208,10 +1244,18 @@ func TestConfirmEventsSequencePartialResumeAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("partial ConfirmEvents: %v", err)
 	}
-	if len(part1) != 2 || part1[0].RowNo != 2 || part1[1].RowNo != 3 ||
+	if len(part1) != 5 || part1[0].RowNo != 2 || part1[1].RowNo != 3 ||
 		part1[0].Status != StatusCreated || part1[1].Status != StatusCreated ||
 		part1[0].EventID == nil || part1[1].EventID == nil {
 		t.Fatalf("partial outcomes = %+v", part1)
+	}
+	for i, outcome := range part1[2:] {
+		if outcome.RowID != ids[i+2] || outcome.RowNo != i+4 || outcome.Status != StatusNotProcessed || outcome.EventID != nil {
+			t.Errorf("partial unselected outcome = %+v, want not_processed for row %d", outcome, i+4)
+		}
+	}
+	if n := env.countRows(`SELECT count(*) FROM import_rows WHERE batch_id = $1 AND processed_at IS NULL AND status = 'ok'`, batchID); n != 3 {
+		t.Errorf("unprocessed staged rows after partial confirm = %d, want 3", n)
 	}
 	e1, e2 := *part1[0].EventID, *part1[1].EventID
 	env.assertProjection(cid, eventsProjection{
@@ -1233,15 +1277,22 @@ func TestConfirmEventsSequencePartialResumeAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resume ConfirmEvents: %v", err)
 	}
-	if len(part2) != 3 || part2[0].RowNo != 4 || part2[1].RowNo != 5 || part2[2].RowNo != 6 {
+	if len(part2) != 5 {
 		t.Fatalf("resume outcomes = %+v", part2)
 	}
 	for i, outcome := range part2 {
-		if outcome.Status != StatusCreated || outcome.EventID == nil {
+		if outcome.RowID != ids[i] || outcome.RowNo != i+2 {
+			t.Errorf("resume outcome[%d] = %+v, want row %d", i, outcome, i+2)
+		}
+		if i < 2 {
+			if outcome.Status != StatusNotProcessed || outcome.EventID != nil {
+				t.Errorf("resume outcome[%d] = %+v, want not_processed for unselected row", i, outcome)
+			}
+		} else if outcome.Status != StatusCreated || outcome.EventID == nil {
 			t.Fatalf("resume outcome[%d] = %+v, want created", i, outcome)
 		}
 	}
-	e3, e4, e5 := *part2[0].EventID, *part2[1].EventID, *part2[2].EventID
+	e3, e4, e5 := *part2[2].EventID, *part2[3].EventID, *part2[4].EventID
 
 	eventRows, err := env.pool.Query(ctx, `
 SELECT append_seq, event_type, planned_or_actual, fact_date, date_only, external_id, reason, payload
@@ -1327,9 +1378,10 @@ FROM container_events WHERE container_id = $1 ORDER BY append_seq`, cid)
 	if len(replay) != 5 {
 		t.Fatalf("replay outcomes len = %d, want 5", len(replay))
 	}
+	wantEventIDs := []int64{e1, e2, e3, e4, e5}
 	for i, outcome := range replay {
-		if outcome.RowNo != i+2 || outcome.Status != StatusCreated || outcome.EventID == nil {
-			t.Fatalf("replay outcome[%d] = %+v", i, outcome)
+		if outcome.RowID != ids[i] || outcome.RowNo != i+2 || outcome.Status != StatusCreated || outcome.EventID == nil || *outcome.EventID != wantEventIDs[i] {
+			t.Errorf("replay outcome[%d] = %+v, want stored event %d", i, outcome, wantEventIDs[i])
 		}
 	}
 	if n := env.countRows(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 5 {

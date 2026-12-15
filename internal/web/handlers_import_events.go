@@ -271,10 +271,7 @@ func (h *EventsImportHandler) handleEventsPreview(w http.ResponseWriter, r *http
 		h.renderError(w, http.StatusBadRequest, "upload", "Файл пуст.")
 		return
 	}
-	producer := strings.TrimSpace(r.FormValue("producer"))
-	if producer == "" {
-		producer = imports.DefaultEventsProducer
-	}
+	producer := imports.DefaultEventsProducer
 	sum := sha256.Sum256(data)
 	hash := hex.EncodeToString(sum[:])
 	rows, err := imports.ParseEvents(bytes.NewReader(data), h.Limit)

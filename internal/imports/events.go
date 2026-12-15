@@ -592,14 +592,18 @@ type eventBatchRow struct {
 	Processed      bool
 }
 
-func loadEventsBatchProfile(ctx context.Context, q queryRower, batchID int64) (string, error) {
+func loadEventsBatchProfile(ctx context.Context, q queryRower, batchID, authorID int64) (string, error) {
 	var kind, producer string
-	err := q.QueryRow(ctx, `SELECT kind, COALESCE(profile->>'producer', '') FROM import_batches WHERE id = $1`, batchID).Scan(&kind, &producer)
+	var uploadedBy int64
+	err := q.QueryRow(ctx, `SELECT kind, uploaded_by, COALESCE(profile->>'producer', '') FROM import_batches WHERE id = $1`, batchID).Scan(&kind, &uploadedBy, &producer)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", fmt.Errorf("%w: batch %d", ErrBatchNotFound, batchID)
 	}
 	if err != nil {
 		return "", fmt.Errorf("load import batch: %w", err)
+	}
+	if uploadedBy != authorID {
+		return "", fmt.Errorf("%w: batch %d belongs to another user", ErrForbidden, batchID)
 	}
 	if kind != "events" {
 		return "", fmt.Errorf("%w: batch %d has kind %q", ErrBatchKind, batchID, kind)
@@ -656,7 +660,7 @@ func (im *EventsImporter) EventsBatchRows(ctx context.Context, batchID int64, au
 	if err := requireActiveDispatcher(ctx, im.pool, authorID); err != nil {
 		return nil, err
 	}
-	if _, err := loadEventsBatchProfile(ctx, im.pool, batchID); err != nil {
+	if _, err := loadEventsBatchProfile(ctx, im.pool, batchID, authorID); err != nil {
 		return nil, err
 	}
 	rows, err := im.pool.Query(ctx, `
@@ -723,7 +727,7 @@ func (im *EventsImporter) ConfirmEvents(ctx context.Context, batchID int64, sele
 	if err := requireActiveDispatcher(ctx, im.pool, authorID); err != nil {
 		return nil, err
 	}
-	producer, err := loadEventsBatchProfile(ctx, im.pool, batchID)
+	producer, err := loadEventsBatchProfile(ctx, im.pool, batchID, authorID)
 	if err != nil {
 		return nil, err
 	}
@@ -731,27 +735,29 @@ func (im *EventsImporter) ConfirmEvents(ctx context.Context, batchID int64, sele
 	if err != nil {
 		return nil, err
 	}
-	selected := make([]eventBatchRow, 0, len(selectedRowIDs))
 	seen := make(map[int64]bool, len(selectedRowIDs))
 	for _, id := range selectedRowIDs {
-		row, ok := byID[id]
-		if !ok {
+		if _, ok := byID[id]; !ok {
 			return nil, fmt.Errorf("%w: row %d", ErrRowNotInBatch, id)
 		}
-		if seen[id] {
+		seen[id] = true
+	}
+	all := make([]eventBatchRow, 0, len(byID))
+	for _, row := range byID {
+		all = append(all, row)
+	}
+	sort.SliceStable(all, func(i, j int) bool {
+		if all[i].RowNo != all[j].RowNo {
+			return all[i].RowNo < all[j].RowNo
+		}
+		return all[i].ID < all[j].ID
+	})
+	outcomes = make([]EventOutcome, 0, len(all))
+	for _, info := range all {
+		if !seen[info.ID] {
+			outcomes = append(outcomes, EventOutcome{RowID: info.ID, RowNo: info.RowNo, Status: StatusNotProcessed, Reason: "строка не выбрана"})
 			continue
 		}
-		seen[id] = true
-		selected = append(selected, row)
-	}
-	sort.SliceStable(selected, func(i, j int) bool {
-		if selected[i].RowNo != selected[j].RowNo {
-			return selected[i].RowNo < selected[j].RowNo
-		}
-		return selected[i].ID < selected[j].ID
-	})
-	outcomes = make([]EventOutcome, 0, len(selected))
-	for _, info := range selected {
 		if err := ctx.Err(); err != nil {
 			return outcomes, err
 		}
