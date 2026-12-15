@@ -1,10 +1,12 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -134,6 +136,33 @@ func postForm(t *testing.T, client *http.Client, target string, values url.Value
 	return resp
 }
 
+func postMultipart(t *testing.T, client *http.Client, target string, fields map[string]string, headers map[string]string) *http.Response {
+	t.Helper()
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	for name, value := range fields {
+		if err := writer.WriteField(name, value); err != nil {
+			t.Fatalf("write multipart field %s: %v", name, err)
+		}
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close multipart writer: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, target, &buf)
+	if err != nil {
+		t.Fatalf("create multipart POST %s: %v", target, err)
+	}
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("multipart POST %s: %v", target, err)
+	}
+	return resp
+}
+
 func loginClient(t *testing.T, client *http.Client, baseURL, username, password string) {
 	t.Helper()
 	csrf := getLoginCSRF(t, client, baseURL)
@@ -179,6 +208,23 @@ func getWithClient(t *testing.T, client *http.Client, target string) (*http.Resp
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	return resp, string(body)
+}
+
+func TestDummyPasswordHashIsDistinctFromSeedHashes(t *testing.T) {
+	seedHashes := []string{
+		"$2a$10$lEkZjL0al.OSNG3oZXAC2OzjT/0VwVy.ZSszX37/.ZmCipobcxRu6",
+		"$2a$10$Qd3F7xck.59nUcRKH8BPjOUAM.W4pccENOFAd1EXTnazMNlTVmUQK",
+		"$2a$10$KftpImycwumTRjqBfI5LAueiKpaHnmBfc5Wwy9ECkzeRYY/4ZhVJ2",
+		"$2a$10$0R.43oNDOwQtVYPvOEsBvOvL2YIHdBtd1xSdjOSVrvuxAFy.D53pS",
+	}
+	for _, seed := range seedHashes {
+		if string(dummyPasswordHash) == seed {
+			t.Fatalf("dummyPasswordHash equals seed hash %q", seed)
+		}
+	}
+	if _, err := bcrypt.Cost(dummyPasswordHash); err != nil {
+		t.Fatalf("dummyPasswordHash is not a valid bcrypt hash: %v", err)
+	}
 }
 
 func TestLoginSuccessCookieAttributesAndSecurityHeaders(t *testing.T) {
@@ -434,6 +480,24 @@ func TestLoginRejectsBadCredentialsAndMissingCSRFToken(t *testing.T) {
 			t.Fatalf("sessions after missing csrf cookie = %d, want 0", got)
 		}
 	})
+
+	t.Run("oversized login body", func(t *testing.T) {
+		client := newBrowser()
+		csrf := getLoginCSRF(t, client, ts.URL)
+		resp := postForm(t, client, ts.URL+"/login", url.Values{
+			"username":   {"dispatcher"},
+			"password":   {testDemoPassword},
+			"csrf_token": {csrf},
+			"extra":      {strings.Repeat("a", maxLoginBodyBytes+1024)},
+		})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestEntityTooLarge && resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("oversized login status = %d, want 413 or 400", resp.StatusCode)
+		}
+		if got := countSessions(); got != 0 {
+			t.Fatalf("sessions after oversized login = %d, want 0", got)
+		}
+	})
 }
 
 func TestRequireRoleAndRoleChangeReevaluated(t *testing.T) {
@@ -495,7 +559,15 @@ func TestCSRFRequiredAndStaleOperationTokenConflict(t *testing.T) {
 	pool := startWebTestDB(t)
 	deps := Deps{DB: pool, PhotoDir: t.TempDir()}
 	mux := routesMux(deps)
+	writeCalled := false
 	mux.Handle("POST /protected/write", RequireRole(ActionRecordMovement)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeCalled = true
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})))
+	multipartCalled := false
+	mux.Handle("POST /protected/multipart", RequireRole(ActionRecordMovement)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		multipartCalled = true
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})))
@@ -513,14 +585,19 @@ func TestCSRFRequiredAndStaleOperationTokenConflict(t *testing.T) {
 	csrf := latestSessionCSRF(t, pool)
 
 	t.Run("missing csrf on mutating form", func(t *testing.T) {
+		writeCalled = false
 		resp := postForm(t, client, ts.URL+"/protected/write", url.Values{"field": {"value"}})
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("status = %d, want 403", resp.StatusCode)
 		}
+		if writeCalled {
+			t.Fatal("handler was called without CSRF token")
+		}
 	})
 
 	t.Run("wrong csrf on mutating form", func(t *testing.T) {
+		writeCalled = false
 		resp := postForm(t, client, ts.URL+"/protected/write", url.Values{
 			"field":      {"value"},
 			"csrf_token": {"wrong"},
@@ -529,9 +606,13 @@ func TestCSRFRequiredAndStaleOperationTokenConflict(t *testing.T) {
 		if resp.StatusCode != http.StatusForbidden {
 			t.Fatalf("status = %d, want 403", resp.StatusCode)
 		}
+		if writeCalled {
+			t.Fatal("handler was called with wrong CSRF token")
+		}
 	})
 
 	t.Run("valid csrf on mutating form", func(t *testing.T) {
+		writeCalled = false
 		resp := postForm(t, client, ts.URL+"/protected/write", url.Values{
 			"field":      {"value"},
 			"csrf_token": {csrf},
@@ -539,6 +620,81 @@ func TestCSRFRequiredAndStaleOperationTokenConflict(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		if !writeCalled {
+			t.Fatal("handler was not called with valid CSRF token")
+		}
+	})
+
+	t.Run("oversized mutating form rejected before handler", func(t *testing.T) {
+		writeCalled = false
+		resp := postForm(t, client, ts.URL+"/protected/write", url.Values{
+			"field":      {strings.Repeat("a", int(DefaultMutatingBodyLimit)+1024)},
+			"csrf_token": {csrf},
+		})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusRequestEntityTooLarge && resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("oversized form status = %d, want 413 or 400", resp.StatusCode)
+		}
+		if writeCalled {
+			t.Fatal("handler was called for oversized body")
+		}
+	})
+
+	t.Run("multipart without csrf header rejected before handler", func(t *testing.T) {
+		multipartCalled = false
+		resp := postMultipart(t, client, ts.URL+"/protected/multipart", map[string]string{
+			"csrf_token": csrf,
+			"field":      "value",
+		}, nil)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("multipart without header status = %d, want 403", resp.StatusCode)
+		}
+		if multipartCalled {
+			t.Fatal("multipart handler was called without X-CSRF-Token header")
+		}
+	})
+
+	t.Run("multipart with wrong csrf header rejected before handler", func(t *testing.T) {
+		multipartCalled = false
+		resp := postMultipart(t, client, ts.URL+"/protected/multipart", map[string]string{
+			"csrf_token": csrf,
+			"field":      "value",
+		}, map[string]string{CSRFHeaderName: "wrong"})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("multipart wrong header status = %d, want 403", resp.StatusCode)
+		}
+		if multipartCalled {
+			t.Fatal("multipart handler was called with wrong X-CSRF-Token header")
+		}
+	})
+
+	t.Run("multipart with valid csrf header allowed", func(t *testing.T) {
+		multipartCalled = false
+		resp := postMultipart(t, client, ts.URL+"/protected/multipart", map[string]string{
+			"field": "value",
+		}, map[string]string{CSRFHeaderName: csrf})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("multipart valid header status = %d, want 200", resp.StatusCode)
+		}
+		if !multipartCalled {
+			t.Fatal("multipart handler was not called with valid X-CSRF-Token header")
+		}
+	})
+
+	t.Run("multipart without session rejected", func(t *testing.T) {
+		anonymous := newBrowser()
+		multipartCalled = false
+		resp := postMultipart(t, anonymous, ts.URL+"/protected/multipart", map[string]string{"field": "value"}, map[string]string{CSRFHeaderName: csrf})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("anonymous multipart status = %d, want 403", resp.StatusCode)
+		}
+		if multipartCalled {
+			t.Fatal("multipart handler was called without session")
 		}
 	})
 

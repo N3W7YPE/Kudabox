@@ -32,6 +32,10 @@ const (
 	// OperationVersionHeader is an accepted header for the operation version.
 	OperationVersionHeader = "X-Operation-Version"
 
+	// DefaultMutatingBodyLimit bounds non-login mutating request bodies parsed
+	// by the CSRF middleware. Multipart handlers must apply their own limit.
+	DefaultMutatingBodyLimit int64 = 1 << 20
+
 	defaultSessionTTL  = 12 * time.Hour
 	loginCSRFCookieTTL = time.Hour
 	sessionTokenBytes  = 32
@@ -48,6 +52,8 @@ var (
 	ErrStaleOperation = errors.New("stale operation token")
 	// ErrInvalidOperationToken means the submitted version is missing or malformed.
 	ErrInvalidOperationToken = errors.New("invalid operation token")
+	// ErrRequestBodyTooLarge means a mutating request exceeded its body limit.
+	ErrRequestBodyTooLarge = errors.New("request body too large")
 )
 
 type authEnv struct {
@@ -199,14 +205,42 @@ func RequireRole(action string) func(http.Handler) http.Handler {
 }
 
 // ValidateCSRF checks the submitted token against the current database
-// session. Multipart handlers should call this after parsing their bounded
-// multipart body.
+// session and bounds non-multipart form parsing. Multipart requests must carry
+// the token in X-CSRF-Token and are validated without parsing the body here.
 func ValidateCSRF(r *http.Request) error {
-	token := r.Header.Get(CSRFHeaderName)
-	if token == "" {
+	return protectMutatingRequest(nil, r, DefaultMutatingBodyLimit)
+}
+
+// protectMutatingRequest validates CSRF before a handler runs. Multipart
+// requests are fail-closed: they require X-CSRF-Token because middleware must
+// not parse upload bodies itself; handlers still apply their own byte limit.
+// T11 uploads must send X-CSRF-Token (for example via htmx hx-headers) and
+// apply http.MaxBytesReader with the 10 MiB photo limit before multipart parse.
+// Other mutating bodies are bounded before ParseForm.
+func protectMutatingRequest(w http.ResponseWriter, r *http.Request, limit int64) error {
+	contentType := strings.ToLower(r.Header.Get("Content-Type"))
+	if strings.HasPrefix(contentType, "multipart/form-data") {
+		token := strings.TrimSpace(r.Header.Get(CSRFHeaderName))
+		if token == "" {
+			return ErrInvalidCSRF
+		}
+		return validateCSRFToken(r, token)
+	}
+	if limit > 0 && r.Form == nil && r.Body != nil {
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+	}
+	token := strings.TrimSpace(r.Header.Get(CSRFHeaderName))
+	parseForm := contentType == "" || strings.HasPrefix(contentType, "application/x-www-form-urlencoded")
+	if r.Form == nil && (parseForm || token == "") {
 		if err := r.ParseForm(); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				return fmt.Errorf("%w: %w", ErrRequestBodyTooLarge, maxErr)
+			}
 			return fmt.Errorf("%w: parse form", ErrInvalidCSRF)
 		}
+	}
+	if token == "" {
 		token = r.PostFormValue("csrf_token")
 	}
 	return validateCSRFToken(r, token)
@@ -240,24 +274,14 @@ func isSafeMethod(method string) bool {
 
 // csrfProtect requires a CSRF token on mutating requests. Login POST validates
 // the double-submit cookie in its handler after bounding the body. Multipart
-// forms are checked by their handler with ValidateCSRF after bounded parsing.
+// requests require X-CSRF-Token before the handler runs and are never skipped.
 func csrfProtect(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isSafeMethod(r.Method) || r.URL.Path == "/login" || r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
-			if token := r.Header.Get(CSRFHeaderName); token != "" {
-				if err := validateCSRFToken(r, token); err != nil {
-					WriteAuthError(w, err)
-					return
-				}
-			}
-			next.ServeHTTP(w, r)
-			return
-		}
-		if err := ValidateCSRF(r); err != nil {
+		if err := protectMutatingRequest(w, r, DefaultMutatingBodyLimit); err != nil {
 			WriteAuthError(w, err)
 			return
 		}
@@ -346,6 +370,9 @@ func WriteAuthError(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrInvalidOperationToken):
 		status = http.StatusBadRequest
 		message = "Некорректный токен операции"
+	case errors.Is(err, ErrRequestBodyTooLarge):
+		status = http.StatusRequestEntityTooLarge
+		message = "Слишком большой запрос"
 	case errors.Is(err, ErrAuthUnavailable):
 		status = http.StatusServiceUnavailable
 		message = "Аутентификация недоступна"

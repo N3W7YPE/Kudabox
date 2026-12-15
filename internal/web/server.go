@@ -10,7 +10,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const defaultListenAddr = ":8080"
+const (
+	defaultListenAddr  = ":8080"
+	serverReadTimeout  = 30 * time.Second
+	serverWriteTimeout = 60 * time.Second
+	serverIdleTimeout  = 120 * time.Second
+)
 
 // Deps содержит зависимости HTTP-сервера.
 type Deps struct {
@@ -39,6 +44,9 @@ func New(deps Deps) *http.Server {
 		Addr:              listenAddr,
 		Handler:           newHandler(deps),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       serverReadTimeout,
+		WriteTimeout:      serverWriteTimeout,
+		IdleTimeout:       serverIdleTimeout,
 	}
 }
 

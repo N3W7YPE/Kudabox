@@ -24,9 +24,10 @@ var loginTemplateFiles embed.FS
 
 var loginTemplate = template.Must(template.ParseFS(loginTemplateFiles, "templates/layout.html", "templates/login.html"))
 
-// dummyPasswordHash is a valid bcrypt hash used to equalize work for unknown
-// usernames. It is a demo seed hash, not a credential.
-var dummyPasswordHash = []byte("$2a$10$lEkZjL0al.OSNG3oZXAC2OzjT/0VwVy.ZSszX37/.ZmCipobcxRu6")
+// dummyPasswordHash is a valid bcrypt hash used only to equalize work for
+// unknown usernames. It is distinct from every seeded user hash and is not a
+// credential.
+var dummyPasswordHash = []byte("$2a$10$YRj5VtQbnqwLCAm9eUmbB.SorGkLYb/7X4H7cNZojP5irFJdMBhla")
 
 const maxLoginBodyBytes = 64 << 10
 
@@ -49,6 +50,11 @@ func handleLoginGet(w http.ResponseWriter, r *http.Request) {
 func handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodyBytes)
 	if err := r.ParseForm(); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			http.Error(w, "Слишком большой запрос", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "Некорректная форма", http.StatusBadRequest)
 		return
 	}
