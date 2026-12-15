@@ -1261,34 +1261,6 @@ func parseDispatcherCorrectionPayload(raw json.RawMessage) (map[string]json.RawM
 	return fields, nil
 }
 
-func acceptedCorrectionTechCondition(ctx context.Context, q queryRower, reviewID, containerID int64) (string, bool, error) {
-	var payloadBytes []byte
-	err := q.QueryRow(ctx, `
-SELECT ce.payload
-FROM event_reviews er
-JOIN container_events ce ON ce.id = er.accepted_event_id AND ce.container_id = er.container_id
-WHERE er.id = $1 AND er.container_id = $2 AND ce.event_type = 'CORRECTION'`, reviewID, containerID).Scan(&payloadBytes)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, fmt.Errorf("load accepted correction for review %d: %w", reviewID, err)
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(payloadBytes, &fields); err != nil {
-		return "", false, fmt.Errorf("decode accepted correction for review %d: %w", reviewID, err)
-	}
-	rawTech, ok := fields["tech_condition"]
-	if !ok {
-		return "", false, nil
-	}
-	var techCondition string
-	if err := json.Unmarshal(rawTech, &techCondition); err != nil {
-		return "", false, nil
-	}
-	return techCondition, true, nil
-}
-
 func currentContainerTechCondition(ctx context.Context, q queryRower, containerID int64) (string, error) {
 	var techCondition string
 	err := q.QueryRow(ctx, `SELECT tech_condition FROM container_state WHERE container_id = $1`, containerID).Scan(&techCondition)
@@ -1368,30 +1340,9 @@ func (im *EventsImporter) decideReview(ctx context.Context, reviewID, reviewerID
 			}
 		}
 		if !accept || status != "pending" {
-			// T5 decides replays by action, before validating reason or payload.
-			// For an already accepted review with a non-empty repeat payload,
-			// recreate the server-enriched payload so T5's canonical comparison
-			// treats the original dispatcher payload as the same payload.
-			if accept && status == "accepted" {
-				if len(correctionPayload) == 0 {
-					return im.store.ApplyAcceptedReview(ctx, tx, reviewID, reviewerID, accept, reason, nil)
-				}
-				fields, parseErr := parseDispatcherCorrectionPayload(correctionPayload)
-				if parseErr != nil {
-					return fmt.Errorf("%w: review %d accepted with a different correction payload", containers.ErrReviewDecided, reviewID)
-				}
-				storedTech, foundTech, techErr := acceptedCorrectionTechCondition(ctx, tx, reviewID, containerID)
-				if techErr != nil {
-					return techErr
-				}
-				if foundTech {
-					payload, payloadErr := dispatcherCorrectionPayloadWithTechCondition(fields, storedTech)
-					if payloadErr != nil {
-						return payloadErr
-					}
-					return im.store.ApplyAcceptedReview(ctx, tx, reviewID, reviewerID, accept, reason, payload)
-				}
-			}
+			// T5 checks decision status and action before reason and payload,
+			// and compares an accepted repeat payload semantically (ignoring the
+			// server-only tech_condition when the repeat payload omits it).
 			return im.store.ApplyAcceptedReview(ctx, tx, reviewID, reviewerID, accept, reason, correctionPayload)
 		}
 		correctionFields, err := parseDispatcherCorrectionPayload(correctionPayload)

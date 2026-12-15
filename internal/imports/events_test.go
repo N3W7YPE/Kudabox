@@ -1112,14 +1112,14 @@ FROM container_events WHERE container_id = $1 AND event_type = 'CORRECTION'`, ci
 	}
 	for _, payload := range []json.RawMessage{
 		nil,
+		json.RawMessage(`null`),
 		json.RawMessage(`{"load_status":"empty","target_event_id":` + strconv.FormatInt(origEventID, 10) + `,"trip_status":"none","trip_number":"","location_mode":"at_facility","last_facility_id":` + strconv.FormatInt(env.facilitySouthID, 10) + `,"facility_id":` + strconv.FormatInt(env.facilitySouthID, 10) + `}`),
 	} {
 		if err := env.events.AcceptReview(ctx, review1, env.dispatcherID, "dispatcher", "changed reason", payload); err != nil {
-			t.Errorf("replay accept with nil/equivalent payload %s: %v", payload, err)
+			t.Errorf("replay accept with blank/equivalent payload %s: %v", payload, err)
 		}
 	}
 	for _, payload := range []json.RawMessage{
-		json.RawMessage(`null`),
 		json.RawMessage(`{}`),
 		json.RawMessage(`{"target_event_id":999999,"load_status":"full"}`),
 		json.RawMessage(`{"target_event_id":1,"location_mode":"at_facility","facility_id":1,"last_facility_id":1,"load_status":"empty","trip_status":"none","trip_number":"","tech_condition":"ok"}`),
