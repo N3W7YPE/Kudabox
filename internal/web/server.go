@@ -1,10 +1,13 @@
-// Package web содержит HTTP-обвязку Kudabox и проверки готовности сервиса.
+// Package web содержит HTTP-обвязку Kudabox: проверки готовности, вход,
+// сессии и RBAC.
 package web
 
 import (
 	"context"
 	"net/http"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const defaultListenAddr = ":8080"
@@ -15,24 +18,48 @@ type Deps struct {
 	ListenAddr string
 	// CheckReady проверяет доступность БД и актуальность миграций; nil означает неготовность.
 	CheckReady func(context.Context) error
+	// DB задаёт пул PostgreSQL для сессий и чтения пользователей/ролей.
+	DB *pgxpool.Pool
+	// PhotoDir задаёт закрытый каталог фото (вне web-root).
+	PhotoDir string
+	// SessionTTL задаёт срок жизни сессии; 0 означает 12 часов.
+	SessionTTL time.Duration
+	// SecureCookies включает Secure для cookie (TLS-терминация перед приложением).
+	SecureCookies bool
 }
 
-// New создаёт HTTP-сервер с проверками liveness и readiness.
+// New создаёт HTTP-сервер с проверками liveness и readiness, входом и сессиями.
 func New(deps Deps) *http.Server {
 	listenAddr := deps.ListenAddr
 	if listenAddr == "" {
 		listenAddr = defaultListenAddr
 	}
 
+	return &http.Server{
+		Addr:              listenAddr,
+		Handler:           newHandler(deps),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+}
+
+func newHandler(deps Deps) http.Handler {
+	return withMiddleware(deps, routesMux(deps))
+}
+
+func routesMux(deps Deps) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", handleHealthz)
 	mux.HandleFunc("GET /readyz", handleReadyz(deps.CheckReady))
+	mux.HandleFunc("GET /login", handleLoginGet)
+	mux.HandleFunc("POST /login", handleLoginPost)
+	mux.HandleFunc("POST /logout", handleLogout)
+	mux.HandleFunc("GET /photos/{id}", handlePhoto)
+	return mux
+}
 
-	return &http.Server{
-		Addr:              listenAddr,
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
+func withMiddleware(deps Deps, next http.Handler) http.Handler {
+	env := newAuthEnv(deps)
+	return securityHeaders(withAuthContext(env, csrfProtect(next)))
 }
 
 func handleHealthz(w http.ResponseWriter, _ *http.Request) {
