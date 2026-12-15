@@ -1,0 +1,216 @@
+package containers
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Actor описывает автора команды для контекста транзакции.
+type Actor struct {
+	ID   int64
+	Role string
+}
+
+// Container описывает заблокированную строку реестра контейнеров.
+type Container struct {
+	ID              int64
+	ContainerNumber string
+	SizeTypeCode    string
+	OwnerCode       *string
+}
+
+// Стабильные ошибки командного шлюза для различения ветвлений вызывающим кодом.
+var (
+	ErrNotFound      = errors.New("containers: not found")
+	ErrDuplicate     = errors.New("containers: duplicate event")
+	ErrConflict      = errors.New("containers: event conflict")
+	ErrReviewDecided = errors.New("containers: review already decided")
+	ErrInvalid       = errors.New("containers: invalid input")
+)
+
+// Gateway выполняет одну бизнес-команду в одной транзакции PostgreSQL под
+// блокировкой строки containers.
+type Gateway struct {
+	pool  *pgxpool.Pool
+	store *Store
+}
+
+// NewGateway создает шлюз команд; nil store заменяется новым Store.
+func NewGateway(pool *pgxpool.Pool, store *Store) *Gateway {
+	if store == nil {
+		store = NewStore(pool)
+	}
+	return &Gateway{pool: pool, store: store}
+}
+
+// Tx оборачивает pgx.Tx и отслеживает признак единственного допустимого
+// коммита при конфликте события (только pending-запись event_reviews без
+// других изменений).
+type Tx struct {
+	tx                     pgx.Tx
+	containerID            int64
+	actor                  Actor
+	conflictReviewInserted bool
+	otherMutation          bool
+	postConflictCall       bool
+}
+
+// Exec выполняет SQL в транзакции и учитывает изменяющие вызовы.
+func (t *Tx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if err := t.ensureReady(); err != nil {
+		return pgconn.CommandTag{}, err
+	}
+	if t.conflictReviewInserted {
+		t.postConflictCall = true
+	}
+	tag, err := t.tx.Exec(ctx, sql, args...)
+	if err == nil && isMutatingSQL(sql) {
+		t.otherMutation = true
+	}
+	return tag, err
+}
+
+// Query выполняет запрос в транзакции.
+func (t *Tx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	if err := t.ensureReady(); err != nil {
+		return nil, err
+	}
+	if t.conflictReviewInserted {
+		t.postConflictCall = true
+	}
+	if isMutatingSQL(sql) {
+		t.otherMutation = true
+	}
+	return t.tx.Query(ctx, sql, args...)
+}
+
+// QueryRow выполняет запрос одной строки в транзакции.
+func (t *Tx) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	if err := t.ensureReady(); err != nil {
+		return errRow{err: err}
+	}
+	if t.conflictReviewInserted {
+		t.postConflictCall = true
+	}
+	if isMutatingSQL(sql) {
+		t.otherMutation = true
+	}
+	return t.tx.QueryRow(ctx, sql, args...)
+}
+
+type errRow struct {
+	err error
+}
+
+func (r errRow) Scan(...any) error {
+	return r.err
+}
+
+func (t *Tx) ensureReady() error {
+	if t == nil || t.tx == nil {
+		return fmt.Errorf("%w: transaction is nil", ErrInvalid)
+	}
+	return nil
+}
+
+func (t *Tx) canCommitConflictReview() bool {
+	return t.conflictReviewInserted && !t.otherMutation && !t.postConflictCall
+}
+
+func isMutatingSQL(sql string) bool {
+	s := strings.TrimSpace(sql)
+	for strings.HasPrefix(s, "--") {
+		i := strings.IndexByte(s, '\n')
+		if i < 0 {
+			return false
+		}
+		s = strings.TrimSpace(s[i+1:])
+	}
+	upper := strings.ToUpper(s)
+	for _, prefix := range []string{"SELECT", "SHOW", "EXPLAIN", "VALUES", "TABLE"} {
+		if strings.HasPrefix(upper, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+const selectContainerForUpdateSQL = `
+SELECT id, container_number, size_type_code, owner_code
+FROM containers
+WHERE id = $1
+FOR UPDATE`
+
+// WithCommand выполняет fn в одной транзакции под блокировкой строки
+// containers. При ошибке транзакция откатывается, кроме чистого пути
+// AppendEvent->ErrConflict: тогда коммитится только вставленная pending-запись
+// event_reviews, если callback немедленно вернул ErrConflict без других
+// изменений и вызовов.
+func (g *Gateway) WithCommand(ctx context.Context, containerID int64, actor Actor, fn func(tx *Tx, locked Container) error) error {
+	if g == nil || g.pool == nil || g.store == nil {
+		return fmt.Errorf("%w: gateway is not initialized", ErrInvalid)
+	}
+	if fn == nil {
+		return fmt.Errorf("%w: command callback is required", ErrInvalid)
+	}
+	pgxTx, err := g.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin container command: %w", err)
+	}
+	finished := false
+	rollback := func() {
+		_ = pgxTx.Rollback(context.Background())
+		finished = true
+	}
+	defer func() {
+		if !finished {
+			_ = pgxTx.Rollback(context.Background())
+		}
+	}()
+
+	tx := &Tx{tx: pgxTx, containerID: containerID, actor: actor}
+	var locked Container
+	var ownerCode *string
+	err = pgxTx.QueryRow(ctx, selectContainerForUpdateSQL, containerID).Scan(
+		&locked.ID, &locked.ContainerNumber, &locked.SizeTypeCode, &ownerCode,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		rollback()
+		return fmt.Errorf("%w: container %d", ErrNotFound, containerID)
+	}
+	if err != nil {
+		rollback()
+		return fmt.Errorf("lock container %d: %w", containerID, err)
+	}
+	locked.OwnerCode = ownerCode
+
+	fnErr := fn(tx, locked)
+	if fnErr == nil {
+		if tx.conflictReviewInserted {
+			rollback()
+			return fmt.Errorf("%w: callback must return conflict", ErrConflict)
+		}
+		if err := pgxTx.Commit(ctx); err != nil {
+			rollback()
+			return fmt.Errorf("commit container command %d: %w", containerID, err)
+		}
+		finished = true
+		return nil
+	}
+	if errors.Is(fnErr, ErrConflict) && tx.canCommitConflictReview() {
+		if err := pgxTx.Commit(ctx); err != nil {
+			rollback()
+			return fmt.Errorf("commit conflict review for container %d: %w", containerID, err)
+		}
+		finished = true
+		return fnErr
+	}
+	rollback()
+	return fnErr
+}
