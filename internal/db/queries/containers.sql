@@ -153,10 +153,19 @@ LEFT JOIN containers c ON c.id = q.id
 LEFT JOIN container_state cs ON cs.container_id = c.id;
 
 -- name: LockReviewForUpdate :one
-SELECT status
+SELECT status,
+       CASE WHEN (candidate_payload->>'existing_event_id') ~ '^[0-9]+$'
+            THEN (candidate_payload->>'existing_event_id')::bigint
+            ELSE 0 END AS existing_event_id
 FROM event_reviews
 WHERE id = $1 AND container_id = $2
 FOR UPDATE;
+
+-- name: AcceptedCorrectionPayload :one
+SELECT ce.payload
+FROM event_reviews er
+JOIN container_events ce ON ce.id = er.accepted_event_id AND ce.container_id = er.container_id
+WHERE er.id = $1 AND er.container_id = $2 AND ce.event_type = 'CORRECTION';
 
 -- name: AcceptReview :exec
 UPDATE event_reviews
@@ -166,12 +175,6 @@ SET status = 'accepted',
     reason = $4,
     accepted_event_id = $5
 WHERE id = $1 AND container_id = $2 AND status = 'pending';
-
--- name: AcceptedCorrectionMatches :one
-SELECT ce.payload = $3::jsonb
-FROM event_reviews er
-JOIN container_events ce ON ce.id = er.accepted_event_id AND ce.container_id = er.container_id
-WHERE er.id = $1 AND er.container_id = $2 AND ce.event_type = 'CORRECTION';
 
 -- name: RejectReview :exec
 UPDATE event_reviews

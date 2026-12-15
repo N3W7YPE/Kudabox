@@ -64,8 +64,8 @@ RETURNING id`
 
 	selectReviewByCandidateSQL = `
 SELECT id, status,
-       COALESCE((candidate_payload->>'existing_event_id')::bigint, 0),
-       COALESCE(candidate_payload->>'pending_reason', '')
+       COALESCE((candidate_payload->>'existing_event_id')::bigint, 0) AS existing_event_id,
+       COALESCE(candidate_payload->>'pending_reason', '') AS pending_reason
 FROM event_reviews
 WHERE container_id = $1
   AND source = $2
@@ -164,13 +164,16 @@ LEFT JOIN containers c ON c.id = q.id
 LEFT JOIN container_state cs ON cs.container_id = c.id`
 
 	lockReviewSQL = `
-SELECT status
+SELECT status,
+       CASE WHEN (candidate_payload->>'existing_event_id') ~ '^[0-9]+$'
+            THEN (candidate_payload->>'existing_event_id')::bigint
+            ELSE 0 END AS existing_event_id
 FROM event_reviews
 WHERE id = $1 AND container_id = $2
 FOR UPDATE`
 
-	acceptedCorrectionMatchesSQL = `
-SELECT ce.payload = $3::jsonb
+	acceptedCorrectionPayloadSQL = `
+SELECT ce.payload
 FROM event_reviews er
 JOIN container_events ce ON ce.id = er.accepted_event_id AND ce.container_id = er.container_id
 WHERE er.id = $1 AND er.container_id = $2 AND ce.event_type = 'CORRECTION'`
@@ -303,6 +306,48 @@ func canonicalCorrectionPayload(raw json.RawMessage) ([]byte, error) {
 		return nil, fmt.Errorf("%w: encode canonical correction payload: %v", ErrInvalid, err)
 	}
 	return encoded, nil
+}
+
+func isBlankCorrectionPayload(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+// acceptedCorrectionPayloadMatches сравнивает повторный payload с сохранённой
+// коррекцией семантически: порядок ключей не важен, а серверное поле
+// tech_condition, которое T8 добавляет к операционному payload диспетчера,
+// игнорируется при сравнении, если повторный payload его не содержит.
+func acceptedCorrectionPayloadMatches(storedRaw, incomingRaw []byte) (bool, error) {
+	storedObj, err := decodeJSONObject(storedRaw, false)
+	if err != nil {
+		return false, fmt.Errorf("decode stored correction payload: %w", err)
+	}
+	incomingObj, err := decodeJSONObject(incomingRaw, false)
+	if err != nil || len(incomingObj) == 0 {
+		return false, nil
+	}
+	storedCanon, err := json.Marshal(storedObj)
+	if err != nil {
+		return false, fmt.Errorf("encode stored correction payload: %w", err)
+	}
+	incomingCanon, err := json.Marshal(incomingObj)
+	if err != nil {
+		return false, fmt.Errorf("encode incoming correction payload: %w", err)
+	}
+	if bytes.Equal(storedCanon, incomingCanon) {
+		return true, nil
+	}
+	if _, incomingHasTech := incomingObj["tech_condition"]; !incomingHasTech {
+		if _, storedHasTech := storedObj["tech_condition"]; storedHasTech {
+			delete(storedObj, "tech_condition")
+			storedCanon, err = json.Marshal(storedObj)
+			if err != nil {
+				return false, fmt.Errorf("encode stored correction payload: %w", err)
+			}
+			return bytes.Equal(storedCanon, incomingCanon), nil
+		}
+	}
+	return false, nil
 }
 
 // canonicalEventHash возвращает SHA-256 (hex) канонического JSON:
@@ -703,6 +748,9 @@ func findExistingEvent(ctx context.Context, q rowQuerier, source, externalID str
 }
 
 func (s *Store) insertOrGetConflictReview(ctx context.Context, tx *Tx, containerID, authorID int64, source, sourceRef, reviewExternalID, candidateExternalID string, ev domain.Event, canonicalPayload []byte, payloadHash string, factDate time.Time, existingEventID int64, pendingReason string) error {
+	if err := tx.rollbackCommandMutations(ctx); err != nil {
+		return fmt.Errorf("rollback mutations before conflict review: %w", err)
+	}
 	candidateBytes, err := buildCandidatePayload(containerID, authorID, source, sourceRef, candidateExternalID, ev, canonicalPayload, payloadHash, factDate, existingEventID, pendingReason)
 	if err != nil {
 		return err
@@ -742,6 +790,9 @@ func (s *Store) existingCandidateReviewError(ctx context.Context, tx *Tx, contai
 	}
 	if storedReason != "" {
 		pendingReason = storedReason
+	}
+	if err := tx.rollbackCommandMutations(ctx); err != nil {
+		return fmt.Errorf("rollback mutations before existing conflict review: %w", err)
 	}
 	return finalizeConflictReview(tx, reviewID, reviewStatus, existingEventID, pendingReason)
 }
@@ -878,7 +929,7 @@ func canonicalAxisState(state domain.AxisState) domain.AxisState {
 	return state
 }
 
-func applyAxisRefs(refs axisRefs, eventType domain.EventType, hasActiveLease bool, eventID int64, at time.Time, prev, next domain.AxisState) axisRefs {
+func applyAxisRefs(refs axisRefs, eventType domain.EventType, hasActiveLease bool, eventID int64, at time.Time, prevState, nextState domain.AxisState) axisRefs {
 	setLocation := func() {
 		refs.LocationEventID = pointerInt64(eventID)
 		refs.LocationAt = pointerTime(at)
@@ -918,24 +969,37 @@ func applyAxisRefs(refs axisRefs, eventType domain.EventType, hasActiveLease boo
 		setTrip()
 		setTech()
 	case domain.EventCorrection:
-		prev = canonicalAxisState(prev)
-		next = canonicalAxisState(next)
-		if prev.LocationMode != next.LocationMode ||
-			!equalInt64Ptr(prev.FacilityID, next.FacilityID) ||
-			!equalInt64Ptr(prev.LastFacilityID, next.LastFacilityID) {
+		// CORRECTION is a full typed state, but provenance belongs only to
+		// axes whose values actually changed under the container lock.
+		// Untouched axes keep their previous source event and timestamp so
+		// movement-only corrections preserve technical provenance.
+		locationChanged, loadChanged, tripChanged, techChanged := changedCorrectionAxes(prevState, nextState)
+		if locationChanged {
 			setLocation()
 		}
-		if prev.LoadStatus != next.LoadStatus {
+		if loadChanged {
 			setLoad()
 		}
-		if prev.TripStatus != next.TripStatus || prev.TripNumber != next.TripNumber {
+		if tripChanged {
 			setTrip()
 		}
-		if prev.TechCondition != next.TechCondition {
+		if techChanged {
 			setTech()
 		}
 	}
 	return refs
+}
+
+func changedCorrectionAxes(prevState, nextState domain.AxisState) (location, load, trip, tech bool) {
+	prev := canonicalAxisState(prevState)
+	next := canonicalAxisState(nextState)
+	location = prev.LocationMode != next.LocationMode ||
+		!equalInt64Ptr(prev.FacilityID, next.FacilityID) ||
+		!equalInt64Ptr(prev.LastFacilityID, next.LastFacilityID)
+	load = prev.LoadStatus != next.LoadStatus
+	trip = prev.TripStatus != next.TripStatus || prev.TripNumber != next.TripNumber
+	tech = prev.TechCondition != next.TechCondition
+	return location, load, trip, tech
 }
 
 func loadProjection(ctx context.Context, q rowQuerier, containerID int64) (projection, bool, error) {
@@ -1036,15 +1100,11 @@ func (s *Store) ReducedState(ctx context.Context, containerID int64) (domain.Axi
 }
 
 // ApplyAcceptedReview применяет решение по pending-записи event_reviews внутри
-// Gateway.WithCommand под блокировкой строки containers. Повтор accept без
-// payload или с тем же каноническим payload возвращает nil и не меняет
-// исходное решение. Некорректный/отсутствующий payload повторного accept,
-// payload, отличающийся от сохранённого, и противоположное решение
-// возвращают ErrReviewDecided.
-//
-// Для accept payload коррекции должен содержать положительный target_event_id
-// существующего принятого события container_events того же контейнера;
-// отсутствующее событие или событие чужого контейнера отклоняются с ErrInvalid.
+// Gateway.WithCommand под блокировкой строки containers. Статус и действие
+// проверяются до валидации причины и payload: повтор accept без payload или с
+// тем же семантическим payload возвращает nil и не меняет исходное решение;
+// повтор reject с любой причиной возвращает nil; другой payload и
+// противоположное действие возвращают ErrReviewDecided.
 func (s *Store) ApplyAcceptedReview(ctx context.Context, tx *Tx, reviewID, reviewerID int64, accept bool, reason string, correctionPayload json.RawMessage) error {
 	if tx == nil || tx.tx == nil {
 		return fmt.Errorf("%w: transaction is nil", ErrInvalid)
@@ -1060,7 +1120,8 @@ func (s *Store) ApplyAcceptedReview(ctx context.Context, tx *Tx, reviewID, revie
 		return fmt.Errorf("%w: review decision after conflict review", ErrInvalid)
 	}
 	var status string
-	err := tx.tx.QueryRow(ctx, lockReviewSQL, reviewID, tx.containerID).Scan(&status)
+	var candidateExistingEventID int64
+	err := tx.tx.QueryRow(ctx, lockReviewSQL, reviewID, tx.containerID).Scan(&status, &candidateExistingEventID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("%w: review %d for container %d", ErrNotFound, reviewID, tx.containerID)
 	}
@@ -1072,20 +1133,23 @@ func (s *Store) ApplyAcceptedReview(ctx context.Context, tx *Tx, reviewID, revie
 		if !accept {
 			return fmt.Errorf("%w: review %d is already accepted", ErrReviewDecided, reviewID)
 		}
-		if len(correctionPayload) == 0 {
+		if isBlankCorrectionPayload(correctionPayload) {
 			return nil
 		}
-		canonical, err := canonicalCorrectionPayload(correctionPayload)
-		if err != nil {
-			return fmt.Errorf("%w: review %d is already accepted and correction payload is invalid", ErrReviewDecided, reviewID)
+		if _, err := canonicalCorrectionPayload(correctionPayload); err != nil {
+			return fmt.Errorf("%w: review %d accepted with a malformed or empty correction payload", ErrReviewDecided, reviewID)
 		}
-		var matches bool
-		err = tx.tx.QueryRow(ctx, acceptedCorrectionMatchesSQL, reviewID, tx.containerID, string(canonical)).Scan(&matches)
+		var storedPayload []byte
+		err := tx.tx.QueryRow(ctx, acceptedCorrectionPayloadSQL, reviewID, tx.containerID).Scan(&storedPayload)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("%w: review %d accepted correction payload is missing", ErrReviewDecided, reviewID)
+			return fmt.Errorf("%w: review %d has no accepted correction event", ErrReviewDecided, reviewID)
 		}
 		if err != nil {
 			return fmt.Errorf("read accepted correction for review %d: %w", reviewID, err)
+		}
+		matches, err := acceptedCorrectionPayloadMatches(storedPayload, correctionPayload)
+		if err != nil {
+			return fmt.Errorf("compare accepted correction for review %d: %w", reviewID, err)
 		}
 		if !matches {
 			return fmt.Errorf("%w: review %d accepted with a different correction payload", ErrReviewDecided, reviewID)
@@ -1125,6 +1189,9 @@ func (s *Store) ApplyAcceptedReview(ctx context.Context, tx *Tx, reviewID, revie
 	}
 	if parsedCorrection.TargetEventID <= 0 {
 		return fmt.Errorf("%w: correction target_event_id must be positive", ErrInvalid)
+	}
+	if candidateExistingEventID > 0 && parsedCorrection.TargetEventID != candidateExistingEventID {
+		return fmt.Errorf("%w: correction target_event_id %d must match conflict source event %d", ErrInvalid, parsedCorrection.TargetEventID, candidateExistingEventID)
 	}
 	var targetExists int
 	err = tx.tx.QueryRow(ctx, `SELECT 1 FROM container_events WHERE id = $1 AND container_id = $2`, parsedCorrection.TargetEventID, tx.containerID).Scan(&targetExists)

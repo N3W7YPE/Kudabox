@@ -77,7 +77,9 @@ func NewGateway(pool *pgxpool.Pool, store *Store) *Gateway {
 
 // Tx оборачивает pgx.Tx и отслеживает признак единственного допустимого
 // коммита при конфликте события (только pending-запись event_reviews без
-// других изменений).
+// других изменений). Мутации до обнаружения конфликта (например,
+// CreateRepairJob) откатываются к savepoint команды перед записью review,
+// поэтому от вызывающего кода не требуется отдельно удалять их.
 type Tx struct {
 	tx                     pgx.Tx
 	containerID            int64
@@ -91,7 +93,8 @@ type Tx struct {
 // CreateRepairJob создаёт активную заявку для заблокированного контейнера
 // от имени актора команды. T12 вызывает метод после авторизации внутри
 // Gateway.WithCommand, передаёт ID в AppendEvent(REPAIR_DISPATCHED) и
-// возвращает ошибку AppendEvent из callback, чтобы шлюз откатил заявку.
+// возвращает ошибку AppendEvent из callback: при конфликте события заявка
+// откатывается к savepoint команды, а pending-запись review коммитится.
 // Вставка напрямую через SQL не даёт разрешения на исключение из проверки.
 func (t *Tx) CreateRepairJob(ctx context.Context, contractorFacilityID int64, dispatchedAt time.Time) (int64, error) {
 	if err := t.ensureReady(); err != nil {
@@ -115,24 +118,8 @@ VALUES ($1, $2, $3, $4) RETURNING id`, t.containerID, contractorFacilityID, t.ac
 		return 0, fmt.Errorf("create repair job: %w", err)
 	}
 	t.newRepairJobID = id
+	t.otherMutation = true
 	return id, nil
-}
-
-// rollbackNewRepairJob удаляет заявку, созданную этой командой, на чистом
-// пути коммита pending-review: сама заявка и событие не должны сохраняться.
-func (t *Tx) rollbackNewRepairJob(ctx context.Context) error {
-	if t.newRepairJobID == 0 {
-		return nil
-	}
-	tag, err := t.tx.Exec(ctx, `DELETE FROM repair_jobs WHERE id = $1 AND container_id = $2 AND completed_at IS NULL`, t.newRepairJobID, t.containerID)
-	if err != nil {
-		return fmt.Errorf("rollback repair job %d: %w", t.newRepairJobID, err)
-	}
-	if tag.RowsAffected() != 1 {
-		return fmt.Errorf("rollback repair job %d affected %d rows", t.newRepairJobID, tag.RowsAffected())
-	}
-	t.newRepairJobID = 0
-	return nil
 }
 
 func (t *Tx) validateNewRepairJob(ctx context.Context, containerID, jobID, contractorFacilityID int64) error {
@@ -211,6 +198,24 @@ func (t *Tx) ensureReady() error {
 	return nil
 }
 
+// rollbackCommandMutations откатывает все изменения, сделанные в текущей
+// команде до обнаружения конфликта события, оставляя блокировку containers и
+// возможность записать только pending-запись event_reviews.
+func (t *Tx) rollbackCommandMutations(ctx context.Context) error {
+	if err := t.ensureReady(); err != nil {
+		return err
+	}
+	if !t.otherMutation && t.newRepairJobID == 0 {
+		return nil
+	}
+	if _, err := t.tx.Exec(ctx, `ROLLBACK TO SAVEPOINT kudabox_command`); err != nil {
+		return fmt.Errorf("rollback command mutations: %w", err)
+	}
+	t.otherMutation = false
+	t.newRepairJobID = 0
+	return nil
+}
+
 func (t *Tx) canCommitConflictReview() bool {
 	return t.conflictReviewInserted && !t.otherMutation && !t.postConflictCall
 }
@@ -240,10 +245,11 @@ WHERE id = $1
 FOR UPDATE`
 
 // WithCommand выполняет fn в одной транзакции под блокировкой строки
-// containers. При ошибке транзакция откатывается, кроме чистого пути
-// AppendEvent->ErrConflict: тогда коммитится только вставленная pending-запись
-// event_reviews, если callback немедленно вернул ErrConflict без других
-// изменений и вызовов.
+// containers. При ошибке транзакция откатывается, кроме пути
+// AppendEvent->ErrConflict: мутации callback до обнаружения конфликта
+// откатываются к savepoint команды, а вставленная pending-запись event_reviews
+// коммитится, если callback немедленно вернул ErrConflict без вызовов после
+// конфликта.
 func (g *Gateway) WithCommand(ctx context.Context, containerID int64, actor Actor, fn func(tx *Tx, locked Container) error) error {
 	if g == nil || g.pool == nil || g.store == nil {
 		return fmt.Errorf("%w: gateway is not initialized", ErrInvalid)
@@ -282,6 +288,11 @@ func (g *Gateway) WithCommand(ctx context.Context, containerID int64, actor Acto
 	}
 	locked.OwnerCode = ownerCode
 
+	if _, err := pgxTx.Exec(ctx, `SAVEPOINT kudabox_command`); err != nil {
+		rollback()
+		return fmt.Errorf("create command savepoint for container %d: %w", containerID, err)
+	}
+
 	fnErr := fn(tx, locked)
 	if fnErr == nil {
 		if tx.conflictReviewInserted {
@@ -296,12 +307,6 @@ func (g *Gateway) WithCommand(ctx context.Context, containerID int64, actor Acto
 		return nil
 	}
 	if errors.Is(fnErr, ErrConflict) && tx.canCommitConflictReview() {
-		if tx.newRepairJobID != 0 {
-			if err := tx.rollbackNewRepairJob(ctx); err != nil {
-				rollback()
-				return fmt.Errorf("rollback repair job for conflict review: %w", err)
-			}
-		}
 		if err := pgxTx.Commit(ctx); err != nil {
 			rollback()
 			return fmt.Errorf("commit conflict review for container %d: %w", containerID, err)
