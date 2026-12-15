@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -81,9 +82,59 @@ type Tx struct {
 	tx                     pgx.Tx
 	containerID            int64
 	actor                  Actor
+	newRepairJobID         int64
 	conflictReviewInserted bool
 	otherMutation          bool
 	postConflictCall       bool
+}
+
+// CreateRepairJob создаёт активную заявку для заблокированного контейнера
+// от имени актора команды. T12 вызывает метод после авторизации внутри
+// Gateway.WithCommand, передаёт ID в AppendEvent(REPAIR_DISPATCHED) и
+// возвращает ошибку AppendEvent из callback, чтобы шлюз откатил заявку.
+// Вставка напрямую через SQL не даёт разрешения на исключение из проверки.
+func (t *Tx) CreateRepairJob(ctx context.Context, contractorFacilityID int64, dispatchedAt time.Time) (int64, error) {
+	if err := t.ensureReady(); err != nil {
+		return 0, err
+	}
+	if t.conflictReviewInserted {
+		t.postConflictCall = true
+		return 0, fmt.Errorf("%w: repair job after conflict review", ErrInvalid)
+	}
+	if t.containerID <= 0 || t.actor.ID <= 0 || contractorFacilityID <= 0 || dispatchedAt.IsZero() {
+		return 0, fmt.Errorf("%w: repair job requires a locked container, actor, contractor and dispatch time", ErrInvalid)
+	}
+	if t.newRepairJobID != 0 {
+		return 0, fmt.Errorf("%w: repair job already created by this command", ErrInvalid)
+	}
+	var id int64
+	err := t.tx.QueryRow(ctx, `
+INSERT INTO repair_jobs (container_id, contractor_facility_id, dispatched_by, dispatched_at)
+VALUES ($1, $2, $3, $4) RETURNING id`, t.containerID, contractorFacilityID, t.actor.ID, dispatchedAt).Scan(&id)
+	if err != nil {
+		return 0, fmt.Errorf("create repair job: %w", err)
+	}
+	t.newRepairJobID = id
+	t.otherMutation = true
+	return id, nil
+}
+
+func (t *Tx) validateNewRepairJob(ctx context.Context, containerID, jobID, contractorFacilityID int64) error {
+	if jobID <= 0 || jobID != t.newRepairJobID || containerID != t.containerID {
+		return fmt.Errorf("%w: repair job %d was not created by this command for container %d", ErrInvalid, jobID, containerID)
+	}
+	var active bool
+	if err := t.tx.QueryRow(ctx, `
+SELECT EXISTS (
+    SELECT 1 FROM repair_jobs
+    WHERE id = $1 AND container_id = $2 AND contractor_facility_id = $3 AND completed_at IS NULL
+)`, jobID, containerID, contractorFacilityID).Scan(&active); err != nil {
+		return fmt.Errorf("check new repair job: %w", err)
+	}
+	if !active {
+		return fmt.Errorf("%w: repair job %d is missing, inactive or belongs to a different contractor", ErrInvalid, jobID)
+	}
+	return nil
 }
 
 // Exec выполняет SQL в транзакции и учитывает изменяющие вызовы.

@@ -16,6 +16,18 @@ CREATE INDEX event_reviews_pending_container_idx
 CREATE INDEX event_reviews_source_external_idx
     ON event_reviews (source, external_id, created_at);
 
+-- T9/T12 read effective availability here in the same statement as their
+-- container data. Pending reviews never modify the journal projection.
+CREATE VIEW container_availability AS
+SELECT
+    c.id AS container_id,
+    CASE WHEN EXISTS (
+        SELECT 1 FROM event_reviews er
+        WHERE er.container_id = c.id AND er.status = 'pending'
+    ) THEN 'needs_review' ELSE COALESCE(cs.availability_reason, '') END AS availability_reason
+FROM containers c
+LEFT JOIN container_state cs ON cs.container_id = c.id;
+
 -- Guard lease validation: return day before issue day must reach the table
 -- CHECK constraint (SQLSTATE 23514), not fail inside daterange().
 -- +goose StatementBegin
@@ -62,6 +74,8 @@ $$;
 -- +goose StatementEnd
 
 -- +goose Down
+
+DROP VIEW IF EXISTS container_availability;
 
 DROP INDEX IF EXISTS event_reviews_source_external_idx;
 DROP INDEX IF EXISTS event_reviews_pending_container_idx;

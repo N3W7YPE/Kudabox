@@ -50,19 +50,12 @@ WHERE container_id = $1
 ORDER BY id
 LIMIT 1;
 
--- name: HasPendingEventReview :one
-SELECT EXISTS (
-    SELECT 1 FROM event_reviews
-    WHERE container_id = $1
-      AND status = 'pending'
-      AND id <> $2
-) AS has_pending_review;
-
--- name: MarkContainerNeedsReview :exec
-UPDATE container_state
-SET availability_reason = $2
-WHERE container_id = $1
-  AND availability_reason <> $2;
+-- T9/T12 should join container_availability for list and summary queries;
+-- container_state.availability_reason is the base value used by rebuild.
+-- name: GetContainerAvailability :one
+SELECT availability_reason
+FROM container_availability
+WHERE container_id = $1;
 
 -- name: GetConfirmingEventFact :one
 SELECT fact_date, date_only

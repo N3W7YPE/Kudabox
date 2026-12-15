@@ -74,20 +74,6 @@ WHERE container_id = $1
 ORDER BY id
 LIMIT 1`
 
-	updateAvailabilityReasonSQL = `
-UPDATE container_state
-SET availability_reason = $2
-WHERE container_id = $1
-  AND availability_reason <> $2`
-
-	hasPendingReviewSQL = `
-SELECT EXISTS (
-    SELECT 1 FROM event_reviews
-    WHERE container_id = $1
-      AND status = 'pending'
-      AND id <> $2
-)`
-
 	confirmingEventFactSQL = `
 SELECT fact_date, date_only
 FROM container_events
@@ -182,6 +168,12 @@ SELECT status
 FROM event_reviews
 WHERE id = $1 AND container_id = $2
 FOR UPDATE`
+
+	acceptedCorrectionMatchesSQL = `
+SELECT ce.payload = $3::jsonb
+FROM event_reviews er
+JOIN container_events ce ON ce.id = er.accepted_event_id AND ce.container_id = er.container_id
+WHERE er.id = $1 AND er.container_id = $2 AND ce.event_type = 'CORRECTION'`
 
 	acceptReviewSQL = `
 UPDATE event_reviews
@@ -356,11 +348,14 @@ func normalizeFactDate(factDate time.Time, dateOnly bool, fallback time.Time) ti
 	if base.IsZero() {
 		base = fallback
 	}
-	utc := base.UTC()
 	if dateOnly {
-		return time.Date(utc.Year(), utc.Month(), utc.Day(), 0, 0, 0, 0, time.UTC)
+		if factDate.IsZero() {
+			base = fallback.In(operatorLocation())
+		}
+		year, month, day := base.Date()
+		return time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
 	}
-	return utc
+	return base.UTC()
 }
 
 func operatorLocation() *time.Location {
@@ -417,8 +412,8 @@ const (
 )
 
 // availabilityReasonForState вычисляет детерминированный код по осям
-// состояния, производным флагам активных операций и наличию pending-ревью.
-func availabilityReasonForState(state domain.AxisState, flags domain.Flags, hasPendingReview bool) string {
+// состояния и флагам активных операций. Pending учитывается только на чтении.
+func availabilityReasonForState(state domain.AxisState, flags domain.Flags) string {
 	loc := state.LocationMode
 	if loc == "" {
 		loc = "unknown"
@@ -446,7 +441,7 @@ func availabilityReasonForState(state domain.AxisState, flags domain.Flags, hasP
 		(state.LastFacilityID != nil && *state.LastFacilityID <= 0) ||
 		(trip == "active" && strings.TrimSpace(state.TripNumber) == "") ||
 		(trip == "none" && strings.TrimSpace(state.TripNumber) != "")
-	if hasPendingReview || conflict {
+	if conflict {
 		return availabilityNeedsReview
 	}
 	switch {
@@ -496,11 +491,21 @@ func pointerTime(v time.Time) *time.Time {
 
 // AppendEvent добавляет принятое событие в журнал и обновляет проекцию в той же
 // транзакции. Late/date-ambiguous проверка выполняется всегда для публичного пути.
+//
+// Для DateOnly используются календарные компоненты FactDate в переданной зоне,
+// без перевода в UTC: T8 передаёт полночь UTC как метку даты, T9 может
+// передать местную дату. Метка в БД — полночь UTC, не время факта; сравнение
+// с мгновениями использует границы суток Europe/Kaliningrad. При отсутствии
+// FactDate берётся текущая дата оператора (либо текущее мгновение для datetime).
+//
+// Для новой отправки в ремонт T12 вызывает Tx.CreateRepairJob в той же команде
+// и помещает возвращённый ID в payload. T5 отклоняет отсутствующий, старый
+// или чужой ID (а также несовпадение подрядчика) с ErrInvalid до записи.
 func (s *Store) AppendEvent(ctx context.Context, tx *Tx, containerID, authorID int64, source, sourceRef, externalID string, ev domain.Event) (int64, int, error) {
-	return s.appendEvent(ctx, tx, containerID, authorID, source, sourceRef, externalID, ev, false, 0)
+	return s.appendEvent(ctx, tx, containerID, authorID, source, sourceRef, externalID, ev, false)
 }
 
-func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID int64, source, sourceRef, externalID string, ev domain.Event, skipLateCheck bool, excludePendingReviewID int64) (int64, int, error) {
+func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID int64, source, sourceRef, externalID string, ev domain.Event, skipLateCheck bool) (int64, int, error) {
 	if tx == nil || tx.tx == nil {
 		return 0, 0, fmt.Errorf("%w: transaction is nil", ErrInvalid)
 	}
@@ -541,12 +546,12 @@ func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 		return 0, 0, err
 	}
 
+	var ownRepairJobID int64
 	var (
-		validated        bool
-		proj             projection
-		flags            domain.Flags
-		hasPendingReview bool
-		nextState        domain.AxisState
+		validated bool
+		proj      projection
+		flags     domain.Flags
+		nextState domain.AxisState
 	)
 	ensureValidated := func() error {
 		if validated {
@@ -556,13 +561,6 @@ func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 		if err != nil {
 			return fmt.Errorf("load container projection: %w", err)
 		}
-		ownRepairJobID := int64(0)
-		if ev.Type == domain.EventRepairDispatched {
-			var payload domain.RepairDispatchedPayload
-			if json.Unmarshal(canonicalPayload, &payload) == nil && payload.RepairJobID > 0 {
-				ownRepairJobID = payload.RepairJobID
-			}
-		}
 		var hasActiveLease, hasActiveRepair bool
 		if err := tx.tx.QueryRow(ctx, activeFlagsSQL, containerID, ownRepairJobID).Scan(&hasActiveLease, &hasActiveRepair); err != nil {
 			return fmt.Errorf("load active flags: %w", err)
@@ -571,10 +569,6 @@ func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 			HasActiveLease:  hasActiveLease,
 			HasActiveRepair: hasActiveRepair,
 			AwaitingSurvey:  loadedProj.state.TechCondition == "awaiting_survey",
-		}
-		var pending bool
-		if err := tx.tx.QueryRow(ctx, hasPendingReviewSQL, containerID, excludePendingReviewID).Scan(&pending); err != nil {
-			return fmt.Errorf("load pending review flag: %w", err)
 		}
 		reduceEvent := domain.Event{
 			Type:     ev.Type,
@@ -590,7 +584,6 @@ func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 		}
 		proj = loadedProj
 		flags = loadedFlags
-		hasPendingReview = pending
 		nextState = canonicalAxisState(reduced)
 		validated = true
 		return nil
@@ -610,6 +603,17 @@ func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 		}
 		identityConflict = true
 		identityExistingEventID = existingID
+	}
+
+	if ev.Type == domain.EventRepairDispatched {
+		var payload domain.RepairDispatchedPayload
+		if err := json.Unmarshal(canonicalPayload, &payload); err != nil {
+			return 0, 0, fmt.Errorf("%w: invalid repair dispatch payload: %v", ErrInvalid, err)
+		}
+		if err := tx.validateNewRepairJob(ctx, containerID, payload.RepairJobID, payload.ContractorFacilityID); err != nil {
+			return 0, 0, err
+		}
+		ownRepairJobID = payload.RepairJobID
 	}
 
 	reviewExternalID := externalID
@@ -678,7 +682,7 @@ func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 	if version <= 0 {
 		version = 1
 	}
-	availabilityReason := availabilityReasonForState(nextState, flags, hasPendingReview)
+	availabilityReason := availabilityReasonForState(nextState, flagsAfterEvent(flags, nextState, ev.Type))
 	if err := writeProjection(ctx, tx.tx, containerID, nextState, refs, availabilityReason, version); err != nil {
 		return 0, 0, fmt.Errorf("update container projection: %w", err)
 	}
@@ -720,7 +724,7 @@ func (s *Store) insertOrGetConflictReview(ctx context.Context, tx *Tx, container
 	if err != nil {
 		return fmt.Errorf("insert pending event review: %w", err)
 	}
-	return finalizeConflictReview(ctx, tx, containerID, reviewID, reviewStatus, existingEventID, pendingReason)
+	return finalizeConflictReview(tx, reviewID, reviewStatus, existingEventID, pendingReason)
 }
 
 func (s *Store) existingCandidateReviewError(ctx context.Context, tx *Tx, containerID int64, source, reviewExternalID, payloadHash string, existingEventID int64, pendingReason string) error {
@@ -739,54 +743,18 @@ func (s *Store) existingCandidateReviewError(ctx context.Context, tx *Tx, contai
 	if storedReason != "" {
 		pendingReason = storedReason
 	}
-	return finalizeConflictReview(ctx, tx, containerID, reviewID, reviewStatus, existingEventID, pendingReason)
+	return finalizeConflictReview(tx, reviewID, reviewStatus, existingEventID, pendingReason)
 }
 
-func finalizeConflictReview(ctx context.Context, tx *Tx, containerID, reviewID int64, reviewStatus string, existingEventID int64, reason string) error {
+func finalizeConflictReview(tx *Tx, reviewID int64, reviewStatus string, existingEventID int64, reason string) error {
 	switch reviewStatus {
-	case "pending":
-		if _, err := tx.tx.Exec(ctx, updateAvailabilityReasonSQL, containerID, availabilityNeedsReview); err != nil {
-			return fmt.Errorf("mark container availability needs_review: %w", err)
-		}
-	case "accepted", "rejected":
-		// Повтор того же кандидата после решения не создаёт новое ревью,
-		// событие или изменение проекции; возвращаем ссылку на решение.
+	case "pending", "accepted", "rejected":
+		// Pending и повтор кандидата меняют не более чем очередь reviews.
 	default:
 		return fmt.Errorf("%w: review %d has invalid status %q", ErrInvalid, reviewID, reviewStatus)
 	}
 	tx.conflictReviewInserted = true
 	return ConflictError{ReviewID: reviewID, ExistingEventID: existingEventID, Reason: reason, ReviewStatus: reviewStatus}
-}
-
-// refreshAvailabilityReason пересчитывает availability_reason по текущей
-// проекции, активным флагам и оставшимся pending-ревью, не меняя оси,
-// ссылки и версию. Если строки проекции нет, обновление пропускается.
-func (s *Store) refreshAvailabilityReason(ctx context.Context, tx *Tx, containerID, excludePendingReviewID int64) error {
-	proj, found, err := loadProjection(ctx, tx.tx, containerID)
-	if err != nil {
-		return fmt.Errorf("load container projection: %w", err)
-	}
-	if !found {
-		return nil
-	}
-	var hasActiveLease, hasActiveRepair bool
-	if err := tx.tx.QueryRow(ctx, activeFlagsSQL, containerID, 0).Scan(&hasActiveLease, &hasActiveRepair); err != nil {
-		return fmt.Errorf("load active flags: %w", err)
-	}
-	flags := domain.Flags{
-		HasActiveLease:  hasActiveLease,
-		HasActiveRepair: hasActiveRepair,
-		AwaitingSurvey:  proj.state.TechCondition == "awaiting_survey",
-	}
-	var pending bool
-	if err := tx.tx.QueryRow(ctx, hasPendingReviewSQL, containerID, excludePendingReviewID).Scan(&pending); err != nil {
-		return fmt.Errorf("load pending review flag: %w", err)
-	}
-	reason := availabilityReasonForState(proj.state, flags, pending)
-	if _, err := tx.tx.Exec(ctx, updateAvailabilityReasonSQL, containerID, reason); err != nil {
-		return fmt.Errorf("update container availability reason: %w", err)
-	}
-	return nil
 }
 
 func buildCandidatePayload(containerID, authorID int64, source, sourceRef, candidateExternalID string, ev domain.Event, canonicalPayload []byte, payloadHash string, factDate time.Time, existingEventID int64, pendingReason string) ([]byte, error) {
@@ -1051,7 +1019,9 @@ func (s *Store) ReducedState(ctx context.Context, containerID int64) (domain.Axi
 }
 
 // ApplyAcceptedReview применяет решение по pending-записи event_reviews внутри
-// Gateway.WithCommand под блокировкой строки containers.
+// Gateway.WithCommand под блокировкой строки containers. Повтор accept без
+// payload или с тем же payload возвращает nil и не меняет исходное решение.
+// Другой payload и противоположное решение возвращают ErrReviewDecided.
 func (s *Store) ApplyAcceptedReview(ctx context.Context, tx *Tx, reviewID, reviewerID int64, accept bool, reason string, correctionPayload json.RawMessage) error {
 	if tx == nil || tx.tx == nil {
 		return fmt.Errorf("%w: transaction is nil", ErrInvalid)
@@ -1076,10 +1046,24 @@ func (s *Store) ApplyAcceptedReview(ctx context.Context, tx *Tx, reviewID, revie
 	}
 	switch status {
 	case "accepted":
-		if accept {
+		if !accept {
+			return fmt.Errorf("%w: review %d is already accepted", ErrReviewDecided, reviewID)
+		}
+		if len(correctionPayload) == 0 {
 			return nil
 		}
-		return fmt.Errorf("%w: review %d is already accepted", ErrReviewDecided, reviewID)
+		canonical, err := canonicalCorrectionPayload(correctionPayload)
+		if err != nil {
+			return err
+		}
+		var matches bool
+		if err := tx.tx.QueryRow(ctx, acceptedCorrectionMatchesSQL, reviewID, tx.containerID, string(canonical)).Scan(&matches); err != nil {
+			return fmt.Errorf("read accepted correction for review %d: %w", reviewID, err)
+		}
+		if !matches {
+			return fmt.Errorf("%w: review %d accepted with a different correction payload", ErrReviewDecided, reviewID)
+		}
+		return nil
 	case "rejected":
 		if !accept {
 			return nil
@@ -1100,9 +1084,6 @@ func (s *Store) ApplyAcceptedReview(ctx context.Context, tx *Tx, reviewID, revie
 		}
 		if tag.RowsAffected() != 1 {
 			return fmt.Errorf("reject review %d affected %d rows", reviewID, tag.RowsAffected())
-		}
-		if err := s.refreshAvailabilityReason(ctx, tx, tx.containerID, reviewID); err != nil {
-			return err
 		}
 		tx.otherMutation = true
 		return nil
@@ -1135,7 +1116,7 @@ func (s *Store) ApplyAcceptedReview(ctx context.Context, tx *Tx, reviewID, revie
 		Payload:  json.RawMessage(canonicalCorrection),
 	}
 	reviewRef := fmt.Sprintf("review:%d", reviewID)
-	eventID, _, err := s.appendEvent(ctx, tx, tx.containerID, reviewerID, "form", reviewRef, reviewRef, correctionEvent, true, reviewID)
+	eventID, _, err := s.appendEvent(ctx, tx, tx.containerID, reviewerID, "form", reviewRef, reviewRef, correctionEvent, true)
 	if err != nil {
 		return err
 	}
@@ -1205,12 +1186,7 @@ func (s *Store) RebuildAndCompare(ctx context.Context, containerID int64) (bool,
 		rollback()
 		return false, err
 	}
-	var hasPendingReview bool
-	if err := pgxTx.QueryRow(ctx, hasPendingReviewSQL, containerID, 0).Scan(&hasPendingReview); err != nil {
-		rollback()
-		return false, fmt.Errorf("load pending review flag: %w", err)
-	}
-	expectedAvailabilityReason := availabilityReasonForState(expectedState, expectedFlags, hasPendingReview)
+	expectedAvailabilityReason := availabilityReasonForState(expectedState, expectedFlags)
 	if !found {
 		restoredVersion := int64(len(events))
 		if restoredVersion < 1 {
@@ -1289,16 +1265,28 @@ func loadJournal(ctx context.Context, q rowsQuerier, containerID int64) ([]journ
 	return events, nil
 }
 
+// flagsAfterEvent обновляет флаги, которые reducer получил до перехода,
+// для вычисления базовой доступности нового состояния и при replay.
+func flagsAfterEvent(flags domain.Flags, state domain.AxisState, eventType domain.EventType) domain.Flags {
+	flags.AwaitingSurvey = state.TechCondition == "awaiting_survey"
+	switch eventType {
+	case domain.EventLeaseIssued:
+		flags.HasActiveLease = true
+	case domain.EventLeaseReturned:
+		flags.HasActiveLease = false
+	case domain.EventRepairDispatched:
+		flags.HasActiveRepair = true
+	case domain.EventRepairCompleted:
+		flags.HasActiveRepair = false
+	}
+	return flags
+}
+
 func replayJournal(containerID int64, events []journalEvent) (domain.AxisState, axisRefs, domain.Flags, error) {
 	var cur domain.AxisState
 	var refs axisRefs
-	var activeLease, activeRepair bool
+	var flags domain.Flags
 	for _, je := range events {
-		flags := domain.Flags{
-			HasActiveLease:  activeLease,
-			HasActiveRepair: activeRepair,
-			AwaitingSurvey:  cur.TechCondition == "awaiting_survey",
-		}
 		next, err := domain.Reduce(cur, je.event, flags)
 		if err != nil {
 			return domain.AxisState{}, axisRefs{}, domain.Flags{}, fmt.Errorf("replay container %d event %d: %w", containerID, je.id, err)
@@ -1309,23 +1297,9 @@ func replayJournal(containerID int64, events []journalEvent) (domain.AxisState, 
 			at = je.recordedAt
 		}
 		refs = applyAxisRefs(refs, je.event.Type, flags.HasActiveLease, je.id, at)
-		switch je.event.Type {
-		case domain.EventLeaseIssued:
-			activeLease = true
-		case domain.EventLeaseReturned:
-			activeLease = false
-		case domain.EventRepairDispatched:
-			activeRepair = true
-		case domain.EventRepairCompleted:
-			activeRepair = false
-		}
+		flags = flagsAfterEvent(flags, cur, je.event.Type)
 	}
-	canonical := canonicalAxisState(cur)
-	return canonical, refs, domain.Flags{
-		HasActiveLease:  activeLease,
-		HasActiveRepair: activeRepair,
-		AwaitingSurvey:  canonical.TechCondition == "awaiting_survey",
-	}, nil
+	return canonicalAxisState(cur), refs, flags, nil
 }
 
 func projectionMatches(p projection, state domain.AxisState, refs axisRefs, availabilityReason string) bool {
