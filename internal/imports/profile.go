@@ -33,14 +33,27 @@ type RowLimit struct {
 	MaxRows int
 	// MaxSheets - максимальное число листов книги.
 	MaxSheets int
+	// MaxColumns - максимальное число ячеек/колонок в любой просмотренной строке,
+	// включая строку заголовков и пустые строки.
+	MaxColumns int
+	// MaxScannedRows - максимальное число итераций чтения строк,
+	// включая строку заголовков и пустые строки.
+	MaxScannedRows int
+	// MaxCells - максимальное суммарное число ячеек во всех просмотренных строках,
+	// включая строку заголовков и пустые строки.
+	MaxCells int64
 }
 
-// DefaultRowLimit возвращает демо-лимиты: 10 МБ, 10 000 строк, 100 листов.
+// DefaultRowLimit возвращает демо-лимиты: 10 МБ, 10 000 строк данных, 100 листов,
+// 256 колонок в строке, 20 000 прочитанных строк и 200 000 ячеек.
 func DefaultRowLimit() RowLimit {
 	return RowLimit{
-		MaxBytes:  10 << 20,
-		MaxRows:   10000,
-		MaxSheets: 100,
+		MaxBytes:       10 << 20,
+		MaxRows:        10000,
+		MaxSheets:      100,
+		MaxColumns:     256,
+		MaxScannedRows: 20000,
+		MaxCells:       200000,
 	}
 }
 
@@ -48,7 +61,8 @@ func DefaultRowLimit() RowLimit {
 var (
 	// ErrLayout сообщает о несовпадении профиля листа, заголовков или раскладки.
 	ErrLayout = errors.New("imports: invalid sheet layout")
-	// ErrLimit сообщает о превышении лимита размера, числа строк или листов.
+	// ErrLimit сообщает о превышении лимита размера, строк, листов, колонок,
+	// ячеек или распакованного размера книги XLSX.
 	ErrLimit = errors.New("imports: import limit exceeded")
 	// ErrForbidden сообщает, что автор не активный диспетчер.
 	ErrForbidden = errors.New("imports: forbidden")
@@ -74,6 +88,15 @@ func (l RowLimit) withDefaults() RowLimit {
 	}
 	if l.MaxSheets <= 0 {
 		l.MaxSheets = defaults.MaxSheets
+	}
+	if l.MaxColumns <= 0 {
+		l.MaxColumns = defaults.MaxColumns
+	}
+	if l.MaxScannedRows <= 0 {
+		l.MaxScannedRows = defaults.MaxScannedRows
+	}
+	if l.MaxCells <= 0 {
+		l.MaxCells = defaults.MaxCells
 	}
 	return l
 }

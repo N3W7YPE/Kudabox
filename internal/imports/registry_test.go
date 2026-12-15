@@ -1,12 +1,14 @@
 package imports
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +26,12 @@ var (
 	testPool *pgxpool.Pool
 	testPG   *postgres.PostgresContainer
 )
+
+// testMigrationAdvisoryLock координирует миграции пакетов imports и web на
+// одной одноразовой БД: CREATE EXTENSION btree_gist нельзя выполнять
+// параллельно из двух тестовых процессов и повторно при уже установленном
+// расширении.
+const testMigrationAdvisoryLock int64 = 7740202501
 
 func TestMain(m *testing.M) {
 	ctx := context.Background()
@@ -75,6 +83,12 @@ func prepareTestDatabase(ctx context.Context, pool *pgxpool.Pool) error {
 		return err
 	}
 	defer conn.Release()
+	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", testMigrationAdvisoryLock); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", testMigrationAdvisoryLock)
+	}()
 	if _, err := conn.Exec(ctx, "DROP SCHEMA IF EXISTS public CASCADE"); err != nil {
 		return err
 	}
@@ -231,6 +245,50 @@ func defaultRegistryWorkbook(t *testing.T, data []xlsxTestRow) []byte {
 	return buildRegistryWorkbook(t, "БПК Репозиция", "№", "Тип", "Номер контейнера", data)
 }
 
+// buildRegistryWorkbookWithCells собирает книгу реестра с базовым заголовком и
+// одной валидной строкой, дополняя её указанными ячейками и пустыми строками.
+func buildRegistryWorkbookWithCells(t *testing.T, headerCells, dataCells map[string]string, emptyRows ...int) []byte {
+	t.Helper()
+	f := excelize.NewFile()
+	defer func() { _ = f.Close() }()
+	const sheet = "БПК Репозиция"
+	if err := f.SetSheetName("Sheet1", sheet); err != nil {
+		t.Fatalf("rename sheet: %v", err)
+	}
+	base := map[string]string{
+		"A1": "№",
+		"B1": "Тип",
+		"C1": "Номер контейнера",
+		"B2": "20'DC",
+		"C2": "CSQU3054383",
+	}
+	for cell, value := range base {
+		if err := f.SetCellValue(sheet, cell, value); err != nil {
+			t.Fatalf("set %s: %v", cell, err)
+		}
+	}
+	for cell, value := range headerCells {
+		if err := f.SetCellValue(sheet, cell, value); err != nil {
+			t.Fatalf("set header cell %s: %v", cell, err)
+		}
+	}
+	for cell, value := range dataCells {
+		if err := f.SetCellValue(sheet, cell, value); err != nil {
+			t.Fatalf("set data cell %s: %v", cell, err)
+		}
+	}
+	for _, row := range emptyRows {
+		if err := f.SetRowHeight(sheet, row, 20); err != nil {
+			t.Fatalf("style empty row %d: %v", row, err)
+		}
+	}
+	buf, err := f.WriteToBuffer()
+	if err != nil {
+		t.Fatalf("write workbook buffer: %v", err)
+	}
+	return buf.Bytes()
+}
+
 func sha256Hex(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
@@ -284,8 +342,9 @@ func TestDefaultProfileAndLimit(t *testing.T) {
 		t.Fatalf("RegistryProfile = %+v, want %+v", RegistryProfile, want)
 	}
 	limit := DefaultRowLimit()
-	if limit.MaxBytes != 10<<20 || limit.MaxRows != 10000 || limit.MaxSheets != 100 {
-		t.Fatalf("DefaultRowLimit() = %+v, want {10485760 10000 100}", limit)
+	if limit.MaxBytes != 10<<20 || limit.MaxRows != 10000 || limit.MaxSheets != 100 ||
+		limit.MaxColumns != 256 || limit.MaxScannedRows != 20000 || limit.MaxCells != 200000 {
+		t.Fatalf("DefaultRowLimit() = %+v, want MaxBytes=10485760 MaxRows=10000 MaxSheets=100 MaxColumns=256 MaxScannedRows=20000 MaxCells=200000", limit)
 	}
 	cases := []struct {
 		column string
@@ -449,6 +508,149 @@ func TestParseRegistryLimits(t *testing.T) {
 	}
 	if rows != nil {
 		t.Fatalf("ParseRegistry(MaxSheets) rows = %d, want nil", len(rows))
+	}
+}
+
+func TestParseRegistryColumnLimit(t *testing.T) {
+	limit := DefaultRowLimit()
+	limit.MaxColumns = 5
+
+	exactHeader := buildRegistryWorkbookWithCells(t, map[string]string{"D1": "Доп", "E1": "Ещё"}, nil)
+	rows, err := ParseRegistry(bytes.NewReader(exactHeader), RegistryProfile, limit)
+	if err != nil {
+		t.Fatalf("ParseRegistry(header width 5) error = %v, want nil", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("ParseRegistry(header width 5) rows = %d, want 1", len(rows))
+	}
+
+	overHeader := buildRegistryWorkbookWithCells(t, map[string]string{"D1": "Доп", "E1": "Ещё", "F1": "Лишнее"}, nil)
+	rows, err = ParseRegistry(bytes.NewReader(overHeader), RegistryProfile, limit)
+	if !errors.Is(err, ErrLimit) {
+		t.Fatalf("ParseRegistry(header width 6) error = %v, want ErrLimit", err)
+	}
+	if rows != nil {
+		t.Fatalf("ParseRegistry(header width 6) rows = %d, want nil", len(rows))
+	}
+
+	exactRow := buildRegistryWorkbookWithCells(t, map[string]string{"D1": "Доп", "E1": "Ещё"}, map[string]string{"E2": "x"})
+	rows, err = ParseRegistry(bytes.NewReader(exactRow), RegistryProfile, limit)
+	if err != nil {
+		t.Fatalf("ParseRegistry(row width 5) error = %v, want nil", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("ParseRegistry(row width 5) rows = %d, want 1", len(rows))
+	}
+
+	overRow := buildRegistryWorkbookWithCells(t, nil, map[string]string{"F2": "x"})
+	rows, err = ParseRegistry(bytes.NewReader(overRow), RegistryProfile, limit)
+	if !errors.Is(err, ErrLimit) {
+		t.Fatalf("ParseRegistry(row width 6) error = %v, want ErrLimit", err)
+	}
+	if rows != nil {
+		t.Fatalf("ParseRegistry(row width 6) rows = %d, want nil", len(rows))
+	}
+}
+
+func TestParseRegistryCellLimit(t *testing.T) {
+	limit := DefaultRowLimit()
+	limit.MaxCells = 6
+
+	exact := buildRegistryWorkbookWithCells(t, nil, nil)
+	rows, err := ParseRegistry(bytes.NewReader(exact), RegistryProfile, limit)
+	if err != nil {
+		t.Fatalf("ParseRegistry(6 cells) error = %v, want nil", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("ParseRegistry(6 cells) rows = %d, want 1", len(rows))
+	}
+
+	over := buildRegistryWorkbookWithCells(t, nil, map[string]string{"D2": "x"})
+	rows, err = ParseRegistry(bytes.NewReader(over), RegistryProfile, limit)
+	if !errors.Is(err, ErrLimit) {
+		t.Fatalf("ParseRegistry(7 cells) error = %v, want ErrLimit", err)
+	}
+	if rows != nil {
+		t.Fatalf("ParseRegistry(7 cells) rows = %d, want nil", len(rows))
+	}
+}
+
+func TestParseRegistryScannedRowLimit(t *testing.T) {
+	limit := DefaultRowLimit()
+	limit.MaxScannedRows = 3
+
+	exact := buildRegistryWorkbookWithCells(t, nil, nil, 3)
+	rows, err := ParseRegistry(bytes.NewReader(exact), RegistryProfile, limit)
+	if err != nil {
+		t.Fatalf("ParseRegistry(3 scanned rows) error = %v, want nil", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("ParseRegistry(3 scanned rows) rows = %d, want 1", len(rows))
+	}
+
+	over := buildRegistryWorkbookWithCells(t, nil, nil, 3, 4)
+	rows, err = ParseRegistry(bytes.NewReader(over), RegistryProfile, limit)
+	if !errors.Is(err, ErrLimit) {
+		t.Fatalf("ParseRegistry(4 scanned rows) error = %v, want ErrLimit", err)
+	}
+	if rows != nil {
+		t.Fatalf("ParseRegistry(4 scanned rows) rows = %d, want nil", len(rows))
+	}
+}
+
+func buildPaddedRegistryWorkbook(t *testing.T, payloadSize int) []byte {
+	t.Helper()
+	base := defaultRegistryWorkbook(t, []xlsxTestRow{{numberRaw: "CSQU3054383", typeRaw: "20'DC"}})
+	zr, err := zip.NewReader(bytes.NewReader(base), int64(len(base)))
+	if err != nil {
+		t.Fatalf("open workbook zip: %v", err)
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, entry := range zr.File {
+		w, err := zw.Create(entry.Name)
+		if err != nil {
+			t.Fatalf("copy zip entry %s: %v", entry.Name, err)
+		}
+		rc, err := entry.Open()
+		if err != nil {
+			t.Fatalf("open zip entry %s: %v", entry.Name, err)
+		}
+		if _, err := io.Copy(w, rc); err != nil {
+			_ = rc.Close()
+			t.Fatalf("read zip entry %s: %v", entry.Name, err)
+		}
+		if err := rc.Close(); err != nil {
+			t.Fatalf("close zip entry %s: %v", entry.Name, err)
+		}
+	}
+	pad, err := zw.Create("xl/media/pad.bin")
+	if err != nil {
+		t.Fatalf("create pad entry: %v", err)
+	}
+	if _, err := pad.Write(make([]byte, payloadSize)); err != nil {
+		t.Fatalf("write pad entry: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close padded workbook zip: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestParseRegistryUnpackedSizeLimit(t *testing.T) {
+	padded := buildPaddedRegistryWorkbook(t, 1<<20)
+	limit := DefaultRowLimit()
+	limit.MaxBytes = int64(len(padded))
+
+	rows, err := ParseRegistry(bytes.NewReader(padded), RegistryProfile, limit)
+	if !errors.Is(err, ErrLimit) {
+		t.Fatalf("ParseRegistry(unpacked size) error = %v, want ErrLimit", err)
+	}
+	if rows != nil {
+		t.Fatalf("ParseRegistry(unpacked size) rows = %d, want nil", len(rows))
+	}
+	if !strings.Contains(err.Error(), "unpacked") {
+		t.Fatalf("ParseRegistry(unpacked size) error = %v, want clear unpacked size message", err)
 	}
 }
 

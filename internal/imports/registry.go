@@ -152,6 +152,20 @@ func boundedMultiply(value, factor int64) int64 {
 	return value * factor
 }
 
+// isExcelizeSizeLimitError распознает ошибку Excelize о превышении лимита
+// распакованного размера книги: у библиотеки нет отдельного экспортированного
+// типа для этой ошибки, поэтому проверяем текст newUnzipSizeLimitError.
+func isExcelizeSizeLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, excelize.ErrOptionsUnzipSizeLimit) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "unzip size exceeds") && strings.Contains(message, "bytes limit")
+}
+
 func isFullyEmptyRow(columns []string) bool {
 	for _, cell := range columns {
 		if strings.TrimSpace(cell) != "" {
@@ -202,6 +216,9 @@ func ParseRegistry(r io.Reader, p SheetProfile, limit RowLimit) ([]RegistryRow, 
 	}
 	workbook, err := excelize.OpenReader(bytes.NewReader(data), options)
 	if err != nil {
+		if isExcelizeSizeLimitError(err) {
+			return nil, fmt.Errorf("%w: unpacked workbook exceeds the safe size limit: %v", ErrLimit, err)
+		}
 		return nil, fmt.Errorf("open xlsx: %w", err)
 	}
 	defer func() { _ = workbook.Close() }()
@@ -241,9 +258,17 @@ func ParseRegistry(r io.Reader, p SheetProfile, limit RowLimit) ([]RegistryRow, 
 		}
 		return nil, fmt.Errorf("%w: header row is missing", ErrLayout)
 	}
+	scannedRows := 1
 	header, err := rowsIter.Columns()
 	if err != nil {
 		return nil, fmt.Errorf("read header row: %w", err)
+	}
+	if len(header) > limit.MaxColumns {
+		return nil, fmt.Errorf("%w: header row has %d columns, limit %d", ErrLimit, len(header), limit.MaxColumns)
+	}
+	cells := int64(len(header))
+	if cells > limit.MaxCells {
+		return nil, fmt.Errorf("%w: sheet has more than %d cells", ErrLimit, limit.MaxCells)
 	}
 	if err := ValidateLayout([][]string{header}, p); err != nil {
 		return nil, err
@@ -259,10 +284,21 @@ func ParseRegistry(r io.Reader, p SheetProfile, limit RowLimit) ([]RegistryRow, 
 	dataRows := 0
 	for rowsIter.Next() {
 		rowNo++
+		scannedRows++
+		if scannedRows > limit.MaxScannedRows {
+			return nil, fmt.Errorf("%w: sheet has more than %d scanned rows", ErrLimit, limit.MaxScannedRows)
+		}
 		columns, err := rowsIter.Columns()
 		if err != nil {
 			return nil, fmt.Errorf("read row %d: %w", rowNo, err)
 		}
+		if len(columns) > limit.MaxColumns {
+			return nil, fmt.Errorf("%w: row %d has %d columns, limit %d", ErrLimit, rowNo, len(columns), limit.MaxColumns)
+		}
+		if int64(len(columns)) > limit.MaxCells-cells {
+			return nil, fmt.Errorf("%w: sheet has more than %d cells", ErrLimit, limit.MaxCells)
+		}
+		cells += int64(len(columns))
 		if isFullyEmptyRow(columns) {
 			continue
 		}

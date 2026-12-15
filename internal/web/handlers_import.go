@@ -21,6 +21,29 @@ var importRegistryTemplateFS embed.FS
 
 const importRegistryTemplatePath = "templates/import_registry.html"
 
+const (
+	// multipartOverheadAllowance отделяет лимит файла XLSX от общего лимита
+	// тела multipart-запроса: границы, заголовки частей и служебные поля
+	// формы не должны уменьшать допустимый размер самого файла.
+	multipartOverheadAllowance int64 = 1 << 20
+	// multipartParseMemory ограничивает память, которую ParseMultipartForm
+	// держит в RAM; более крупные части разбираются через временные файлы.
+	multipartParseMemory int64 = 1 << 20
+)
+
+// registryRequestBodyLimit возвращает предел тела multipart-запроса с запасом
+// на служебную оболочку вокруг файла.
+func registryRequestBodyLimit(fileLimit int64) int64 {
+	const maxInt64 = int64(^uint64(0) >> 1)
+	if fileLimit <= 0 {
+		return multipartOverheadAllowance
+	}
+	if fileLimit > maxInt64-multipartOverheadAllowance {
+		return maxInt64
+	}
+	return fileLimit + multipartOverheadAllowance
+}
+
 // RegistryImportHandler реализует минимальный серверный сценарий загрузки реестра:
 // форма загрузки, предпросмотр серверной загрузки и подтверждение выбранных строк.
 //
@@ -29,8 +52,8 @@ const importRegistryTemplatePath = "templates/import_registry.html"
 type RegistryImportHandler struct {
 	// Importer выполняет серверную проверку прав и операций с БД.
 	Importer *imports.RegistryImporter
-	// CurrentAuthor возвращает ID текущего сотрудника для запроса.
-	CurrentAuthor func(r *http.Request) (int64, error)
+	// CurrentAuthor возвращает ID и роль текущего сотрудника для запроса.
+	CurrentAuthor func(r *http.Request) (id int64, role string, err error)
 	// Profile задает профиль листа реестра.
 	Profile imports.SheetProfile
 	// Limit задает лимиты загрузки.
@@ -39,7 +62,7 @@ type RegistryImportHandler struct {
 }
 
 // NewRegistryImportHandler создает обработчик с внедренными зависимостями.
-func NewRegistryImportHandler(importer *imports.RegistryImporter, currentAuthor func(r *http.Request) (int64, error)) (*RegistryImportHandler, error) {
+func NewRegistryImportHandler(importer *imports.RegistryImporter, currentAuthor func(r *http.Request) (id int64, role string, err error)) (*RegistryImportHandler, error) {
 	if importer == nil {
 		return nil, errors.New("web: registry import handler requires importer")
 	}
@@ -164,6 +187,21 @@ func (h *RegistryImportHandler) renderError(w http.ResponseWriter, status int, m
 	h.render(w, status, page)
 }
 
+// dispatcherAuthor проверяет авторизацию и роль диспетчера до чтения тела
+// запроса, чтобы отказ не разбирал загружаемый XLSX.
+func (h *RegistryImportHandler) dispatcherAuthor(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	authorID, role, err := h.CurrentAuthor(r)
+	if err != nil || authorID <= 0 {
+		http.Error(w, "Требуется вход.", http.StatusUnauthorized)
+		return 0, false
+	}
+	if role != "dispatcher" {
+		h.renderError(w, http.StatusForbidden, "Недостаточно прав: импорт реестра доступен только диспетчеру.")
+		return 0, false
+	}
+	return authorID, true
+}
+
 func (h *RegistryImportHandler) renderImportError(w http.ResponseWriter, err error) {
 	message := "Не удалось прочитать файл XLSX."
 	switch {
@@ -193,8 +231,7 @@ func (h *RegistryImportHandler) handleForm(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "Импорт недоступен.", http.StatusInternalServerError)
 		return
 	}
-	if _, err := h.CurrentAuthor(r); err != nil {
-		http.Error(w, "Требуется вход.", http.StatusUnauthorized)
+	if _, ok := h.dispatcherAuthor(w, r); !ok {
 		return
 	}
 	h.render(w, http.StatusOK, h.newPage("upload"))
@@ -205,14 +242,18 @@ func (h *RegistryImportHandler) handlePreview(w http.ResponseWriter, r *http.Req
 		http.Error(w, "Импорт недоступен.", http.StatusInternalServerError)
 		return
 	}
-	authorID, err := h.CurrentAuthor(r)
-	if err != nil || authorID <= 0 {
-		http.Error(w, "Требуется вход.", http.StatusUnauthorized)
+	authorID, ok := h.dispatcherAuthor(w, r)
+	if !ok {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, h.Limit.MaxBytes)
-	if err := r.ParseMultipartForm(h.Limit.MaxBytes); err != nil {
-		h.renderError(w, http.StatusRequestEntityTooLarge, "Файл больше допустимого размера или форма загрузки повреждена.")
+	r.Body = http.MaxBytesReader(w, r.Body, registryRequestBodyLimit(h.Limit.MaxBytes))
+	if err := r.ParseMultipartForm(multipartParseMemory); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			h.renderError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Файл больше %d МБ.", (h.Limit.MaxBytes+(1<<20)-1)>>20))
+		} else {
+			h.renderError(w, http.StatusBadRequest, "Форма загрузки повреждена.")
+		}
 		return
 	}
 	if r.MultipartForm != nil {
@@ -280,9 +321,8 @@ func (h *RegistryImportHandler) handleConfirm(w http.ResponseWriter, r *http.Req
 		http.Error(w, "Импорт недоступен.", http.StatusInternalServerError)
 		return
 	}
-	authorID, err := h.CurrentAuthor(r)
-	if err != nil || authorID <= 0 {
-		http.Error(w, "Требуется вход.", http.StatusUnauthorized)
+	authorID, ok := h.dispatcherAuthor(w, r)
+	if !ok {
 		return
 	}
 	if err := r.ParseForm(); err != nil {
