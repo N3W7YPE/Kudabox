@@ -79,10 +79,12 @@ func ValidateContainerNumber(raw string) (Normalized, error) {
 }
 
 // Normalize приводит номер контейнера к виду для хранения и сравнения:
-// удаляет пробелы и переводит ASCII-буквы в верхний регистр.
+// обрезает внешние Unicode-пробелы через strings.TrimSpace, удаляет внутренние
+// ASCII-пробелы (0x20) и переводит ASCII-буквы a-z в A-Z.
 //
-// Не-ASCII символы, включая кириллические омоглифы, не транслитерируются
-// и не изменяются.
+// Внутренние табуляции, переводы строк и NBSP не удаляются и при
+// ValidateContainerNumber приводят к ErrFormat. Не-ASCII символы, включая
+// кириллические омоглифы, не транслитерируются и не изменяются.
 func Normalize(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	var b strings.Builder
