@@ -464,8 +464,12 @@ func pointerTime(v time.Time) *time.Time {
 }
 
 // AppendEvent добавляет принятое событие в журнал и обновляет проекцию в той же
-// транзакции. Вызывается внутри Gateway.WithCommand под блокировкой containers.
+// транзакции. Late/date-ambiguous проверка выполняется всегда для публичного пути.
 func (s *Store) AppendEvent(ctx context.Context, tx *Tx, containerID, authorID int64, source, sourceRef, externalID string, ev domain.Event) (int64, int, error) {
+	return s.appendEvent(ctx, tx, containerID, authorID, source, sourceRef, externalID, ev, false)
+}
+
+func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID int64, source, sourceRef, externalID string, ev domain.Event, skipLateCheck bool) (int64, int, error) {
 	if tx == nil || tx.tx == nil {
 		return 0, 0, fmt.Errorf("%w: transaction is nil", ErrInvalid)
 	}
@@ -522,16 +526,18 @@ func (s *Store) AppendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 		}
 	}
 
-	blockingEventID, late, err := checkLateEvent(ctx, tx.tx, containerID, ev.Type, factDate, ev.DateOnly)
-	if err != nil {
-		return 0, 0, fmt.Errorf("check late event: %w", err)
-	}
-	if late {
-		reviewExternalID := externalID
-		if reviewExternalID == "" {
-			reviewExternalID = "late:" + payloadHash
+	if !skipLateCheck {
+		blockingEventID, late, err := checkLateEvent(ctx, tx.tx, containerID, ev.Type, factDate, ev.DateOnly)
+		if err != nil {
+			return 0, 0, fmt.Errorf("check late event: %w", err)
 		}
-		return 0, 0, s.insertOrGetConflictReview(ctx, tx, containerID, authorID, source, sourceRef, reviewExternalID, externalID, ev, canonicalPayload, payloadHash, factDate, blockingEventID, conflictReasonLate)
+		if late {
+			reviewExternalID := externalID
+			if reviewExternalID == "" {
+				reviewExternalID = "late:" + payloadHash
+			}
+			return 0, 0, s.insertOrGetConflictReview(ctx, tx, containerID, authorID, source, sourceRef, reviewExternalID, externalID, ev, canonicalPayload, payloadHash, factDate, blockingEventID, conflictReasonLate)
+		}
 	}
 
 	var nextSeq int
@@ -953,6 +959,21 @@ func (s *Store) ApplyAcceptedReview(ctx context.Context, tx *Tx, reviewID, revie
 	if err != nil {
 		return err
 	}
+	var parsedCorrection domain.CorrectionPayload
+	if err := json.Unmarshal(canonicalCorrection, &parsedCorrection); err != nil {
+		return fmt.Errorf("%w: invalid correction payload: %v", ErrInvalid, err)
+	}
+	if parsedCorrection.TargetEventID <= 0 {
+		return fmt.Errorf("%w: correction target_event_id must be positive", ErrInvalid)
+	}
+	var targetExists int
+	err = tx.tx.QueryRow(ctx, `SELECT 1 FROM container_events WHERE id = $1 AND container_id = $2`, parsedCorrection.TargetEventID, tx.containerID).Scan(&targetExists)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: correction target event %d not found for container %d", ErrInvalid, parsedCorrection.TargetEventID, tx.containerID)
+	}
+	if err != nil {
+		return fmt.Errorf("check correction target event %d: %w", parsedCorrection.TargetEventID, err)
+	}
 	correctionEvent := domain.Event{
 		Type:     domain.EventCorrection,
 		Planned:  domain.Actual,
@@ -961,8 +982,8 @@ func (s *Store) ApplyAcceptedReview(ctx context.Context, tx *Tx, reviewID, revie
 		Reason:   reason,
 		Payload:  json.RawMessage(canonicalCorrection),
 	}
-	sourceRef := fmt.Sprintf("review:%d", reviewID)
-	eventID, _, err := s.AppendEvent(ctx, tx, tx.containerID, reviewerID, "form", sourceRef, "", correctionEvent)
+	reviewRef := fmt.Sprintf("review:%d", reviewID)
+	eventID, _, err := s.appendEvent(ctx, tx, tx.containerID, reviewerID, "form", reviewRef, reviewRef, correctionEvent, true)
 	if err != nil {
 		return err
 	}
