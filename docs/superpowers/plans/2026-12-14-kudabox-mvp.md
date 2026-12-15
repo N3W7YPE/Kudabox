@@ -10,6 +10,16 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-14-kudabox-mvp-design.md`, `DONE_REVIEW.md` (контракты R-01..R-16), `docs/domain/domain-model.md`, `docs/architecture/architecture.md`, приёмка - `docs/web-app-audit.md §1`.
 
+## Имена и порядок задач
+
+- Данил (А) ведёт T1a, T2, T3, T5, T7, T8, T14a. Владеет миграциями и общим шлюзом. Его задачи проверяет Илья.
+- Илья (Б) ведёт T1b, T6, T9a, T9, T11, T12, T14b и необязательную T16. Владеет общей веб-обвязкой, правами, шаблонами, запуском и CI. Его задачи проверяет Данил.
+- Анна (В) ведёт T4, T10, T13, T14c и T15. Владеет арендой, обменом с 1С и заглушкой. Её задачи проверяет Данил. Изменения Анны в `docker-compose.yml` принимает Илья.
+
+Данил и Илья начинают в первый день с параллельных T1a и T1b. Затем Данил ведёт T2 → T3 → T5 → T7 → T8, а Илья начинает T6 и T9a. Анна подключается на втором этапе и ведёт T4 → T10 → T13. Если Анна не может начать T4 к началу второго этапа, владелец проекта до начала T4 определяет, кому передать T4 и T10, и назначает для каждой задачи проверяющего, который не является её автором.
+
+Ответственный начинает каждую задачу в короткой ветке от свежего `main`. Изменение вливаем после ревью коллеги, который не является автором, и успешных проверок. Связку T10/T11 на общей версии принимает Анна. Если она недоступна, владелец проекта назначает проверяющего, который не участвовал в реализации связки. Вечером первого дня общий сценарий на `main` проходят Данил и Илья, после подключения Анны его проходят втроём. В T15 участвуют все трое, изменение по задаче проверяет Данил. [Командный процесс](../../team-workflow.md#имена-зоны-и-задачи-mvp)
+
 ## Global Constraints (входят в каждую задачу)
 
 - Go module `kudabox`; версии: Go 1.27.5, pgx v5, Excelize v2.11.1, goose, htmx 2.0.x (закреплённый файл + checksum в репо), testcontainers-go.
@@ -38,7 +48,7 @@
 
 ---
 
-### Task 1: Скелет сервиса, БД, режимы, docker-compose [В]
+### Task 1: Скелет сервиса, БД, режимы, docker-compose [T1a Данил: SQL; T1b Илья: запуск]
 
 **Files:**
 - Create: `go.mod`, `cmd/kudabox/main.go`, `internal/config/config.go`, `internal/db/db.go`, `internal/db/migrations/0001_schema.sql` (реальная начальная схема: users, sessions, facilities, containers, container_events, event_reviews, container_state, leases, accruals, exchange_records, surveys, photos, repair_jobs, import_batches, import_rows), `internal/db/migrations/0002_seed_users_facilities.sql` (4 пользователя demo + demo-площадки; БЕЗ контейнеров), `internal/web/server.go` (`/healthz`, `/readyz`), `internal/web/templates/layout.html`, `internal/web/static/htmx.min.js` (+ sha256 в `internal/web/static/htmx.sha256`), `docker-compose.yml` (app + postgres:16 + mock-1c, healthchecks, named volumes pgdata/photos/mockdata), `config.yaml`, `Dockerfile`, `.env.example`
@@ -48,13 +58,15 @@
 - Produces: `config.Load(path string) (Config, error)` (env override; валидация: `INTEGRATION_MODE` in {live, mock}; live требует непустых `LEGACY_1C_*` и не стартует иначе; mock требует `MOCK1C_URL`); `db.Connect(ctx, url) (*pgxpool.Pool, error)`; `db.Migrate(pool) error`; `web.New(deps) *http.Server` с `GET /healthz` (liveness, 200 always `{"status":"ok"}`) и `GET /readyz` (DB ping + goose version = last, 200/503).
 - Consumes: ничего.
 
+T1a (Данил) создаёт `internal/db/migrations/0001_schema.sql` и `0002_seed_users_facilities.sql`. T1b (Илья) создаёт остальные файлы, включая конфигурацию, подключение БД, веб-обвязку, Compose и тесты. Части идут параллельно. Перед слиянием T1b Илья подключает миграции T1a и проверяет запуск с чистой базой.
+
 - [ ] **Step 1: failing tests** - config: `INTEGRATION_MODE=live` без LEGACY_1C_* -> ошибка старта; `mock` без MOCK1C_URL -> ошибка; `mock` валиден -> ok. db: testcontainers postgres; Connect+Migrate; `SELECT count(*) FROM goose_db_version >= 2`; `/readyz` при живом DB 200; при остановленном DB (закрыть pool) `/readyz` 503, `/healthz` 200.
 - [ ] **Step 2: run** `go test ./internal/db/ ./internal/config/ -v` -> FAIL.
 - [ ] **Step 3: implement** config, pgxpool, goose embed up, server healthz/readyz; compose с healthcheck postgres (`pg_isready`), `depends_on: condition: service_healthy`, named volumes, app `restart: unless-stopped`.
 - [ ] **Step 4: run** -> PASS; `docker compose up -d --build && curl localhost:8080/healthz && curl localhost:8080/readyz` -> ok.
 - [ ] **Step 5: commit** `feat: service skeleton with migrations, modes, readiness and compose`
 
-### Task 2: Валидатор ISO 6346 [А]
+### Task 2: Валидатор ISO 6346 [Данил]
 
 **Files:**
 - Create: `internal/domain/iso6346.go`
@@ -70,7 +82,7 @@
 - [ ] **Step 4: run** -> PASS.
 - [ ] **Step 5: commit** `feat: iso6346 validator with check digit and category rules`
 
-### Task 3: Типы событий, reducer переходов, классификация сводки [А]
+### Task 3: Типы событий, reducer переходов, классификация сводки [Данил]
 
 **Files:**
 - Create: `internal/domain/events.go`, `internal/domain/state.go`, `internal/domain/classify.go`
@@ -88,7 +100,7 @@
 - [ ] **Step 2: run** -> FAIL. **Step 3: implement**. **Step 4: run** -> PASS.
 - [ ] **Step 5: commit** `feat: pure event reducer and fleet classification`
 
-### Task 4: Расчёт аренды, НДС, интервалы [В]
+### Task 4: Расчёт аренды, НДС, интервалы [Анна]
 
 **Files:**
 - Create: `internal/domain/lease.go`
@@ -101,26 +113,27 @@
 - Values: 3-10 Dec 2026, return_day_free, free 2, rate 120000 -> Period 7, Paid 5, Base 600000; both_edge_days -> Period 8? (elapsed 7 + 1 = 8, free 2, paid 6, base 720000); same-day: return_day_free -> 0, both_edge_days -> 1; vat_on_top 22% -> 600000/132000/732000; vat_included 22/122 total rounding -> 600000/108197/491803; per-day rounding -> 108195; returned<issued -> ErrBadPeriod; overlap backdated rejected; adjacency allowed only non-overlapping; config change after issue amounts unchanged (snapshot).
 - [ ] Steps: failing tests (8 кейсов) -> FAIL -> implement -> PASS -> commit `feat: rent calculation with rule, VAT, rounding and interval checks`
 
-### Task 5: Командный gateway, схема БД, sqlc, журнал и reviews [А]
+### Task 5: Командный gateway, схема БД, sqlc, журнал и reviews [Данил]
 
 **Files:**
-- Modify: `internal/db/migrations/0001_schema.sql` (доработать по контрактам), Create: `internal/db/queries/*.sql`, `internal/containers/store.go`, `internal/containers/gateway.go`, `sqlc.yaml`
+- Create: новая миграция в `internal/db/migrations/` (дополнить схему по контрактам после слияния `0001_schema.sql` из T1a), `internal/db/queries/*.sql`, `internal/containers/store.go`, `internal/containers/gateway.go`, `sqlc.yaml`
 - Test: `internal/containers/store_test.go` (testcontainers)
 
 **Interfaces:**
 - Schema additions surface (см. `domain-model.md §1`): `containers(id, container_number unique, size_type_code, owner_code)`; `container_events(id, container_id, append_seq, event_type, planned_or_actual, fact_date, date_only, recorded_at, author_id, source, source_ref, external_id, reason, payload jsonb, payload_hash, UNIQUE(container_id, append_seq), UNIQUE(source, external_id) WHERE external_id <> '')`; `event_reviews(id, container_id, candidate_payload jsonb, source, external_id, status, reviewed_by, reviewed_at, reason, accepted_event_id)`; `container_state(container_id pk, location_mode, facility_id, last_facility_id, location_event_id, load_status, load_event_id, trip_status, trip_number, trip_event_id, tech_condition, tech_event_id, availability_reason)`; `leases` (partial unique active по container_id, CHECK interval); `accruals(kind, adjusts_accrual_id, ... )` + `UNIQUE(lease_id) WHERE kind='ORIGINAL'`; `exchange_records(...)`, `surveys`, `photos(survey_id unique, operation_id unique, ...)`, `repair_jobs` (partial unique active, CHECK 0<=share<=cost), `import_batches`, `import_rows`.
 - Produces: `containers.Gateway.WithCommand(ctx, containerID, actor Actor, fn func(tx *Tx, locked Container) error) error` - одна транзакция: `SELECT ... FROM containers WHERE id=$1 FOR UPDATE`, authorize (callback), validate (callback), внутри вызываются `AppendEvent`, затем domain-записи; `containers.Store.AppendEvent(ctx, tx, containerID, authorID, source, sourceRef, externalID, ev domain.Event) (eventID int64, nextSeq int, err error)`: seq = `coalesce(max(append_seq),0)+1` для контейнера, hash payload; при занятом `(source, external_id)` и совпавшем hash -> `ErrDuplicate`; при занятом и другом hash -> создать `event_reviews` pending, вернуть `(0, 0, ErrConflict)`; `ReducedState(ctx, containerID) (AxisState, flags, err)`; `ApplyAcceptedReview(ctx, tx, reviewID, reviewerID, accept bool, reason string, correctionPayload)` - один раз под блокировкой, повтор -> идемпотентный результат; `RebuildAndCompare(ctx, containerID) (mismatch bool, err error)` - пересчёт reducer'ом из журнала и сверка всех осей и ссылок.
-- Consumes: T3. Consumed by: T7-T13.
+- Consumes: T1a, T3. Consumed by: T7-T13.
 - Values: pending/reviews не меняют проекцию до accept; accept создаёт событие `CORRECTION` в проекции; повтор accept/reject -> один результат; другое действие после решения -> 409; блокировка: containers row; HTTP внутри транзакции нет.
 
 - [ ] **Step 1: failing integration tests** - append GATE_IN -> проекция обновлена, append_seq 1; повтор той же строки -> ErrDuplicate, seq не растёт; тот же external_id другой payload -> ErrConflict + event_reviews pending, состояние не меняется, нет события с пустым external_id; accept review -> проекция меняется один раз, повтор accept идемпотентен, reject после accept -> 409; forced failure связанной записи (например начисление) -> откат всех изменений; **одновременный один и тот же запрос** (2 goroutines на один контейнер: один GATE_IN с одним ключом) -> один успех, один ErrDuplicate; **последовательные валидные** (два разных GATE_IN) -> оба успешны, append_seq 1,2; RebuildAndCompare -> mismatch=false; после ручного удаления проекции -> rebuild даёт совпадение.
 - [ ] **Step 2: run** -> FAIL. **Step 3: implement** schema + sqlc + gateway/store (одна транзакция = одно бизнес-изменение; без внешних вызовов). **Step 4: run** -> PASS.
 - [ ] **Step 5: commit** `feat: command gateway, event journal, reviews and transactional projection`
 
-### Task 6: Вход, сессии, RBAC command+record+field [Б]
+### Task 6: Вход, сессии, RBAC command+record+field [Илья]
 
 **Files:**
-- Create: `internal/web/auth.go`, `internal/web/rbac.go`, `internal/web/handlers_login.go`, `internal/web/templates/login.html`, Modify: `internal/db/migrations/0002_seed_users_facilities.sql`
+- Create: `internal/web/auth.go`, `internal/web/rbac.go`, `internal/web/handlers_login.go`, `internal/web/templates/login.html`
+- Использовать четыре демоучётные записи из T1a. Если их данные нужно уточнить для входа, Данил добавляет новую миграцию в `internal/db/migrations/`.
 - Test: `internal/web/rbac_test.go`, `internal/web/auth_test.go`
 
 **Interfaces:**
@@ -131,7 +144,7 @@
 - [ ] **Step 1: failing tests** - login ok/401; RequireRole 403; матрица action × role × record: минимум 20 кейсов (dispatcher не пишет финансовое; terminal не видит сводку расходов и не отправляет 1С; lease_manager читает расход на ремонт, не подтверждает долю; accountant подтверждает и отправляет); FieldVisible: сумма скрыта для dispatcher/terminal; stale operation token -> 409; запрос без CSRF -> 403; смена роли в БД между запросами -> доступ пересчитан.
 - [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: sessions and command-record-field authorization`
 
-### Task 7: Импорт реестра из XLSX с профилем листа [А]
+### Task 7: Импорт реестра из XLSX с профилем листа [Данил]
 
 **Files:**
 - Create: `internal/imports/registry.go`, `internal/imports/profile.go`, `internal/web/handlers_import.go`, `internal/web/templates/import_registry.html`
@@ -145,7 +158,7 @@
 - [ ] **Step 1: failing tests** - 3 строки (валид, ошибка КЦ expected 3, ` csqu 3054383 ` duplicate); перепутанный профиль B/C -> layout error до разбора строк; повтор файла -> 0 новых; 10001 строка -> лимит; staged batch resume после обрыва -> без дублей; конфликт типа по одному номеру -> conflict.
 - [ ] Steps 2-5: FAIL -> implement (excelize `Rows()` потоково; лимиты байт/строк/листов) -> PASS -> commit `feat: registry import with sheet profile validation, staged batch and dedup`
 
-### Task 8: Импорт событий v1 и разбор конфликтов [А]
+### Task 8: Импорт событий v1 и разбор конфликтов [Данил]
 
 **Files:**
 - Create: `internal/imports/events.go`, `internal/web/handlers_import_events.go`, `internal/web/templates/import_events.html`
@@ -158,7 +171,7 @@
 - [ ] **Step 1: failing tests** - валидная строка GATE_IN -> событие + проекция; повтор -> duplicate; тот же row_id другой payload -> conflict + pending review, проекция не меняется; accept review один раз -> проекция меняется, повтор -> идемпотентно; reject -> без изменений; неизвестный event_type -> error строки; контейнер вне реестра -> row error «нет в реестре»; попытка прислать LEASE_ISSUED через Excel -> invalid.
 - [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: fixed v1 events import with conflict reviews`
 
-### Task 9: Парк, карточка, формы событий [Б]
+### Task 9: Парк, карточка, формы событий [Илья]
 
 **Files:**
 - Create: `internal/web/handlers_containers.go`, `internal/web/templates/containers.html`, `internal/web/templates/container_card.html`, `internal/web/static/styles.css`
@@ -166,12 +179,15 @@
 
 **Interfaces:**
 - Produces (routes): `GET /containers?q&facility&load&trip&tech&availability` - таблица с колонками (номер, location_mode/last facility, гружёность, перевозка active/none, техсостояние) + фильтры conjunctive + счётчики + чипы активных фильтров, пустой результат с кнопкой сброса; `GET /containers/{number}` - карточка: четыре оси раздельно, каждая с подтверждающим событием и временем (`*_event_id`), `availability_reason`, timeline (факт/внесение/автор/источник/причина, append_seq), финансовые поля только при `view_money`; формы htmx: GATE_IN, GATE_OUT, TRIP_ASSIGNED, TRIP_RELEASED (причина), `INVENTORY_CONFIRMED` (ручная форма по одному контейнеру), `CORRECTION` (выбор исходного события + типизированные новые значения + причина; доступно dispatcher для операционного, accountant для финансового); все формы несут CSRF и version token.
-- Consumes: T5, T6, T8. Consumed by: T10, T11, T12.
+- T9a (Илья, результат первого дня): `GET /containers` (таблица, поиск, фильтры), `GET /containers/{number}`, ручная форма `GATE_IN` через Gateway с правами T6 и version token. T9a принимаем после T5 и T6. Остальные формы карточки и связку с импортом и разбором конфликтов принимаем после T8 на общей версии.
+- Consumes: T5, T6 для T9a. T8 требуется для полной приёмки T9. Consumed by: T10, T11, T12.
 
 - [ ] **Step 1: failing tests** - seed: 2 контейнера; поиск `csqu 3054383` находит; фильтры facility+tech conjunctive, счётчик == числу строк, сброс работает; карточка показывает 4 оси и source event; POST GATE_IN dispatcher -> 303 + карточка обновлена; тот же POST accountant -> 403; INVENTORY_CONFIRMED меняет оси; CORRECTION + accept меняет проекцию, исходная запись в timeline; stale version token -> 409; лезть на деньги без view_money -> поле не выводится и запрос отклонён.
 - [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: fleet table, container card and event forms with versioning`
 
-### Task 10: Аренда и начисления [В]
+<a name="task-10-аренда-и-начисления-в"></a>
+
+### Task 10: Аренда и начисления [Анна]
 
 **Files:**
 - Create: `internal/leases/store.go`, `internal/web/handlers_leases.go`, `internal/web/templates/accruals.html`
@@ -184,7 +200,9 @@
 - [ ] **Step 1: failing tests** - эталон -> accrual base 600000, vat/total по режиму; same-day оба правила; overlap/backdated overlap отклонены; adjacency после ordered return допустима; два одновременных Issue -> ровно один успех (Review Focus 1); повторный Return -> тот же accrual (idempotent по lease_id unique); попытка второго ORIGINAL в БД -> ошибка; изменение конфига после Issue -> сумма не меняется; возврат раньше выдачи -> ошибка; финансы недоступны terminal (403).
 - [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: lease lifecycle with frozen terms and single original accrual`
 
-### Task 11: Осмотр и фото с телефона [Б]
+<a name="task-11-осмотр-и-фото-с-телефона-б"></a>
+
+### Task 11: Осмотр и фото с телефона [Илья]
 
 **Files:**
 - Create: `internal/inspections/store.go`, `internal/photos/photos.go`, `internal/web/handlers_survey.go`, `internal/web/templates/survey_form.html`
@@ -197,7 +215,9 @@
 - [ ] **Step 1: failing tests** - успешный осмотр -> survey+photo+событие+проекция; неавторизованный GET фото -> 403; прямой путь вне обработчика недоступен; обрыв multipart -> survey не создан, tmp удалён; ошибка decode/rename/DB -> отдельные тесты; потеря успешного ответа + replay operation_id -> существующий survey, не дубль; повтор с другим телом тем же operation_id -> конфликт; 11 MB -> ошибка; spoofed MIME (text под image/jpeg) -> reject; EXIF/GPS вырезаны (проверка байтов re-encoded файла); HEIC -> ErrUnsupportedImage с сообщением; один survey = одно фото (вторая запись -> ошибка); форма сохраняет введённый текст при ошибке; заголовки ответа фото.
 - [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: mobile survey with staged photo commit boundary`
 
-### Task 12: Ремонт и сводка [Б]
+<a name="task-12-ремонт-и-сводка-б"></a>
+
+### Task 12: Ремонт и сводка [Илья]
 
 **Files:**
 - Create: `internal/web/handlers_repair.go`, `internal/web/handlers_summary.go`, `internal/web/templates/summary.html`
@@ -211,7 +231,7 @@
 - [ ] **Step 1: failing tests** - survey wear->ok, damage->damaged; dispatch при ok -> ошибка; второй активный job -> ошибка; dispatch не меняет location; complete с share>cost -> ошибка; unknown share не попадает в метрику, показывается pending; accountant confirm 480000 -> метрика +480000 один раз; terminal worker не видит сумму (403); суммы корзин = числу контейнеров; tile == drill-down count в одном снапшоте; период half-open.
 - [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: repair workflow with accountant-confirmed share and fleet summary`
 
-### Task 13: Режимы 1С, заглушка и обмен [В]
+### Task 13: Режимы 1С, заглушка и обмен [Анна]
 
 **Files:**
 - Create: `cmd/mock1c/main.go` (своя БД/volume `mockdata`, persistent), `internal/exchange/client.go`, `internal/exchange/store.go`, `internal/exchange/live.go` (OData adapter skeleton + preflight/post/read-back), `internal/web/handlers_exchange.go`, Modify: `internal/web/templates/accruals.html` (видимая метка режима, correlation id, кнопки Передать/Обновить статус, статусы словами)
@@ -224,33 +244,39 @@
 - [ ] **Step 1: failing tests** - Send -> запись до HTTP (порядок через задержку/хук), транспортное состояние accepted; Refresh -> `issued` с `first_invoice_number=DEMO-0001`, `first_ref_key`; потеря ответа (mock возвращает 500 после persist) -> повторный Refresh находит тот же счёт, count один; **restart mock (новый инстанс с тем же volume) между send и refresh** -> тот же счёт и ключ; same key diff body -> 409/`needs_reconciliation`; in-flight same key -> `request_in_progress`; number change в mock -> first_* сохранён, history appended, stale ответ не понижает; `INTEGRATION_MODE=live` без настроек -> старт падает; mock mode visible in exchange record + UI; POST send от terminal_worker -> 403; в live mode ошибка не переходит в mock (unit на клиенте); 2xx не считается issued без read-back.
 - [ ] Steps 2-5: FAIL -> implement -> PASS -> commit `feat: integration modes, persistent 1c mock and idempotent exchange`
 
-### Task 14: Синтетика, пустой реестр, чистый запуск [В]
+### Task 14: Синтетика, пустой реестр, чистый запуск [T14a Данил: синтетика; T14b Илья: CI/запуск; T14c Анна: сквозной smoke]
 
 **Files:**
-- Create: `testdata/make_demo_registry.go` (go run: 1000 валидных номеров включая CSQU3054383, затем дубль `csqu 3054383` и ошибка КЦ `CSQU3054384`; лист `БПК Репозиция` с колонками B=type, C=number), `testdata/demo_events.xlsx` (v1 шаблон: GATE_IN, TRIP_ASSIGNED TRIP-2048, TRIP_RELEASED, GATE_IN; producer namespace + row_id), `testdata/sample.jpg` (или генерируемый валидный JPEG), `scripts/smoke.sh` (curl полный маршрут + проверки прав), `.github/workflows/ci.yml` (vet/test/govulncheck; compose smoke)
-- Test: автопроверка генератора (парсеры T7/T8: 1000 ok, 1 duplicate, 1 error); CI джоба.
+- T14a (Данил): Create `testdata/make_demo_registry.go` (go run: 1000 валидных номеров включая CSQU3054383, затем дубль `csqu 3054383` и ошибка КЦ `CSQU3054384`; лист `БПК Репозиция` с колонками B=type, C=number), `testdata/demo_events.xlsx` (v1 шаблон: GATE_IN, TRIP_ASSIGNED TRIP-2048, TRIP_RELEASED, GATE_IN; producer namespace + row_id), `testdata/sample.jpg` (или генерируемый валидный JPEG).
+- T14b (Илья): Create `.github/workflows/ci.yml` (vet/test/govulncheck; compose health/ready smoke) и базовую проверку чистого запуска.
+- T14c (Анна): Create `scripts/smoke.sh` после T13. Скрипт проверяет полный маршрут и права через curl, полный прогон выполняется в T15.
+- Test: T14a проверяет генератор и прогоняет данные через парсеры T7/T8. T14b проверяет запуск и CI. T14c проверяется в полном прогоне T15.
 
 **Interfaces:**
 - Produces: чистая база (только seed users/facilities; реестр пуст) -> импорт реестра через UI -> `INVENTORY_CONFIRMED` ручной формой -> импорт событий -> аренда/возврат -> осмотр -> ремонт -> 1С -> сводка.
 
-- [ ] **Step 1:** сгенерировать оба xlsx, прогнать парсерами T7/T8: 1000 created, 1 duplicate, 1 error; replay -> 0 created; перепутанный профиль -> layout error.
-- [ ] **Step 2:** `docker compose down -v && docker compose up -d --build`, smoke-прогон: логин 4 ролей, импорт, форма INVENTORY_CONFIRMED, маршрут до счёта, `/readyz`.
-- [ ] **Step 3: commit** `test: synthetic fixtures, clean-state smoke and ci`
+- [ ] **Step 1 (T14a, Данил):** сгенерировать оба XLSX в первый день. По мере готовности T7 и T8 проверить их парсерами. Для реестра ожидаются 1000 created, 1 duplicate, 1 error, при повторе 0 created, при перепутанном профиле layout error.
+- [ ] **Step 2 (T14b, Илья):** завести CI в первый день и проверить команду `go vet ./... && go test ./... && govulncheck ./...`. Когда сервисы T1b готовы, проверить запуск, `/healthz` и `/readyz`. Для чистого прогона `docker compose down -v && docker compose up -d --build` выполнять только на проверенном одноразовом локальном демостенде с разрешением владельца по [порядку работы](../../engineering/policy/OPERATING_MODEL.md). Записать, какие тома удалены.
+- [ ] **Step 3 (T14c, Анна):** после T13 подготовить `scripts/smoke.sh` для логина четырёх ролей, импорта, формы `INVENTORY_CONFIRMED`, маршрута до счёта и проверок прав. Выполнить полный прогон в T15.
+- [ ] **Step 4:** каждый владелец фиксирует свою часть отдельным изменением с результатом её проверки.
 
-### Task 15: Приёмка, отказы, репетиция [В + все]
+### Task 15: Приёмка, отказы, репетиция [Анна ведёт; проверяют все]
 
 **Files:**
 - Create: `docs/development/acceptance-run.md` (результаты прогона по `web-app-audit.md §1` в объёме ярусов 1-2 и матрице `DONE_REVIEW.md`)
 
 **Interfaces:**
 - Produces: заполненный чек-лист с фактическими результатами и указанием NOT RUN.
+- Consumes: T14c для полного прогона `scripts/smoke.sh`.
+
+Анна ведёт прогон и записывает результаты. Данил проверяет импорт и журнал, Илья проверяет роли, телефон и сводку, Анна сверяет расчёт, счёт и заглушку.
 
 - [ ] **Step 1:** `go vet ./... && go test ./... && govulncheck ./...` зелёные; CI зелёный.
-- [ ] **Step 2:** ручная приёмка на чистой базе: 11 шагов демо-сценария, 4 роли, второй контейнер, повтор импорта, две одновременные выдачи, потеря ответа 1С + restart mock, stale форма после смены роли, прямой URL фото, перезапуск compose (фото/счёт/ключ на месте), мобильный осмотр на реальном телефоне (HTTPS или localhost), лимиты/ошибки сохранённого текста.
+- [ ] **Step 2:** полный прогон `scripts/smoke.sh` и ручная приёмка на чистой базе: 11 шагов демо-сценария, 4 роли, второй контейнер, повтор импорта, две одновременные выдачи, потеря ответа 1С + restart mock, stale форма после смены роли, прямой URL фото, перезапуск compose (фото/счёт/ключ на месте), мобильный осмотр на реальном телефоне (HTTPS или localhost), лимиты/ошибки сохранённого текста.
 - [ ] **Step 3:** зафиксировать PASSED/NOT RUN честно.
 - [ ] **Step 4: commit** `test: acceptance run evidence`
 
-### Task 16 (опционально, вне критического пути): очередь «требует внимания» и выгрузка XLSX [Б]
+### Task 16 (опционально, вне критического пути): очередь «требует внимания» и выгрузка XLSX [Илья]
 
 **Files:**
 - Create: `internal/web/handlers_attention.go`, `internal/web/handlers_export.go`, Modify: `templates/summary.html`
