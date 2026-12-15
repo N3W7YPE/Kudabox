@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Импорт событий контейнеров</title>
+<style>
+body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; color: #1f2933; }
+main { max-width: 1200px; margin: 0 auto; }
+table { width: 100%; border-collapse: collapse; margin: 12px 0; }
+th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; vertical-align: top; }
+th { background: #f1f5f9; }
+.scroll { overflow-x: auto; }
+.error { padding: 10px 12px; border: 1px solid #b91c1c; background: #fef2f2; color: #991b1b; }
+.ok { padding: 10px 12px; border: 1px solid #15803d; background: #f0fdf4; color: #166534; }
+.hint { color: #475569; font-size: 0.95rem; }
+button { padding: 8px 14px; margin: 8px 0; }
+input[type="text"], textarea { max-width: 100%; }
+input[type="file"] { display: block; margin: 8px 0; }
+[data-status="error"], [data-status="invalid"], [data-status="conflict"] { background: #fff7ed; }
+.review { border: 1px solid #cbd5e1; padding: 12px; margin: 16px 0; }
+code { word-break: break-all; }
+</style>
+</head>
+<body>
+<main>
+<h1>Импорт событий контейнеров</h1>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+{{if .Message}}<p class="ok" role="status">{{.Message}}</p>{{end}}
+<p class="hint">Фиксированный шаблон v1, первый лист книги. Колонки по порядку: {{range $i, $h := .Headers}}{{if $i}}, {{end}}<code>{{$h}}</code>{{end}}.</p>
+
+{{if eq .Stage "upload"}}
+<p class="hint">Файл XLSX до {{.MaxBytesMB}} МБ, не более {{.MaxRows}} строк. Допустимы события GATE_IN, GATE_OUT, TRIP_ASSIGNED, TRIP_RELEASED. Дата без времени хранится как календарная дата; время факта - Europe/Kaliningrad.</p>
+<form method="post" action="/imports/events/preview" enctype="multipart/form-data">
+<p><label for="producer">Источник (producer)</label><br><input id="producer" name="producer" type="text" value="{{.Producer}}" required></p>
+<p><label for="file">Файл XLSX</label><br><input id="file" name="file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required></p>
+<button type="submit">Проверить файл</button>
+</form>
+{{end}}
+
+{{if eq .Stage "preview"}}
+<h2>Предпросмотр загрузки событий №{{.BatchID}}</h2>
+<p>Файл: <strong>{{.FileName}}</strong>. Источник: <strong>{{.Producer}}</strong>. SHA-256: <code>{{.FileSHA256}}</code></p>
+<form method="post" action="/imports/events/confirm">
+<input type="hidden" name="batch_id" value="{{.BatchID}}">
+<div class="scroll">
+<table>
+<thead>
+<tr><th>Выбор</th><th>Строка</th><th>row_id</th><th>Контейнер</th><th>Событие</th><th>План/факт</th><th>Дата факта</th><th>Площадка</th><th>Гружёность</th><th>Рейс</th><th>Причина</th><th>Статус</th><th>Причина строки</th></tr>
+</thead>
+<tbody>
+{{range .Rows}}
+<tr data-status="{{.Status}}">
+<td><input type="checkbox" name="row_ids" value="{{.RowID}}"{{if .Selected}} checked{{end}} aria-label="Выбрать строку {{.RowNo}}"></td>
+<td>{{.RowNo}}</td>
+<td>{{.SourceRowID}}</td>
+<td>{{.ContainerNumberRaw}}{{if .ContainerNumberNormalized}} <span class="hint">({{.ContainerNumberNormalized}})</span>{{end}}</td>
+<td>{{.EventType}}</td>
+<td>{{.PlannedOrActual}}</td>
+<td>{{.FactDate}}</td>
+<td>{{.Facility}}</td>
+<td>{{.LoadStatus}}</td>
+<td>{{.TripNumber}}</td>
+<td>{{.Reason}}</td>
+<td>{{.StatusLabel}}</td>
+<td>{{.ParseReason}}</td>
+</tr>
+{{else}}
+<tr><td colspan="13">Строк для импорта нет.</td></tr>
+{{end}}
+</tbody>
+</table>
+</div>
+<button type="submit">Подтвердить выбранные строки</button>
+</form>
+{{end}}
+
+{{if eq .Stage "confirm"}}
+<h2>Результат подтверждения загрузки событий №{{.BatchID}}</h2>
+<div class="scroll">
+<table>
+<thead><tr><th>ID строки</th><th>Строка</th><th>Статус</th><th>Причина</th><th>Контейнер</th><th>Событие</th><th>Запись конфликта</th></tr></thead>
+<tbody>
+{{range .Outcomes}}
+<tr data-status="{{.Status}}">
+<td>{{.RowID}}</td>
+<td>{{.RowNo}}</td>
+<td>{{.StatusLabel}}</td>
+<td>{{.Reason}}</td>
+<td>{{if .ContainerID}}{{.ContainerID}}{{end}}</td>
+<td>{{if .EventID}}{{.EventID}}{{end}}</td>
+<td>{{if .ReviewID}}№{{.ReviewID}}{{end}}</td>
+</tr>
+{{else}}
+<tr><td colspan="7">Строки не выбраны.</td></tr>
+{{end}}
+</tbody>
+</table>
+</div>
+{{range .Outcomes}}{{if .ReviewID}}
+<section class="review">
+<h3>Разбор конфликта №{{.ReviewID}} (строка {{.RowNo}})</h3>
+<p class="hint">{{.Reason}}</p>
+<form method="post" action="/reviews/{{.ReviewID}}/accept">
+<p><label for="accept-reason-{{.ReviewID}}">Причина принятия</label><br><input id="accept-reason-{{.ReviewID}}" name="reason" type="text" required></p>
+<p><label for="accept-payload-{{.ReviewID}}">Новые значения осей (JSON-объект)</label><br>
+<textarea id="accept-payload-{{.ReviewID}}" name="correction_payload" rows="5" cols="60" required placeholder='{"target_event_id":1,"location_mode":"at_facility","facility_id":1,"last_facility_id":1,"load_status":"full","trip_status":"none","trip_number":"","tech_condition":"ok"}'></textarea></p>
+<button type="submit">Принять с исправлением</button>
+</form>
+<form method="post" action="/reviews/{{.ReviewID}}/reject">
+<p><label for="reject-reason-{{.ReviewID}}">Причина отклонения</label><br><input id="reject-reason-{{.ReviewID}}" name="reason" type="text" required></p>
+<button type="submit">Отклонить</button>
+</form>
+</section>
+{{end}}{{end}}
+<a href="/imports/events">Загрузить ещё файл событий</a>
+{{end}}
+
+{{if eq .Stage "review"}}
+<p><a href="/imports/events">Вернуться к импорту событий</a></p>
+{{end}}
+</main>
+</body>
+</html>
