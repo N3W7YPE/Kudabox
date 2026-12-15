@@ -23,11 +23,61 @@ $$;
 INSERT INTO containers (id, container_number)
 VALUES (-1, 'AAAU0000010'), (-2, 'BBBU0000020'), (-3, 'CCCU0000030');
 INSERT INTO container_events
-    (id, container_id, append_seq, event_type, planned_or_actual, fact_date, author_id, source, payload_hash)
-SELECT e.id, container_id, seq, kind, 'actual', '2026-01-01', u.id, 'form', repeat('a', 64)
-FROM (VALUES (-1, -1, 1, 'LEASE_ISSUED'), (-2, -1, 2, 'LEASE_RETURNED'),
-             (-3, -2, 1, 'LEASE_ISSUED'), (-4, -2, 2, 'LEASE_RETURNED')) AS e(id, container_id, seq, kind)
+    (id, container_id, append_seq, event_type, planned_or_actual, fact_date, author_id, source, external_id, payload_hash)
+SELECT e.id, e.container_id, e.seq, e.kind, 'actual', '2026-01-01', u.id, 'form', e.external_id, repeat('a', 64)
+FROM (VALUES
+    (-1, -1, 1, 'LEASE_ISSUED', 'fixture-lease-1-issue'),
+    (-2, -1, 2, 'LEASE_RETURNED', 'fixture-lease-1-return'),
+    (-3, -2, 1, 'LEASE_ISSUED', 'fixture-lease-2-issue'),
+    (-4, -2, 2, 'LEASE_RETURNED', 'fixture-lease-2-return')
+) AS e(id, container_id, seq, kind, external_id)
 CROSS JOIN users u WHERE u.username = 'dispatcher';
+
+SELECT pg_temp.expect_error('container event requires external id on insert', '23502', $$
+    INSERT INTO container_events
+        (id, container_id, append_seq, event_type, planned_or_actual, fact_date, author_id, source, payload_hash)
+    SELECT -20, -1, 100, 'GATE_IN', 'actual', '2026-01-01', id, 'form', repeat('a', 64)
+    FROM users WHERE username = 'dispatcher'
+$$);
+SELECT pg_temp.expect_error('container event rejects empty external id', '23514', $$
+    INSERT INTO container_events
+        (id, container_id, append_seq, event_type, planned_or_actual, fact_date, author_id, source, external_id, payload_hash)
+    SELECT -21, -1, 101, 'GATE_IN', 'actual', '2026-01-01', id, 'form', '', repeat('a', 64)
+    FROM users WHERE username = 'dispatcher'
+$$);
+SELECT pg_temp.expect_error('container event rejects whitespace-only external id', '23514', $$
+    INSERT INTO container_events
+        (id, container_id, append_seq, event_type, planned_or_actual, fact_date, author_id, source, external_id, payload_hash)
+    SELECT -22, -1, 102, 'GATE_IN', 'actual', '2026-01-01', id, 'form', '   ', repeat('a', 64)
+    FROM users WHERE username = 'dispatcher'
+$$);
+SELECT pg_temp.expect_error('container event rejects tab/newline-only external id', '23514', $$
+    INSERT INTO container_events
+        (id, container_id, append_seq, event_type, planned_or_actual, fact_date, author_id, source, external_id, payload_hash)
+    SELECT -23, -1, 103, 'GATE_IN', 'actual', '2026-01-01', id, 'form', E'\t\n', repeat('a', 64)
+    FROM users WHERE username = 'dispatcher'
+$$);
+INSERT INTO container_events
+    (id, container_id, append_seq, event_type, planned_or_actual, fact_date, author_id, source, external_id, payload_hash)
+SELECT -10, -1, 3, 'GATE_IN', 'actual', '2026-01-01', id, 'form', 'fixture-normal-key', repeat('b', 64)
+FROM users WHERE username = 'dispatcher';
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM container_events
+        WHERE id = -10
+          AND external_id = 'fixture-normal-key'
+    ) THEN
+        RAISE EXCEPTION 'normal external id event was not inserted';
+    END IF;
+END
+$$;
+SELECT pg_temp.expect_error('duplicate source/external id key', '23505', $$
+    INSERT INTO container_events
+        (container_id, append_seq, event_type, planned_or_actual, fact_date, author_id, source, external_id, payload_hash)
+    SELECT -1, 4, 'GATE_IN', 'actual', '2026-01-01', id, 'form', 'fixture-normal-key', repeat('c', 64)
+    FROM users WHERE username = 'dispatcher'
+$$);
 
 INSERT INTO leases
     (id, container_id, lessee, issued_on, returned_on, daily_rate_minor, free_days,

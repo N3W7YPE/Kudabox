@@ -66,7 +66,7 @@ CREATE TABLE container_events (
     author_id BIGINT NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     source TEXT NOT NULL CHECK (source IN ('form', 'import', 'inventory')),
     source_ref TEXT,
-    external_id TEXT NOT NULL DEFAULT '',
+    external_id TEXT NOT NULL CHECK (external_id ~ '[^[:space:]]'),
     reason TEXT NOT NULL DEFAULT '',
     payload JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(payload) = 'object'),
     payload_hash TEXT NOT NULL CHECK (payload_hash ~ '^[0-9a-f]{64}$'),
