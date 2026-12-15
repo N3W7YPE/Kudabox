@@ -19,7 +19,7 @@
 | `docs/domain/domain-model.md` | Сущности, типы событий, инварианты, процессы, матрица переходов |
 | `docs/architecture/architecture.md` | Архитектура, структура репозитория, механизмы |
 | `docs/development/roadmap.md` | Дорожная карта на 3 дня |
-| `docs/development/development-workflow.md` | Дополнения к `docs/team-workflow.md` |
+| `docs/development/development-workflow.md` | Ссылки на командный процесс, план MVP и график на три дня |
 | `docs/superpowers/specs/2026-12-14-kudabox-mvp-design.md` | Сводная спецификация |
 | `docs/superpowers/plans/2026-12-14-kudabox-mvp.md` | План реализации (16 задач, TDD, контракты ревью) |
 | `DONE_REVIEW.md` (корень) | Внешнее архитектурное ревью: 16 находок R-01..R-16, принятые контракты |
