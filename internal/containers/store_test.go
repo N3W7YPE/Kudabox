@@ -650,7 +650,8 @@ func TestApplyAcceptedReviewAcceptIdempotencyAndOppositeDecision(t *testing.T) {
 		t.Fatalf("load correction event: %v", err)
 	}
 	wantRef := fmt.Sprintf("review:%d", reviewID)
-	if corrID <= 0 || corrSeq != 2 || corrType != "CORRECTION" || corrPlanned != "actual" || corrSource != "form" || corrRef != wantRef || corrExternal != "" || corrReason != reason || corrFact.IsZero() {
+	wantExternal := fmt.Sprintf("review:%d", reviewID)
+	if corrID <= 0 || corrSeq != 2 || corrType != "CORRECTION" || corrPlanned != "actual" || corrSource != "form" || corrRef != wantRef || corrExternal != wantExternal || corrReason != reason || corrFact.IsZero() {
 		t.Fatalf("correction event mismatch: id=%d seq=%d type=%q planned=%q source=%q ref=%q external=%q reason=%q fact=%v", corrID, corrSeq, corrType, corrPlanned, corrSource, corrRef, corrExternal, corrReason, corrFact)
 	}
 	var corrPayloadObj map[string]any
@@ -2041,5 +2042,194 @@ func TestEventReviewsDecisionImmutable(t *testing.T) {
 	}
 	if rev := env.review(reviewID); !testReviewEqual(rev, rejected) {
 		t.Fatalf("decided review changed: got=%+v want=%+v", rev, rejected)
+	}
+}
+
+func TestApplyAcceptedReviewBypassesLateCheckForDateOnlyToday(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	cid := env.createContainer("CSQU3054383")
+	actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
+	now := time.Now().UTC()
+	fact := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	origEv := gateInEvent(env.facilityNorthID, "full", fact)
+	origEv.DateOnly = true
+	origID, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "import", "sheet:today", "today-row", origEv)
+	if err != nil || origID <= 0 || seq != 1 {
+		t.Fatalf("seed date-only today event: id=%d seq=%d err=%v", origID, seq, err)
+	}
+	conflictEv := gateInEvent(env.facilitySouthID, "empty", fact.Add(time.Hour))
+	_, _, err = env.appendEvent(cid, actor, env.dispatcherID, "import", "sheet:today", "today-row", conflictEv)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("conflict append error = %v, want ErrConflict", err)
+	}
+	var ce ConflictError
+	if !errors.As(err, &ce) || ce.ReviewID <= 0 {
+		t.Fatalf("conflict details = %+v", ce)
+	}
+	reviewID := ce.ReviewID
+	if n := env.count(`SELECT count(*) FROM event_reviews WHERE container_id = $1 AND status = 'pending'`, cid); n != 1 {
+		t.Fatalf("pending reviews before accept = %d, want 1", n)
+	}
+	correction := mustJSON(domain.CorrectionPayload{
+		TargetEventID:  origID,
+		LocationMode:   "at_facility",
+		FacilityID:     &env.facilitySouthID,
+		LastFacilityID: &env.facilitySouthID,
+		LoadStatus:     "empty",
+		TripStatus:     "none",
+		TripNumber:     "",
+		TechCondition:  "ok",
+	})
+	err = env.gateway.WithCommand(ctx, cid, actor, func(tx *Tx, locked Container) error {
+		return env.store.ApplyAcceptedReview(ctx, tx, reviewID, env.dispatcherID, true, "confirmed today correction", correction)
+	})
+	if err != nil {
+		t.Fatalf("accept date-only today review: %v", err)
+	}
+	if n := env.count(`SELECT count(*) FROM event_reviews WHERE container_id = $1 AND status = 'pending'`, cid); n != 0 {
+		t.Fatalf("pending reviews after accept = %d, want 0", n)
+	}
+	var corrID int64
+	var corrSeq int
+	var corrExternal, corrType string
+	if err := env.pool.QueryRow(ctx, `SELECT id, append_seq, event_type, external_id FROM container_events WHERE container_id = $1 AND event_type = 'CORRECTION'`, cid).Scan(&corrID, &corrSeq, &corrType, &corrExternal); err != nil {
+		t.Fatalf("load correction event: %v", err)
+	}
+	wantExternal := fmt.Sprintf("review:%d", reviewID)
+	if corrID <= 0 || corrSeq != 2 || corrType != "CORRECTION" || corrExternal != wantExternal {
+		t.Fatalf("correction event = id=%d seq=%d type=%q external=%q, want seq2 external %q", corrID, corrSeq, corrType, corrExternal, wantExternal)
+	}
+	gotReview := env.review(reviewID)
+	if gotReview.Status != "accepted" || !testInt64PtrEqual(gotReview.AcceptedEventID, &corrID) {
+		t.Fatalf("accepted review = %+v, want accepted event %d", gotReview, corrID)
+	}
+	var corrFact time.Time
+	if err := env.pool.QueryRow(ctx, `SELECT fact_date FROM container_events WHERE id = $1`, corrID).Scan(&corrFact); err != nil {
+		t.Fatalf("load correction fact_date: %v", err)
+	}
+	wantProjection := projectionSnapshot{
+		LocationMode:    "at_facility",
+		FacilityID:      &env.facilitySouthID,
+		LastFacilityID:  &env.facilitySouthID,
+		LocationEventID: &corrID,
+		LocationAt:      &corrFact,
+		LoadStatus:      "empty",
+		LoadEventID:     &corrID,
+		LoadAt:          &corrFact,
+		TripStatus:      "none",
+		TripNumber:      "",
+		TripEventID:     &corrID,
+		TripAt:          &corrFact,
+		TechCondition:   "ok",
+		TechEventID:     &corrID,
+		TechAt:          &corrFact,
+		Version:         2,
+	}
+	snap, ok := env.projection(cid)
+	if !ok {
+		t.Fatal("projection missing after accepted correction")
+	}
+	assertProjectionEqual(t, snap, wantProjection, true)
+	if err := env.gateway.WithCommand(ctx, cid, actor, func(tx *Tx, locked Container) error {
+		return env.store.ApplyAcceptedReview(ctx, tx, reviewID, env.dispatcherID, true, "confirmed today correction", correction)
+	}); err != nil {
+		t.Fatalf("replay accept: %v", err)
+	}
+	if n := env.count(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 2 {
+		t.Fatalf("events after replay accept = %d, want 2", n)
+	}
+	if n := env.count(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid); n != 1 {
+		t.Fatalf("reviews after replay accept = %d, want 1", n)
+	}
+	if n := env.count(`SELECT count(*) FROM event_reviews WHERE container_id = $1 AND status = 'pending'`, cid); n != 0 {
+		t.Fatalf("pending reviews after replay accept = %d, want 0", n)
+	}
+	mismatch, err := env.store.RebuildAndCompare(ctx, cid)
+	if err != nil || mismatch {
+		t.Fatalf("RebuildAndCompare = %v, %v, want false, nil", mismatch, err)
+	}
+}
+
+func TestApplyAcceptedReviewValidatesCorrectionTarget(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	cid1 := env.createContainer("CSQU3054383")
+	cid2 := env.createContainer("CSQU3050080")
+	actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
+	fact := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	seedID, _, err := env.appendEvent(cid1, actor, env.dispatcherID, "import", "sheet:1", "row-target", gateInEvent(env.facilityNorthID, "full", fact))
+	if err != nil {
+		t.Fatalf("seed cid1 event: %v", err)
+	}
+	otherID, _, err := env.appendEvent(cid2, actor, env.dispatcherID, "import", "sheet:2", "row-other", gateInEvent(env.facilityNorthID, "full", fact))
+	if err != nil {
+		t.Fatalf("seed cid2 event: %v", err)
+	}
+	_, _, err = env.appendEvent(cid1, actor, env.dispatcherID, "import", "sheet:1", "row-target", gateInEvent(env.facilitySouthID, "empty", fact.Add(time.Hour)))
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("conflict append error = %v, want ErrConflict", err)
+	}
+	var ce ConflictError
+	if !errors.As(err, &ce) || ce.ReviewID <= 0 {
+		t.Fatalf("conflict details = %+v", ce)
+	}
+	reviewID := ce.ReviewID
+	before, _ := env.projection(cid1)
+	base := domain.CorrectionPayload{
+		LocationMode:   "at_facility",
+		FacilityID:     &env.facilitySouthID,
+		LastFacilityID: &env.facilitySouthID,
+		LoadStatus:     "empty",
+		TripStatus:     "none",
+		TripNumber:     "",
+		TechCondition:  "ok",
+	}
+	withTarget := func(id int64) domain.CorrectionPayload {
+		p := base
+		p.TargetEventID = id
+		return p
+	}
+	invalidTargets := []struct {
+		name    string
+		payload []byte
+	}{
+		{"missing target", mustJSON(base)},
+		{"zero target", mustJSON(withTarget(0))},
+		{"negative target", mustJSON(withTarget(-1))},
+		{"nonexistent target", mustJSON(withTarget(999999))},
+		{"cross-container target", mustJSON(withTarget(otherID))},
+		{"malformed target", []byte(`{"target_event_id":"bad","location_mode":"at_facility","facility_id":1,"last_facility_id":1,"load_status":"empty","trip_status":"none","trip_number":"","tech_condition":"ok"}`)},
+	}
+	for _, tc := range invalidTargets {
+		t.Run(tc.name, func(t *testing.T) {
+			err := env.gateway.WithCommand(ctx, cid1, actor, func(tx *Tx, locked Container) error {
+				return env.store.ApplyAcceptedReview(ctx, tx, reviewID, env.dispatcherID, true, "invalid target", tc.payload)
+			})
+			if !errors.Is(err, ErrInvalid) {
+				t.Fatalf("error = %v, want ErrInvalid", err)
+			}
+			if rev := env.review(reviewID); rev.Status != "pending" || rev.AcceptedEventID != nil {
+				t.Fatalf("review changed after invalid target: %+v", rev)
+			}
+			if n := env.count(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid1); n != 1 {
+				t.Fatalf("cid1 events after invalid target = %d, want 1", n)
+			}
+			after, _ := env.projection(cid1)
+			assertProjectionEqual(t, after, before, true)
+		})
+	}
+	valid := withTarget(seedID)
+	if err := env.gateway.WithCommand(ctx, cid1, actor, func(tx *Tx, locked Container) error {
+		return env.store.ApplyAcceptedReview(ctx, tx, reviewID, env.dispatcherID, true, "valid target", mustJSON(valid))
+	}); err != nil {
+		t.Fatalf("valid target accept: %v", err)
+	}
+	rev := env.review(reviewID)
+	if rev.Status != "accepted" || rev.AcceptedEventID == nil || *rev.AcceptedEventID <= 0 {
+		t.Fatalf("accepted review = %+v", rev)
+	}
+	if n := env.count(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid1); n != 2 {
+		t.Fatalf("cid1 events after valid accept = %d, want 2", n)
 	}
 }
