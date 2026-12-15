@@ -42,14 +42,6 @@ type execQuerier interface {
 }
 
 const (
-	insertEventSQL = `
-INSERT INTO container_events (
-    container_id, append_seq, event_type, planned_or_actual, fact_date,
-    date_only, recorded_at, author_id, source, source_ref, external_id,
-    reason, payload, payload_hash
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14)
-RETURNING id`
-
 	insertEventConflictSQL = `
 INSERT INTO container_events (
     container_id, append_seq, event_type, planned_or_actual, fact_date,
@@ -534,11 +526,8 @@ func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 	if ev.Planned != domain.Planned && ev.Planned != domain.Actual {
 		return 0, 0, fmt.Errorf("%w: planned_or_actual must be planned or actual", ErrInvalid)
 	}
-	if externalID != "" && strings.TrimSpace(externalID) == "" {
-		return 0, 0, fmt.Errorf("%w: external_id must not be whitespace-only", ErrInvalid)
-	}
-	if source == "import" && externalID == "" {
-		return 0, 0, fmt.Errorf("%w: import events require non-empty external_id", ErrInvalid)
+	if strings.TrimSpace(externalID) == "" {
+		return 0, 0, fmt.Errorf("%w: %s events require non-empty external_id", ErrInvalid, source)
 	}
 
 	canonicalPayload, err := canonicalPayloadObject(ev.Payload, ev.Type == domain.EventGateOut)
@@ -611,24 +600,19 @@ func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 		identityConflict        bool
 		identityExistingEventID int64
 	)
-	if externalID != "" {
-		existingID, existingContainerID, existingHash, found, err := findExistingEvent(ctx, tx.tx, source, externalID)
-		if err != nil {
-			return 0, 0, fmt.Errorf("lookup existing event identity: %w", err)
+	existingID, existingContainerID, existingHash, found, err := findExistingEvent(ctx, tx.tx, source, externalID)
+	if err != nil {
+		return 0, 0, fmt.Errorf("lookup existing event identity: %w", err)
+	}
+	if found {
+		if existingHash == payloadHash && existingContainerID == containerID {
+			return 0, 0, ErrDuplicate
 		}
-		if found {
-			if existingHash == payloadHash && existingContainerID == containerID {
-				return 0, 0, ErrDuplicate
-			}
-			identityConflict = true
-			identityExistingEventID = existingID
-		}
+		identityConflict = true
+		identityExistingEventID = existingID
 	}
 
 	reviewExternalID := externalID
-	if reviewExternalID == "" {
-		reviewExternalID = "late:" + payloadHash
-	}
 	candidateReason := conflictReasonLate
 	candidateExistingEventID := int64(0)
 	if identityConflict {
@@ -669,13 +653,9 @@ func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 		ev.DateOnly, recordedAt, authorID, source, nullableText(sourceRef), externalID,
 		ev.Reason, string(canonicalPayload), payloadHash,
 	}
-	insertSQL := insertEventSQL
-	if externalID != "" {
-		insertSQL = insertEventConflictSQL
-	}
 	var eventID int64
-	err = tx.tx.QueryRow(ctx, insertSQL, args...).Scan(&eventID)
-	if errors.Is(err, pgx.ErrNoRows) && externalID != "" {
+	err = tx.tx.QueryRow(ctx, insertEventConflictSQL, args...).Scan(&eventID)
+	if errors.Is(err, pgx.ErrNoRows) {
 		existingID, existingContainerID, existingHash, found, findErr := findExistingEvent(ctx, tx.tx, source, externalID)
 		if findErr != nil {
 			return 0, 0, fmt.Errorf("lookup raced event identity: %w", findErr)

@@ -357,7 +357,7 @@ func TestAppendGateInUpdatesProjection(t *testing.T) {
 	actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
 	fact := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 	ev := gateInEvent(env.facilityNorthID, "full", fact)
-	eventID, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:gate-in:1", "", ev)
+	eventID, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:gate-in:1", "form:gate-in:1", ev)
 	if err != nil {
 		t.Fatalf("append gate in: %v", err)
 	}
@@ -393,7 +393,7 @@ func TestAppendGateInUpdatesProjection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load event: %v", err)
 	}
-	if storedSeq != 1 || storedSource != "form" || storedRef != "form:gate-in:1" || storedExternal != "" || storedPlanned != "actual" || !storedFact.Equal(fact) || storedReason != "gate in" || len(storedHash) != 64 {
+	if storedSeq != 1 || storedSource != "form" || storedRef != "form:gate-in:1" || storedExternal != "form:gate-in:1" || storedPlanned != "actual" || !storedFact.Equal(fact) || storedReason != "gate in" || len(storedHash) != 64 {
 		t.Fatalf("stored event mismatch: seq=%d source=%q ref=%q external=%q planned=%q fact=%v reason=%q hash=%q", storedSeq, storedSource, storedRef, storedExternal, storedPlanned, storedFact, storedReason, storedHash)
 	}
 	var payloadObj map[string]any
@@ -846,7 +846,7 @@ func TestCommandFailureRollsBackAllWrites(t *testing.T) {
 		actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
 		fact := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 		err := env.gateway.WithCommand(ctx, cid, actor, func(tx *Tx, locked Container) error {
-			if _, _, err := env.store.AppendEvent(ctx, tx, locked.ID, env.dispatcherID, "form", "form:fail", "", gateInEvent(env.facilityNorthID, "full", fact)); err != nil {
+			if _, _, err := env.store.AppendEvent(ctx, tx, locked.ID, env.dispatcherID, "form", "form:fail", "form:fail", gateInEvent(env.facilityNorthID, "full", fact)); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO container_state (container_id) VALUES ($1)`, locked.ID); err != nil {
@@ -876,7 +876,7 @@ func TestCommandFailureRollsBackAllWrites(t *testing.T) {
 		fact := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 		callbackErr := errors.New("callback failed after append")
 		err := env.gateway.WithCommand(ctx, cid, actor, func(tx *Tx, locked Container) error {
-			if _, _, err := env.store.AppendEvent(ctx, tx, locked.ID, env.dispatcherID, "form", "form:fail", "", gateInEvent(env.facilityNorthID, "full", fact)); err != nil {
+			if _, _, err := env.store.AppendEvent(ctx, tx, locked.ID, env.dispatcherID, "form", "form:fail", "form:fail", gateInEvent(env.facilityNorthID, "full", fact)); err != nil {
 				return err
 			}
 			return callbackErr
@@ -902,7 +902,7 @@ func TestCommandFailureRollsBackAllWrites(t *testing.T) {
 		actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
 		fact := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
 		err := env.gateway.WithCommand(ctx, cid, actor, func(tx *Tx, locked Container) error {
-			if _, _, err := env.store.AppendEvent(ctx, tx, locked.ID, env.dispatcherID, "form", "form:fail", "", gateInEvent(env.facilityNorthID, "full", fact)); err != nil {
+			if _, _, err := env.store.AppendEvent(ctx, tx, locked.ID, env.dispatcherID, "form", "form:fail", "form:fail", gateInEvent(env.facilityNorthID, "full", fact)); err != nil {
 				return err
 			}
 			_, execErr := tx.Exec(ctx, `INSERT INTO leases (container_id, lessee, issued_on, returned_on, daily_rate_minor, free_days, day_rule, vat_mode, vat_rate_bps, rounding_mode, timezone, terms_version, status) VALUES ($1, 'x', '2026-12-10', '2026-12-09', 100, 0, 'return_day_free', 'vat_on_top', 2200, 'total', 'UTC', 'v1', 'closed')`, locked.ID)
@@ -1114,7 +1114,7 @@ func TestReducedStateReturnsAxesAndFlags(t *testing.T) {
 		Payload:  mustJSON(inv),
 	}
 	actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
-	_, seq, err := env.appendEvent(cid2, actor, env.dispatcherID, "inventory", "inventory:1", "", ev)
+	_, seq, err := env.appendEvent(cid2, actor, env.dispatcherID, "inventory", "inventory:1", "inventory:1", ev)
 	if err != nil || seq != 1 {
 		t.Fatalf("append inventory confirmed: seq=%d err=%v", seq, err)
 	}
@@ -1321,6 +1321,15 @@ func TestMigrationHardening(t *testing.T) {
 		t.Fatalf("whitespace event external_id error = %v (pgErr=%v), want SQLSTATE 23514", err, pgErr)
 	}
 
+	_, err = env.pool.Exec(ctx, `INSERT INTO container_events (container_id, append_seq, event_type, planned_or_actual, fact_date, author_id, source, external_id, payload, payload_hash) VALUES ($1, 1, 'GATE_IN', 'actual', now(), $2, 'form', '', '{}'::jsonb, repeat('a', 64))`, cid, env.dispatcherID)
+	if err == nil {
+		t.Fatal("empty event external_id was accepted")
+	}
+	pgErr = nil
+	if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+		t.Fatalf("empty event external_id error = %v (pgErr=%v), want SQLSTATE 23514", err, pgErr)
+	}
+
 	_, err = env.pool.Exec(ctx, `INSERT INTO event_reviews (container_id, candidate_payload, source, external_id) VALUES ($1, '{}'::jsonb, 'import', '   ')`, cid)
 	if err == nil {
 		t.Fatal("whitespace-only review external_id was accepted")
@@ -1328,6 +1337,118 @@ func TestMigrationHardening(t *testing.T) {
 	pgErr = nil
 	if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
 		t.Fatalf("whitespace review external_id error = %v (pgErr=%v), want SQLSTATE 23514", err, pgErr)
+	}
+
+	_, err = env.pool.Exec(ctx, `INSERT INTO event_reviews (container_id, candidate_payload, source, external_id) VALUES ($1, '{}'::jsonb, 'import', '')`, cid)
+	if err == nil {
+		t.Fatal("empty review external_id was accepted")
+	}
+	pgErr = nil
+	if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+		t.Fatalf("empty review external_id error = %v (pgErr=%v), want SQLSTATE 23514", err, pgErr)
+	}
+}
+
+func TestExternalIDStableAndIdempotentAcrossSources(t *testing.T) {
+	for _, source := range []string{"form", "inventory", "import"} {
+		t.Run(source, func(t *testing.T) {
+			env := newTestEnv(t)
+			ctx := context.Background()
+			cid := env.createContainer("CSQU3054383")
+			actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
+			fact := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+			ev := inventoryConfirmedEvent(env.facilityNorthID, "full", "ok", fact)
+
+			for _, blank := range []string{"", "   ", "\t\n"} {
+				_, _, err := env.appendEvent(cid, actor, env.dispatcherID, source, "src:blank", blank, ev)
+				if !errors.Is(err, ErrInvalid) {
+					t.Fatalf("blank external_id %q error = %v, want ErrInvalid", blank, err)
+				}
+				if n := env.count(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 0 {
+					t.Fatalf("events after blank external_id %q = %d, want 0", blank, n)
+				}
+				if n := env.count(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid); n != 0 {
+					t.Fatalf("reviews after blank external_id %q = %d, want 0", blank, n)
+				}
+				if _, ok := env.projection(cid); ok {
+					t.Fatalf("projection created after blank external_id %q", blank)
+				}
+			}
+
+			eventID, seq, err := env.appendEvent(cid, actor, env.dispatcherID, source, "src:1", "stable-key", ev)
+			if err != nil || eventID <= 0 || seq != 1 {
+				t.Fatalf("seed event: id=%d seq=%d err=%v", eventID, seq, err)
+			}
+			beforeDup, _ := env.projection(cid)
+			_, _, err = env.appendEvent(cid, actor, env.dispatcherID, source, "src:1", "stable-key", ev)
+			if !errors.Is(err, ErrDuplicate) {
+				t.Fatalf("same key and data error = %v, want ErrDuplicate", err)
+			}
+			if n := env.count(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 1 {
+				t.Fatalf("events after duplicate = %d, want 1", n)
+			}
+			if n := env.count(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid); n != 0 {
+				t.Fatalf("reviews after duplicate = %d, want 0", n)
+			}
+			afterDup, _ := env.projection(cid)
+			assertProjectionEqual(t, afterDup, beforeDup, true)
+
+			conflictEv := gateInEvent(env.facilitySouthID, "empty", fact.Add(time.Hour))
+			_, _, err = env.appendEvent(cid, actor, env.dispatcherID, source, "src:2", "stable-key", conflictEv)
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("same key different data error = %v, want ErrConflict", err)
+			}
+			var initial ConflictError
+			if !errors.As(err, &initial) || initial.ReviewID <= 0 || initial.ExistingEventID != eventID || initial.Reason != "external_id_conflict" || initial.ReviewStatus != "pending" {
+				t.Fatalf("conflict details = %+v (err=%v)", initial, err)
+			}
+			if n := env.count(`SELECT count(*) FROM event_reviews WHERE container_id = $1 AND status = 'pending'`, cid); n != 1 {
+				t.Fatalf("pending reviews after conflict = %d, want 1", n)
+			}
+			if n := env.count(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 1 {
+				t.Fatalf("events after conflict = %d, want 1", n)
+			}
+			_, _, err = env.appendEvent(cid, actor, env.dispatcherID, source, "src:2", "stable-key", conflictEv)
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("repeat pending conflict error = %v, want ErrConflict", err)
+			}
+			var repeatPending ConflictError
+			if !errors.As(err, &repeatPending) || repeatPending.ReviewID != initial.ReviewID {
+				t.Fatalf("repeat pending conflict = %+v, want review %d", repeatPending, initial.ReviewID)
+			}
+			if n := env.count(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid); n != 1 {
+				t.Fatalf("reviews after repeat conflict = %d, want 1", n)
+			}
+
+			if err := env.gateway.WithCommand(ctx, cid, actor, func(tx *Tx, locked Container) error {
+				return env.store.ApplyAcceptedReview(ctx, tx, initial.ReviewID, env.dispatcherID, false, "rejected", nil)
+			}); err != nil {
+				t.Fatalf("reject conflict review: %v", err)
+			}
+			rejected := env.review(initial.ReviewID)
+			beforeDecisionRepeat, _ := env.projection(cid)
+			eventsBeforeRepeat := env.count(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid)
+			reviewsBeforeRepeat := env.count(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid)
+			_, _, err = env.appendEvent(cid, actor, env.dispatcherID, source, "src:2", "stable-key", conflictEv)
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("repeat after decision error = %v, want ErrConflict", err)
+			}
+			var afterDecision ConflictError
+			if !errors.As(err, &afterDecision) || afterDecision.ReviewID != initial.ReviewID || afterDecision.ReviewStatus != "rejected" {
+				t.Fatalf("repeat after decision = %+v, want review %d rejected", afterDecision, initial.ReviewID)
+			}
+			if rev := env.review(initial.ReviewID); !testReviewEqual(rev, rejected) {
+				t.Fatalf("review changed on repeat after decision: got=%+v want=%+v", rev, rejected)
+			}
+			if n := env.count(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != eventsBeforeRepeat {
+				t.Fatalf("events after repeat after decision = %d, want %d", n, eventsBeforeRepeat)
+			}
+			if n := env.count(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid); n != reviewsBeforeRepeat {
+				t.Fatalf("reviews after repeat after decision = %d, want %d", n, reviewsBeforeRepeat)
+			}
+			afterRepeat, _ := env.projection(cid)
+			assertProjectionEqual(t, afterRepeat, beforeDecisionRepeat, true)
+		})
 	}
 }
 
@@ -1709,47 +1830,47 @@ func TestLateAndDateOnlyFactEvaluation(t *testing.T) {
 		}
 	})
 
-	t.Run("late empty external uses deterministic review key", func(t *testing.T) {
+	t.Run("late form event stores explicit review key", func(t *testing.T) {
 		env := newTestEnv(t)
 		cid := env.createContainer("CSQU3054383")
 		actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
-		seedID, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:1", "", gateInEvent(env.facilityNorthID, "full", time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)))
+		seedID, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:1", "form-late-seed", gateInEvent(env.facilityNorthID, "full", time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)))
 		if err != nil || seedID <= 0 || seq != 1 {
 			t.Fatalf("seed form event: id=%d seq=%d err=%v", seedID, seq, err)
 		}
 		lateEv := gateInEvent(env.facilitySouthID, "empty", time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC))
-		_, _, err = env.appendEvent(cid, actor, env.dispatcherID, "form", "form:2", "", lateEv)
+		_, _, err = env.appendEvent(cid, actor, env.dispatcherID, "form", "form:2", "form-late-row", lateEv)
 		if !errors.Is(err, ErrConflict) {
-			t.Fatalf("late empty external event error = %v, want ErrConflict", err)
+			t.Fatalf("late form event error = %v, want ErrConflict", err)
 		}
 		var ce ConflictError
 		if !errors.As(err, &ce) || ce.ReviewID <= 0 || ce.ExistingEventID != seedID || ce.Reason != "late_or_ambiguous_fact" {
-			t.Fatalf("late empty external conflict = %+v", ce)
+			t.Fatalf("late form conflict = %+v", ce)
 		}
 		if n := env.count(`SELECT count(*) FROM container_events WHERE container_id = $1`, cid); n != 1 {
-			t.Fatalf("events after late empty external = %d, want 1", n)
+			t.Fatalf("events after late form event = %d, want 1", n)
 		}
 		reviewID, reviewExternal, candidateBytes := env.pendingReview(cid)
-		if reviewID != ce.ReviewID || !strings.HasPrefix(reviewExternal, "late:") || len(reviewExternal) <= len("late:") {
-			t.Fatalf("late empty external review id=%d external=%q, want id=%d late:<hash>", reviewID, reviewExternal, ce.ReviewID)
+		if reviewID != ce.ReviewID || reviewExternal != "form-late-row" {
+			t.Fatalf("late form review id=%d external=%q, want id=%d external=form-late-row", reviewID, reviewExternal, ce.ReviewID)
 		}
 		var candidate map[string]any
 		if err := json.Unmarshal(candidateBytes, &candidate); err != nil {
-			t.Fatalf("late empty candidate_payload: %v", err)
+			t.Fatalf("late form candidate_payload: %v", err)
 		}
-		if candidate["external_id"] != "" || candidate["pending_reason"] != "late_or_ambiguous_fact" {
-			t.Fatalf("late empty candidate fields = %v", candidate)
+		if candidate["external_id"] != "form-late-row" || candidate["pending_reason"] != "late_or_ambiguous_fact" {
+			t.Fatalf("late form candidate fields = %v", candidate)
 		}
-		_, _, repeatErr := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:2", "", lateEv)
+		_, _, repeatErr := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:2", "form-late-row", lateEv)
 		if !errors.Is(repeatErr, ErrConflict) {
-			t.Fatalf("repeat late empty external error = %v, want ErrConflict", repeatErr)
+			t.Fatalf("repeat late form event error = %v, want ErrConflict", repeatErr)
 		}
 		var repeatCE ConflictError
 		if !errors.As(repeatErr, &repeatCE) || repeatCE.ReviewID != reviewID {
-			t.Fatalf("repeat late empty conflict review = %d, want %d", repeatCE.ReviewID, reviewID)
+			t.Fatalf("repeat late form conflict review = %d, want %d", repeatCE.ReviewID, reviewID)
 		}
 		if n := env.count(`SELECT count(*) FROM event_reviews WHERE container_id = $1`, cid); n != 1 {
-			t.Fatalf("reviews after repeat late empty = %d, want 1", n)
+			t.Fatalf("reviews after repeat late form = %d, want 1", n)
 		}
 	})
 }
@@ -1786,6 +1907,12 @@ func TestValidationNegatives(t *testing.T) {
 		}, false},
 		{"whitespace external id", "import", "   ", nil, false},
 		{"empty import external id", "import", "", nil, false},
+		{"tab import external id", "import", "\t", nil, false},
+		{"empty form external id", "form", "", nil, false},
+		{"whitespace form external id", "form", "   ", nil, false},
+		{"tab newline form external id", "form", "\t\n", nil, false},
+		{"empty inventory external id", "inventory", "", nil, false},
+		{"whitespace inventory external id", "inventory", " \t ", nil, false},
 		{"invalid reducer transition", "form", "v-1", func(_ *testEnv, ev *domain.Event) {
 			ev.Type = domain.EventSurveyCompleted
 			ev.Payload = mustJSON(domain.SurveyCompletedPayload{SurveyID: 1, Verdict: "wear"})
@@ -1962,7 +2089,7 @@ func TestAvailabilityReasonDeterministicAndRebuilt(t *testing.T) {
 	ctx := context.Background()
 	cid := env.createContainer("CSQU3054383")
 	actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
-	if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:1", "", gateInEvent(env.facilityNorthID, "full", time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))); err != nil || seq != 1 {
+	if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:1", "form:1", gateInEvent(env.facilityNorthID, "full", time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))); err != nil || seq != 1 {
 		t.Fatalf("seed gate in: seq=%d err=%v", seq, err)
 	}
 	snap, ok := env.projection(cid)
@@ -1985,7 +2112,7 @@ func TestAvailabilityReasonDeterministicAndRebuilt(t *testing.T) {
 		Reason:   "inventory",
 		Payload:  mustJSON(inv),
 	}
-	eventID, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:2", "", invEv)
+	eventID, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:2", "form:2", invEv)
 	if err != nil || eventID <= 0 || seq != 2 {
 		t.Fatalf("append inventory confirmed: id=%d seq=%d err=%v", eventID, seq, err)
 	}
@@ -2301,7 +2428,7 @@ func TestRepairDispatchAllowsOwnNewRepairJobAndRejectsOtherActiveRepair(t *testi
 		ctx := context.Background()
 		cid := env.createContainer("CSQU3054383")
 		actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
-		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:inv", "", inventoryConfirmedEvent(env.facilityNorthID, "empty", "damaged", time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))); err != nil || seq != 1 {
+		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:inv", "form:inv", inventoryConfirmedEvent(env.facilityNorthID, "empty", "damaged", time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))); err != nil || seq != 1 {
 			t.Fatalf("seed damaged inventory: seq=%d err=%v", seq, err)
 		}
 		var repairID, dispatchEventID int64
@@ -2318,7 +2445,7 @@ func TestRepairDispatchAllowsOwnNewRepairJobAndRejectsOtherActiveRepair(t *testi
 			}
 			dispatchEv.Payload = mustJSON(domain.RepairDispatchedPayload{RepairJobID: repairID, ContractorFacilityID: env.contractorID})
 			var err error
-			dispatchEventID, _, err = env.store.AppendEvent(ctx, tx, locked.ID, env.dispatcherID, "form", "form:repair", "", dispatchEv)
+			dispatchEventID, _, err = env.store.AppendEvent(ctx, tx, locked.ID, env.dispatcherID, "form", "form:repair", "form:repair", dispatchEv)
 			return err
 		})
 		if err != nil {
@@ -2344,7 +2471,7 @@ func TestRepairDispatchAllowsOwnNewRepairJobAndRejectsOtherActiveRepair(t *testi
 		ctx := context.Background()
 		cid := env.createContainer("CSQU3054383")
 		actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
-		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:inv", "", inventoryConfirmedEvent(env.facilityNorthID, "empty", "damaged", time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))); err != nil || seq != 1 {
+		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:inv", "form:inv", inventoryConfirmedEvent(env.facilityNorthID, "empty", "damaged", time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))); err != nil || seq != 1 {
 			t.Fatalf("seed damaged inventory: seq=%d err=%v", seq, err)
 		}
 		before, beforeOK := env.projection(cid)
@@ -2363,7 +2490,7 @@ func TestRepairDispatchAllowsOwnNewRepairJobAndRejectsOtherActiveRepair(t *testi
 				Reason:   "repair dispatch",
 				Payload:  mustJSON(domain.RepairDispatchedPayload{RepairJobID: ownRepairID + 1000, ContractorFacilityID: env.contractorID}),
 			}
-			_, _, appendErr := env.store.AppendEvent(ctx, tx, locked.ID, env.dispatcherID, "form", "form:repair", "", dispatchEv)
+			_, _, appendErr := env.store.AppendEvent(ctx, tx, locked.ID, env.dispatcherID, "form", "form:repair", "form:repair", dispatchEv)
 			return appendErr
 		})
 		if !errors.Is(err, ErrInvalid) {
@@ -2392,11 +2519,11 @@ func TestAppendAvailabilityReasonUsesFlagsAndPendingReview(t *testing.T) {
 		env := newTestEnv(t)
 		cid := env.createContainer("CSQU3054383")
 		actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
-		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:inv", "", inventoryConfirmedEvent(env.facilityNorthID, "full", "ok", time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))); err != nil || seq != 1 {
+		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:inv", "form:inv", inventoryConfirmedEvent(env.facilityNorthID, "full", "ok", time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))); err != nil || seq != 1 {
 			t.Fatalf("seed inventory: seq=%d err=%v", seq, err)
 		}
 		env.exec(`INSERT INTO leases (container_id, lessee, issued_on, daily_rate_minor, free_days, day_rule, vat_mode, vat_rate_bps, rounding_mode, timezone, terms_version) VALUES ($1, 'Test Lessee', '2026-12-01', 120000, 0, 'return_day_free', 'vat_on_top', 2200, 'total', 'Europe/Kaliningrad', 'v1')`, cid)
-		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:gate", "", gateInEvent(env.facilitySouthID, "empty", time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC))); err != nil || seq != 2 {
+		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:gate", "form:gate", gateInEvent(env.facilitySouthID, "empty", time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC))); err != nil || seq != 2 {
 			t.Fatalf("append gate in during lease: seq=%d err=%v", seq, err)
 		}
 		snap, ok := env.projection(cid)
@@ -2408,11 +2535,11 @@ func TestAppendAvailabilityReasonUsesFlagsAndPendingReview(t *testing.T) {
 		env := newTestEnv(t)
 		cid := env.createContainer("CSQU3054383")
 		actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
-		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:inv", "", inventoryConfirmedEvent(env.facilityNorthID, "full", "ok", time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))); err != nil || seq != 1 {
+		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:inv", "form:inv", inventoryConfirmedEvent(env.facilityNorthID, "full", "ok", time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))); err != nil || seq != 1 {
 			t.Fatalf("seed inventory: seq=%d err=%v", seq, err)
 		}
 		env.exec(`INSERT INTO repair_jobs (container_id, contractor_facility_id, dispatched_by) VALUES ($1, $2, $3)`, cid, env.contractorID, env.dispatcherID)
-		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:gate", "", gateInEvent(env.facilitySouthID, "empty", time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC))); err != nil || seq != 2 {
+		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:gate", "form:gate", gateInEvent(env.facilitySouthID, "empty", time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC))); err != nil || seq != 2 {
 			t.Fatalf("append gate in with active repair: seq=%d err=%v", seq, err)
 		}
 		snap, ok := env.projection(cid)
@@ -2435,7 +2562,7 @@ func TestAppendAvailabilityReasonUsesFlagsAndPendingReview(t *testing.T) {
 		if !errors.Is(err, ErrConflict) {
 			t.Fatalf("conflict append error = %v, want ErrConflict", err)
 		}
-		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:gate", "", gateInEvent(env.facilitySouthID, "empty", fact.Add(2*time.Hour))); err != nil || seq != 2 {
+		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:gate", "form:gate", gateInEvent(env.facilitySouthID, "empty", fact.Add(2*time.Hour))); err != nil || seq != 2 {
 			t.Fatalf("append while pending review exists: seq=%d err=%v", seq, err)
 		}
 		snap, ok := env.projection(cid)
@@ -2509,11 +2636,11 @@ func TestRebuildAndCompareAvailabilityFlagsPendingReviewRepairAndRestore(t *test
 		cid := env.createContainer("CSQU3054383")
 		actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
 		fact := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
-		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:inv", "", inventoryConfirmedEvent(env.facilityNorthID, "full", "ok", fact)); err != nil || seq != 1 {
+		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:inv", "form:inv", inventoryConfirmedEvent(env.facilityNorthID, "full", "ok", fact)); err != nil || seq != 1 {
 			t.Fatalf("seed inventory: seq=%d err=%v", seq, err)
 		}
 		env.exec(`INSERT INTO leases (container_id, lessee, issued_on, daily_rate_minor, free_days, day_rule, vat_mode, vat_rate_bps, rounding_mode, timezone, terms_version) VALUES ($1, 'Test Lessee', '2026-12-01', 120000, 0, 'return_day_free', 'vat_on_top', 2200, 'total', 'Europe/Kaliningrad', 'v1')`, cid)
-		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:lease", "", domain.Event{Type: domain.EventLeaseIssued, Planned: domain.Actual, FactDate: fact.Add(time.Hour), Reason: "lease issued", Payload: mustJSON(domain.LeaseIssuedPayload{LeaseID: 1})}); err != nil || seq != 2 {
+		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:lease", "form:lease", domain.Event{Type: domain.EventLeaseIssued, Planned: domain.Actual, FactDate: fact.Add(time.Hour), Reason: "lease issued", Payload: mustJSON(domain.LeaseIssuedPayload{LeaseID: 1})}); err != nil || seq != 2 {
 			t.Fatalf("append lease issued: seq=%d err=%v", seq, err)
 		}
 		before, ok := env.projection(cid)
@@ -2548,7 +2675,7 @@ func TestRebuildAndCompareAvailabilityFlagsPendingReviewRepairAndRestore(t *test
 		cid := env.createContainer("CSQU3054383")
 		actor := Actor{ID: env.dispatcherID, Role: "dispatcher"}
 		fact := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
-		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:inv", "", inventoryConfirmedEvent(env.facilityNorthID, "empty", "damaged", fact)); err != nil || seq != 1 {
+		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:inv", "form:inv", inventoryConfirmedEvent(env.facilityNorthID, "empty", "damaged", fact)); err != nil || seq != 1 {
 			t.Fatalf("seed damaged inventory: seq=%d err=%v", seq, err)
 		}
 		var repairID int64
@@ -2556,7 +2683,7 @@ func TestRebuildAndCompareAvailabilityFlagsPendingReviewRepairAndRestore(t *test
 			if err := tx.QueryRow(ctx, `INSERT INTO repair_jobs (container_id, contractor_facility_id, dispatched_by) VALUES ($1, $2, $3) RETURNING id`, locked.ID, env.contractorID, env.dispatcherID).Scan(&repairID); err != nil {
 				return err
 			}
-			_, _, appendErr := env.store.AppendEvent(ctx, tx, locked.ID, env.dispatcherID, "form", "form:repair", "", domain.Event{
+			_, _, appendErr := env.store.AppendEvent(ctx, tx, locked.ID, env.dispatcherID, "form", "form:repair", "form:repair", domain.Event{
 				Type:     domain.EventRepairDispatched,
 				Planned:  domain.Actual,
 				FactDate: fact.Add(time.Hour),
@@ -2568,7 +2695,7 @@ func TestRebuildAndCompareAvailabilityFlagsPendingReviewRepairAndRestore(t *test
 		if err != nil {
 			t.Fatalf("append repair dispatched: %v", err)
 		}
-		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:inv2", "", inventoryConfirmedEvent(env.facilityNorthID, "full", "ok", fact.Add(2*time.Hour))); err != nil || seq != 3 {
+		if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:inv2", "form:inv2", inventoryConfirmedEvent(env.facilityNorthID, "full", "ok", fact.Add(2*time.Hour))); err != nil || seq != 3 {
 			t.Fatalf("append inventory with active repair: seq=%d err=%v", seq, err)
 		}
 		before, ok := env.projection(cid)
@@ -3233,7 +3360,7 @@ func TestDecidedCandidateRepeatIsIdempotentDespiteStateChange(t *testing.T) {
 				t.Fatalf("review status = %q, want %q", rev.Status, tc.wantStatus)
 			}
 
-			if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:active-trip", "", domain.Event{
+			if _, seq, err := env.appendEvent(cid, actor, env.dispatcherID, "form", "form:active-trip", "form:active-trip", domain.Event{
 				Type:     domain.EventTripAssigned,
 				Planned:  domain.Actual,
 				FactDate: time.Now().UTC().Add(time.Hour),

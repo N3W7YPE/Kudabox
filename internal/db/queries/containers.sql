@@ -17,16 +17,6 @@ SELECT COALESCE(MAX(append_seq), 0) + 1 AS next_seq
 FROM container_events
 WHERE container_id = $1;
 
--- name: InsertEvent :one
-INSERT INTO container_events (
-    container_id, append_seq, event_type, planned_or_actual, fact_date,
-    date_only, recorded_at, author_id, source, source_ref, external_id,
-    reason, payload, payload_hash
-) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14
-)
-RETURNING id;
-
 -- name: InsertEventOnConflictDoNothing :one
 INSERT INTO container_events (
     container_id, append_seq, event_type, planned_or_actual, fact_date,

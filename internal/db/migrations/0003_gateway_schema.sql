@@ -3,11 +3,11 @@
 
 ALTER TABLE container_events
     ADD CONSTRAINT container_events_external_id_not_blank
-    CHECK (external_id = '' OR btrim(external_id) <> '');
+    CHECK (external_id ~ '[^[:space:]]');
 
 ALTER TABLE event_reviews
     ADD CONSTRAINT event_reviews_external_id_not_blank
-    CHECK (btrim(external_id) <> '');
+    CHECK (external_id ~ '[^[:space:]]');
 
 CREATE INDEX event_reviews_pending_container_idx
     ON event_reviews (container_id, created_at, id)
