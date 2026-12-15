@@ -80,9 +80,56 @@ jobs:
             test "$code" = "200"
           done
 
+          shopt -s nullglob
+          migration_files=(internal/db/migrations/*.sql)
+          shopt -u nullglob
+          if (( ${#migration_files[@]} == 0 )); then
+            echo "no migrations found in internal/db/migrations" >&2
+            exit 1
+          fi
+
+          versions=()
+          for migration in "${migration_files[@]}"; do
+            filename=${migration##*/}
+            if [[ ! $filename =~ ^([0-9]+)[_.] ]]; then
+              echo "unexpected migration filename: ${filename}" >&2
+              exit 1
+            fi
+            version=$((10#${BASH_REMATCH[1]}))
+            if (( version == 0 )); then
+              echo "invalid migration version 0: ${filename}" >&2
+              exit 1
+            fi
+            versions+=("$version")
+          done
+
+          # Insertion sort numerically without relying on locale-sensitive external sort.
+          for ((i = 1; i < ${#versions[@]}; i++)); do
+            current="${versions[$i]}"
+            j=$((i - 1))
+            while (( j >= 0 )); do
+              previous="${versions[$j]}"
+              if (( previous <= current )); then
+                break
+              fi
+              versions[j+1]="$previous"
+              j=$((j - 1))
+            done
+            versions[j+1]="$current"
+          done
+
+          expected_versions=""
+          for version in "${versions[@]}"; do
+            if [[ -n $expected_versions ]]; then
+              expected_versions+=","
+            fi
+            expected_versions+="${version}"
+          done
+          echo "expected goose versions: ${expected_versions}"
+
           goose_versions=$(docker compose --env-file .env.example exec -T postgres psql -X -v ON_ERROR_STOP=1 -U kudabox -d kudabox -Atc "SELECT string_agg(version_id::text, ',' ORDER BY version_id) FROM goose_db_version WHERE is_applied AND version_id <> 0;")
-          echo "goose versions: ${goose_versions}"
-          test "$goose_versions" = "1,2"
+          echo "goose versions: ${goose_versions} (expected: ${expected_versions})"
+          test "$goose_versions" = "$expected_versions"
 
           seed_counts=$(docker compose --env-file .env.example exec -T postgres psql -X -v ON_ERROR_STOP=1 -U kudabox -d kudabox -Atc "SELECT concat_ws(',', (SELECT count(*) FROM users), (SELECT count(*) FROM facilities), (SELECT count(*) FROM containers));")
           echo "seed counts (users,facilities,containers): ${seed_counts}"
