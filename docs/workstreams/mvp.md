@@ -16,8 +16,8 @@
 
 | Этап | Задача | Ответственный | Статус |
 |---|---|---|---|
-| 1 | T1a — схема и демоданные | Данил | TODO |
-| 1 | T1b — запуск приложения и PostgreSQL | Илья | BLOCKED |
+| 1 | T1a — схема и демоданные | Данил | PASS |
+| 1 | T1b — запуск приложения и PostgreSQL | Илья | IN PROGRESS |
 | 1 | T14a — демофайлы, проверка парсерами по готовности T7 и T8 | Данил | TODO |
 | 1 | T14b — CI и проверка чистого запуска по готовности T1b | Илья | TODO |
 | 1 | T2 — проверка номеров ISO 6346 | Данил | TODO |
@@ -49,4 +49,4 @@
 
 ### T1b: контрольная точка
 
-Ветка `feat/t1b-service-bootstrap`, базовый SHA `d477d40`; проверяющий — Данил. После ревью `/readyz` проверяет весь набор применённых миграций, образ собирается из необходимых исходников, `.env.example` использует адрес PostgreSQL внутри Compose, а URL live-режима требует HTTPS. На одноразовом PostgreSQL с синтетическими миграциями прошли `go test -count=1 ./...`, `go vet ./...`, `go build ./...` и `docker compose --env-file .env.example config --quiet`. Чистый запуск Compose с миграциями T1a и проверка HTTP 200 на `/healthz` и `/readyz` — `NOT RUN`: нужны два SQL-файла T1a. Ветка передаётся на предварительное ревью; после подключения T1a повторить проверки и зафиксировать результат перед слиянием.
+Ветка `feat/t1b-service-bootstrap` (T1b поверх `main` с T1a `e9e1ab49`), проверяющий — Данил. После ревью `/readyz` проверяет весь набор применённых миграций, образ собирается из необходимых исходников, `.env.example` использует адрес PostgreSQL внутри Compose, а URL live-режима требует HTTPS. На ветке после подключения T1a прошли `go build ./...`, `go vet ./...`, `go test -count=1 ./internal/config ./internal/web`, `gofmt` и `docker compose --env-file .env.example config --quiet`. `go test -count=1 ./...` с testcontainers и чистый запуск Compose с миграциями T1a, `curl -fsS http://localhost:8080/healthz` и `/readyz` — проверяются отдельно на одноразовой PostgreSQL 16; результат зафиксировать до слияния. Ветка передаётся на ревью Данилу.
