@@ -14,17 +14,23 @@ const (
 	BucketUnavailable Bucket = "unavailable"
 )
 
-// Classify возвращает корзину контейнера по состоянию, флагам, признаку ревью
-// и принадлежности текущей площадки оператору.
+// Classify возвращает корзину контейнера по состоянию, флагам, признаку
+// неразрешённого pending-ревью и принадлежности текущей площадки оператору.
 //
 // Приоритет корзин: on_review > in_repair > in_use > idle > unavailable.
-// on_review - pending/rejected-ревью, конфликт осей, противоречивые или
-// невалидные значения осей (например, at_facility без facility_id, активный
-// рейс без trip_number или недопустимый enum). Неизвестное, но согласованное и
-// неполное состояние (unknown location/load/condition) не является конфликтом:
-// оно проходит по приоритету и при отсутствии in_repair/in_use становится
-// unavailable. onOperatorSite определяет только доступность корзины idle и
-// должен вычисляться по тому же снапшоту facilities, что и состояние, в T9/T12.
+// on_review - только неразрешённые состояния: hasPendingReview (pending-ревью)
+// или конфликт осей, противоречивые или невалидные значения осей (например,
+// at_facility без facility_id, активный рейс без trip_number или недопустимый
+// enum). Accepted/rejected-ревью уже решены, не передаются как
+// hasPendingReview и не удерживают контейнер в on_review. Неизвестное, но
+// согласованное и неполное состояние (unknown location/load/condition) не
+// является конфликтом: оно проходит по приоритету и при отсутствии
+// in_repair/in_use становится unavailable. idle требует известной гружёности
+// (full/empty), tech ok, location at_facility с положительным facility_id,
+// trip none, отсутствия активных аренды/ремонта/ожидания осмотра и
+// onOperatorSite=true. onOperatorSite определяет только доступность корзины
+// idle и должен вычисляться по тому же снапшоту facilities, что и состояние,
+// в T9/T12.
 func Classify(state AxisState, flags Flags, hasPendingReview, onOperatorSite bool) Bucket {
 	location := effectiveLocationMode(state.LocationMode)
 	load := effectiveLoadStatus(state.LoadStatus)
@@ -45,6 +51,7 @@ func Classify(state AxisState, flags Flags, hasPendingReview, onOperatorSite boo
 		location == locationAtFacility &&
 		state.FacilityID != nil &&
 		*state.FacilityID > 0 &&
+		(load == loadFull || load == loadEmpty) &&
 		trip == tripNone &&
 		!flags.HasActiveLease &&
 		!flags.HasActiveRepair &&

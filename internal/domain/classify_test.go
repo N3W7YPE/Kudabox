@@ -481,3 +481,159 @@ func TestClassifyUnknownAxesUnifiedRule(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifyOperatorSiteKnownLoadAndPriorities(t *testing.T) {
+	tests := []struct {
+		name           string
+		state          AxisState
+		flags          Flags
+		pending        bool
+		onOperatorSite bool
+		want           Bucket
+	}{
+		{
+			name:           "operator site full load is idle",
+			state:          fleetIdleState(),
+			onOperatorSite: true,
+			want:           BucketIdle,
+		},
+		{
+			name:           "operator site empty load is idle",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "empty", "none", "", "ok"),
+			onOperatorSite: true,
+			want:           BucketIdle,
+		},
+		{
+			name:           "operator site unknown load is unavailable",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "unknown", "none", "", "ok"),
+			onOperatorSite: true,
+			want:           BucketUnavailable,
+		},
+		{
+			name:           "operator site empty load defaults to unknown and is unavailable",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "", "none", "", "ok"),
+			onOperatorSite: true,
+			want:           BucketUnavailable,
+		},
+		{
+			name:           "operator site unknown location is unavailable",
+			state:          clsState("unknown", nil, int64Ptr(1), "full", "none", "", "ok"),
+			onOperatorSite: true,
+			want:           BucketUnavailable,
+		},
+		{
+			name:           "operator site empty location defaults to unknown and is unavailable",
+			state:          clsState("", nil, int64Ptr(1), "full", "none", "", "ok"),
+			onOperatorSite: true,
+			want:           BucketUnavailable,
+		},
+		{
+			name:           "operator site unknown tech is unavailable",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "unknown"),
+			onOperatorSite: true,
+			want:           BucketUnavailable,
+		},
+		{
+			name:           "operator site empty tech defaults to unknown and is unavailable",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", ""),
+			onOperatorSite: true,
+			want:           BucketUnavailable,
+		},
+		{
+			name:           "operator site awaiting survey is unavailable",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "none", "", "awaiting_survey"),
+			onOperatorSite: true,
+			want:           BucketUnavailable,
+		},
+		{
+			name:           "operator site awaiting survey flag is unavailable",
+			state:          fleetIdleState(),
+			flags:          Flags{AwaitingSurvey: true},
+			onOperatorSite: true,
+			want:           BucketUnavailable,
+		},
+		{
+			name:           "on_review beats in_repair and in_use on operator site",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "active", "T-1", "in_repair"),
+			flags:          Flags{HasActiveRepair: true, HasActiveLease: true},
+			pending:        true,
+			onOperatorSite: true,
+			want:           BucketOnReview,
+		},
+		{
+			name:           "on_review beats idle by conflict on operator site",
+			state:          clsState("at_facility", nil, int64Ptr(1), "full", "none", "", "ok"),
+			onOperatorSite: true,
+			want:           BucketOnReview,
+		},
+		{
+			name:           "in_repair beats in_use and idle on operator site",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "active", "T-1", "in_repair"),
+			flags:          Flags{HasActiveLease: true},
+			onOperatorSite: true,
+			want:           BucketInRepair,
+		},
+		{
+			name:           "in_repair flag beats idle on operator site",
+			state:          fleetIdleState(),
+			flags:          Flags{HasActiveRepair: true},
+			onOperatorSite: true,
+			want:           BucketInRepair,
+		},
+		{
+			name:           "in_use beats idle by active lease on operator site",
+			state:          fleetIdleState(),
+			flags:          Flags{HasActiveLease: true},
+			onOperatorSite: true,
+			want:           BucketInUse,
+		},
+		{
+			name:           "in_use beats idle by active trip on operator site",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "full", "active", "T-1", "ok"),
+			onOperatorSite: true,
+			want:           BucketInUse,
+		},
+		{
+			name:           "in_use beats idle by transit on operator site",
+			state:          clsState("in_transit", nil, int64Ptr(1), "full", "none", "", "ok"),
+			onOperatorSite: true,
+			want:           BucketInUse,
+		},
+		{
+			name:           "in_use beats unavailable unknown load on operator site",
+			state:          clsState("at_facility", int64Ptr(1), int64Ptr(1), "unknown", "none", "", "ok"),
+			flags:          Flags{HasActiveLease: true},
+			onOperatorSite: true,
+			want:           BucketInUse,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Classify(tc.state, tc.flags, tc.pending, tc.onOperatorSite)
+			if got != tc.want {
+				t.Errorf("Classify(%+v, %+v, %v, %v) = %q, want %q", tc.state, tc.flags, tc.pending, tc.onOperatorSite, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifyResolvedReviewsDoNotHoldOnReview(t *testing.T) {
+	// Classify has no accepted/rejected status input: only an unresolved
+	// pending review is passed as hasPendingReview. Resolved reviews therefore
+	// must not add on_review when hasPendingReview is false.
+	for _, tc := range []struct {
+		name string
+	}{
+		{name: "accepted review resolved"},
+		{name: "rejected review resolved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Classify(fleetIdleState(), Flags{}, false, true); got != BucketIdle {
+				t.Errorf("resolved review on operator site = %q, want %q", got, BucketIdle)
+			}
+			if got := Classify(fleetIdleState(), Flags{}, false, false); got != BucketUnavailable {
+				t.Errorf("resolved review on contractor site = %q, want %q", got, BucketUnavailable)
+			}
+		})
+	}
+}
