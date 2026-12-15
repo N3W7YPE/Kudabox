@@ -80,6 +80,9 @@ AS $$
 DECLARE
     new_range daterange;
 BEGIN
+    IF NEW.returned_on IS NOT NULL AND NEW.returned_on < NEW.issued_on THEN
+        RETURN NEW;
+    END IF;
     new_range := daterange(
         NEW.issued_on,
         CASE

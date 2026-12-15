@@ -35,10 +35,15 @@ var (
 )
 
 // ConflictError описывает спорное событие, сохранённое в event_reviews.
+// ReviewStatus содержит текущий статус найденной записи: "pending" для
+// нового или уже ожидающего ревью либо "accepted"/"rejected" для повторного
+// кандидата с той же идентичностью после принятого решения. В последнем
+// случае новая запись не создаётся, а ошибка ссылается на существующее решение.
 type ConflictError struct {
 	ReviewID        int64
 	ExistingEventID int64
 	Reason          string
+	ReviewStatus    string
 }
 
 // Error возвращает описание конфликта.

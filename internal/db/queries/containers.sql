@@ -50,16 +50,29 @@ INSERT INTO event_reviews (
 ON CONFLICT DO NOTHING
 RETURNING id;
 
--- name: FindPendingEventReview :one
-SELECT id
+-- name: FindEventReviewByCandidate :one
+SELECT id, status
 FROM event_reviews
 WHERE container_id = $1
   AND source = $2
   AND external_id = $3
-  AND status = 'pending'
   AND candidate_payload->>'payload_hash' = $4
 ORDER BY id
 LIMIT 1;
+
+-- name: HasPendingEventReview :one
+SELECT EXISTS (
+    SELECT 1 FROM event_reviews
+    WHERE container_id = $1
+      AND status = 'pending'
+      AND id <> $2
+) AS has_pending_review;
+
+-- name: MarkContainerNeedsReview :exec
+UPDATE container_state
+SET availability_reason = $2
+WHERE container_id = $1
+  AND availability_reason <> $2;
 
 -- name: GetConfirmingEventFact :one
 SELECT fact_date, date_only
@@ -80,7 +93,9 @@ SELECT
     ) AS has_active_lease,
     EXISTS (
         SELECT 1 FROM repair_jobs
-        WHERE container_id = $1 AND completed_at IS NULL
+        WHERE container_id = $1
+          AND completed_at IS NULL
+          AND id <> $2
     ) AS has_active_repair;
 
 -- name: GetContainerProjection :one
