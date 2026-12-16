@@ -1,0 +1,115 @@
+{{define "content"}}
+<article class="summary-page" data-summary-role="{{.RoleLabel}}">
+  <header class="page-header">
+    <div>
+      <p class="breadcrumb">
+        <a href="/containers">← Парк контейнеров</a>
+        {{if .CanReadAccrual}} · <a href="/accruals">Начисления</a>{{end}}
+      </p>
+      <h1>Сводка по парку</h1>
+      <p class="muted">Роль: {{.RoleLabel}}</p>
+      <p class="muted">
+        Состояние парка на <time datetime="{{.SnapshotAtISO}}">{{.SnapshotAtDisplay}}</time>
+      </p>
+    </div>
+    <nav class="top-nav" aria-label="Навигация">
+      <a href="/containers">Парк контейнеров</a>
+      {{if .CanReadAccrual}}<a href="/accruals">Начисления</a>{{end}}
+      <a href="/summary" aria-current="page">Сводка</a>
+    </nav>
+  </header>
+
+  <section class="summary-buckets" aria-labelledby="summary-buckets-heading">
+    <h2 id="summary-buckets-heading">Распределение парка</h2>
+    <p class="result-count">
+      Всего контейнеров: <strong data-fleet-total="{{.FleetTotal}}">{{.FleetTotal}}</strong>
+      · Сумма корзин: <strong data-bucket-sum="{{.BucketSum}}">{{.BucketSum}}</strong>
+    </p>
+    <ul class="summary-tile-list">
+      {{range .Buckets}}
+      <li>
+        <a class="summary-tile" href="{{.Href}}" data-summary-bucket="{{.Key}}" data-count="{{.Count}}">
+          <span class="summary-tile-label">{{.Label}}</span>
+          <strong class="summary-tile-count">{{.Count}}</strong>
+        </a>
+        <p class="hint">{{.Description}}</p>
+      </li>
+      {{end}}
+    </ul>
+  </section>
+
+  {{if .Expense.Visible}}
+  <section class="summary-expenses" aria-labelledby="summary-expenses-heading">
+    <h2 id="summary-expenses-heading">Расходы на ремонт</h2>
+    <p class="hint">
+      Учитывается только подтверждённая бухгалтером доля компании по завершённым ремонтам
+      в полуинтервале [начало, конец) по часовому поясу {{.Expense.Timezone}}.
+      Ремонт с неизвестной долей показан как ожидающий подтверждения и не увеличивает сумму.
+    </p>
+    <form class="filters" method="get" action="/summary" role="search" aria-label="Период расходов на ремонт">
+      <div class="field">
+        <label for="summary_from">Период с</label>
+        <input id="summary_from" name="from" type="date" value="{{.Expense.From}}">
+      </div>
+      <div class="field">
+        <label for="summary_to">по (не включая)</label>
+        <input id="summary_to" name="to" type="date" value="{{.Expense.To}}">
+      </div>
+      <div class="filter-actions">
+        <button type="submit" class="primary">Показать</button>
+      </div>
+    </form>
+
+    <div class="summary-expense-total">
+      <p>
+        Подтверждённая доля компании за период:
+        <strong><data data-repair-expense-total="{{.Expense.ConfirmedMinor}}" value="{{.Expense.ConfirmedMinor}}">{{.Expense.ConfirmedText}}</data></strong>
+      </p>
+      <p class="hint">
+        Подтверждённых ремонтов: <span data-confirmed-repair-count="{{.Expense.ConfirmedCount}}">{{.Expense.ConfirmedCount}}</span>
+        · Ожидают подтверждения доли: <span data-pending-repair-count="{{.Expense.PendingCount}}">{{.Expense.PendingCount}}</span>
+      </p>
+    </div>
+
+    {{if .Expense.Rows}}
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Ремонты за период">
+      <table class="data-table summary-repair-table">
+        <thead>
+          <tr>
+            <th scope="col">Завершён</th>
+            <th scope="col">Контейнер</th>
+            <th scope="col">Подрядчик</th>
+            <th scope="col">Результат</th>
+            <th scope="col">Плательщик</th>
+            <th scope="col">Стоимость ремонта</th>
+            <th scope="col">Доля компании</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Expense.Rows}}
+          <tr data-repair-id="{{.ID}}" data-repair-pending="{{if .Pending}}true{{else}}false{{end}}">
+            <td><time datetime="{{.CompletedISO}}">{{.CompletedDisplay}}</time></td>
+            <td><a href="/containers/{{.ContainerNumber}}#repair-{{.ID}}">{{.ContainerNumber}}</a></td>
+            <td>{{.ContractorName}}</td>
+            <td>{{.ResultLabel}}</td>
+            <td>{{.Payer}}</td>
+            <td>{{.CostText}}</td>
+            <td>
+              {{if .Pending}}
+              <span data-repair-share-pending="true">Ожидает подтверждения</span>
+              {{else}}
+              <data value="{{.CompanyShareMinor}}">{{.CompanyShareText}}</data>
+              {{end}}
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <p class="empty-state">За выбранный период завершённых ремонтов нет.</p>
+    {{end}}
+  </section>
+  {{end}}
+</article>
+{{end}}

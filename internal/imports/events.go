@@ -1168,6 +1168,10 @@ func operationalReviewCandidateType(eventType string) bool {
 }
 
 func rejectableReviewCandidateType(eventType string) bool {
+	switch domain.EventType(eventType) {
+	case domain.EventRepairDispatched, domain.EventRepairCompleted:
+		return true
+	}
 	return operationalReviewCandidateType(eventType) || domain.EventType(eventType) == domain.EventLeaseReturned
 }
 

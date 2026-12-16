@@ -176,6 +176,8 @@ type containerListPage struct {
 	Role                 string
 	RoleLabel            string
 	CanReadAccrual       bool
+	SnapshotAtDisplay    string
+	SnapshotAtISO        string
 	Filter               listFilterState
 	FilterFacilityOption int64
 	Facilities           []facilityOption
@@ -260,14 +262,6 @@ type financeView struct {
 	AccrualTotalText     string
 	AccrualIssueEventID  int64
 	AccrualReturnEventID int64
-	HasRepair            bool
-	RepairCostKnown      bool
-	RepairCostMinor      int64
-	RepairCostText       string
-	RepairShareConfirmed bool
-	RepairShareMinor     int64
-	RepairShareText      string
-	RepairPayer          string
 }
 
 type gateInFormState struct {
@@ -361,15 +355,60 @@ type leaseReturnFormState struct {
 	LoadStatus string
 }
 
+type repairDispatchFormState struct {
+	Submitted            bool
+	ContractorFacilityID int64
+	DispatchedAt         string
+}
+
+type repairCompleteFormState struct {
+	Submitted         bool
+	ResultCondition   string
+	CompletedAt       string
+	CostMinor         string
+	Payer             string
+	CompanyShareMinor string
+}
+
+type repairConfirmShareFormState struct {
+	Submitted         bool
+	JobID             int64
+	Payer             string
+	CompanyShareMinor string
+}
+
+type repairJobView struct {
+	ID                 int64
+	ContractorName     string
+	DispatchedDisplay  string
+	DispatchedISO      string
+	Completed          bool
+	CompletedDisplay   string
+	CompletedISO       string
+	ResultCondition    string
+	ResultLabel        string
+	CostKnown          bool
+	CostMinor          int64
+	CostText           string
+	Payer              string
+	ShareConfirmed     bool
+	ShareMinor         int64
+	ShareText          string
+	ProposedShareValue string
+}
+
 type cardFormSubmission struct {
-	GateIn       gateInFormState
-	GateOut      gateOutFormState
-	TripAssigned tripAssignedFormState
-	TripReleased tripReleasedFormState
-	Inventory    inventoryFormState
-	Correction   correctionFormState
-	LeaseIssue   leaseIssueFormState
-	LeaseReturn  leaseReturnFormState
+	GateIn         gateInFormState
+	GateOut        gateOutFormState
+	TripAssigned   tripAssignedFormState
+	TripReleased   tripReleasedFormState
+	Inventory      inventoryFormState
+	Correction     correctionFormState
+	LeaseIssue     leaseIssueFormState
+	LeaseReturn    leaseReturnFormState
+	RepairDispatch repairDispatchFormState
+	RepairComplete repairCompleteFormState
+	RepairConfirm  repairConfirmShareFormState
 }
 
 type containerCardPage struct {
@@ -399,7 +438,13 @@ type containerCardPage struct {
 	CanViewPhoto          bool
 	CanReadAccrual        bool
 	CanReviewConflict     bool
+	CanDispatchRepair     bool
+	CanCompleteRepair     bool
+	CanConfirmShare       bool
 	ActiveLease           *activeLeaseView
+	ActiveRepair          *repairJobView
+	RepairJobs            []repairJobView
+	ContractorFacilities  []facilityOption
 	PendingReviews        []pendingReviewView
 	SurveyPhotos          []surveyPhotoView
 	CSRFToken             string
@@ -413,6 +458,9 @@ type containerCardPage struct {
 	CorrectionForm        correctionFormState
 	LeaseIssueForm        leaseIssueFormState
 	LeaseReturnForm       leaseReturnFormState
+	RepairDispatchForm    repairDispatchFormState
+	RepairCompleteForm    repairCompleteFormState
+	RepairConfirmForm     repairConfirmShareFormState
 	GateInError           string
 	FormErrors            map[string]string
 	Finance               financeView
@@ -445,11 +493,21 @@ func queryFacilities(ctx context.Context, q interface {
 }
 
 func (h *containerHandlers) loadFleetSnapshot(ctx context.Context) ([]fleetSnapshotRow, []facilityOption, error) {
+	snapshot, facilities, _, err := h.loadFleetSnapshotWithTime(ctx)
+	return snapshot, facilities, err
+}
+
+func (h *containerHandlers) loadFleetSnapshotWithTime(ctx context.Context) ([]fleetSnapshotRow, []facilityOption, time.Time, error) {
 	tx, err := h.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
-		return nil, nil, fmt.Errorf("begin fleet snapshot: %w", err)
+		return nil, nil, time.Time{}, fmt.Errorf("begin fleet snapshot: %w", err)
 	}
 	defer tx.Rollback(context.Background())
+
+	var snapshotAt time.Time
+	if err := tx.QueryRow(ctx, `SELECT now()`).Scan(&snapshotAt); err != nil {
+		return nil, nil, time.Time{}, fmt.Errorf("read fleet snapshot time: %w", err)
+	}
 
 	rows, err := tx.Query(ctx, `
 		SELECT c.id, c.container_number,
@@ -476,7 +534,7 @@ func (h *containerHandlers) loadFleetSnapshot(ctx context.Context) ([]fleetSnaps
 		LEFT JOIN container_availability ca ON ca.container_id = c.id
 		ORDER BY c.container_number ASC`)
 	if err != nil {
-		return nil, nil, fmt.Errorf("query fleet snapshot: %w", err)
+		return nil, nil, time.Time{}, fmt.Errorf("query fleet snapshot: %w", err)
 	}
 	var snapshot []fleetSnapshotRow
 	for rows.Next() {
@@ -490,24 +548,24 @@ func (h *containerHandlers) loadFleetSnapshot(ctx context.Context) ([]fleetSnaps
 			&r.HasPendingReview, &r.AvailabilityReason, &r.Version,
 		); err != nil {
 			rows.Close()
-			return nil, nil, fmt.Errorf("scan fleet snapshot: %w", err)
+			return nil, nil, time.Time{}, fmt.Errorf("scan fleet snapshot: %w", err)
 		}
 		snapshot = append(snapshot, r)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return nil, nil, fmt.Errorf("read fleet snapshot: %w", err)
+		return nil, nil, time.Time{}, fmt.Errorf("read fleet snapshot: %w", err)
 	}
 	rows.Close()
 
 	facilities, err := queryFacilities(ctx, tx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("query facilities: %w", err)
+		return nil, nil, time.Time{}, fmt.Errorf("query facilities: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, nil, fmt.Errorf("commit fleet snapshot: %w", err)
+		return nil, nil, time.Time{}, fmt.Errorf("commit fleet snapshot: %w", err)
 	}
-	return snapshot, facilities, nil
+	return snapshot, facilities, snapshotAt, nil
 }
 
 func effectiveAxisState(r fleetSnapshotRow) domain.AxisState {
@@ -574,11 +632,12 @@ func (h *containerHandlers) handleList(w http.ResponseWriter, r *http.Request) {
 		filter.FacilityID = id
 	}
 
-	snapshot, facilities, err := h.loadFleetSnapshot(r.Context())
+	snapshot, facilities, snapshotAt, err := h.loadFleetSnapshotWithTime(r.Context())
 	if err != nil {
 		WriteAuthError(w, fmt.Errorf("load fleet: %w", err))
 		return
 	}
+	snapshotDisplay, snapshotISO := formatTimestamp(snapshotAt)
 
 	var selectedFacilityID int64
 	if filter.FacilityRaw != "" {
@@ -639,6 +698,8 @@ func (h *containerHandlers) handleList(w http.ResponseWriter, r *http.Request) {
 		Role:                 role,
 		RoleLabel:            ruRole(role),
 		CanReadAccrual:       Can(role, ActionReadAccrual) && FieldVisible(role, FieldMoney),
+		SnapshotAtDisplay:    snapshotDisplay,
+		SnapshotAtISO:        snapshotISO,
 		Filter:               filter,
 		FilterFacilityOption: selectedFacilityID,
 		Facilities:           facilities,
@@ -897,6 +958,10 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 	if err != nil {
 		return containerCardPage{}, false, err
 	}
+	activeRepair, repairJobs, err := loadCardRepairJobs(ctx, tx, containerID, role)
+	if err != nil {
+		return containerCardPage{}, false, err
+	}
 	surveyReturnConfirmed := false
 	if techCondition == "awaiting_survey" && techEventID != nil {
 		if err := tx.QueryRow(ctx, `
@@ -965,6 +1030,18 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 			leaseReturnForm.LoadStatus = "empty"
 		}
 	}
+	repairDispatchForm := forms.RepairDispatch
+	repairCompleteForm := forms.RepairComplete
+	if !repairCompleteForm.Submitted && repairCompleteForm.ResultCondition == "" {
+		repairCompleteForm.ResultCondition = "ok"
+	}
+	repairConfirmForm := forms.RepairConfirm
+	var contractorFacilities []facilityOption
+	for _, facility := range facilities {
+		if facility.Type == "contractor" {
+			contractorFacilities = append(contractorFacilities, facility)
+		}
+	}
 
 	page := containerCardPage{
 		Title:              numberOut + " - Kudabox",
@@ -1027,7 +1104,13 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 		CanViewPhoto:          canViewPhoto,
 		CanReadAccrual:        Can(role, ActionReadAccrual) && FieldVisible(role, FieldMoney),
 		CanReviewConflict:     Can(role, ActionReviewOperationalConflict),
+		CanDispatchRepair:     Can(role, ActionDispatchRepair),
+		CanCompleteRepair:     Can(role, ActionCompleteRepair),
+		CanConfirmShare:       Can(role, ActionConfirmRepairShare) && FieldVisible(role, FieldCompanyShareMinor),
 		ActiveLease:           activeLease,
+		ActiveRepair:          activeRepair,
+		RepairJobs:            repairJobs,
+		ContractorFacilities:  contractorFacilities,
 		PendingReviews:        pendingReviews,
 		SurveyPhotos:          surveyPhotos,
 		CSRFToken:             csrfToken,
@@ -1041,6 +1124,9 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 		CorrectionForm:        correctionForm,
 		LeaseIssueForm:        leaseIssueForm,
 		LeaseReturnForm:       leaseReturnForm,
+		RepairDispatchForm:    repairDispatchForm,
+		RepairCompleteForm:    repairCompleteForm,
+		RepairConfirmForm:     repairConfirmForm,
 		FormErrors:            map[string]string{},
 		Finance:               finance,
 	}
@@ -1211,13 +1297,17 @@ func loadCardPendingReviews(ctx context.Context, tx pgx.Tx, containerID int64, c
 
 		isOperational := isOperationalReviewEventType(item.EventType)
 		isLeaseReturn := item.EventType == string(domain.EventLeaseReturned)
+		isRepairReview := item.EventType == string(domain.EventRepairDispatched) || item.EventType == string(domain.EventRepairCompleted)
 		isCrossContainer := existingContainerID > 0 && existingContainerID != containerID
-		item.CanReject = canReviewConflict && (isOperational || isLeaseReturn)
+		item.CanReject = canReviewConflict && (isOperational || isLeaseReturn || isRepairReview)
 
 		switch {
 		case isLeaseReturn:
 			item.RejectOnly = true
 			item.RejectOnlyNote = "Возврат из аренды (LEASE_RETURNED) на сверке можно только отклонить: принятие через операционную сверку недоступно, так как возврат закрывает аренду и создаёт начисление. Отклоните запись для снятия статуса «На сверке»; если возврат валиден, закройте аренду датой без конфликта с более поздними событиями либо передайте корректировку периода бухгалтеру."
+		case isRepairReview:
+			item.RejectOnly = true
+			item.RejectOnlyNote = "Запись ремонта (REPAIR_DISPATCHED или REPAIR_COMPLETED) на сверке можно только отклонить: принятие через операционную сверку недоступно. Отклоните запись для снятия статуса «На сверке», затем повторите действие с актуальной формой карточки."
 		case isCrossContainer:
 			item.RejectOnly = true
 			item.RejectOnlyNote = "Конфликт external_id между контейнерами можно только отклонить; принятие недоступно."
@@ -1335,36 +1425,96 @@ func loadCardFinance(ctx context.Context, tx pgx.Tx, containerID int64, role str
 		return f, fmt.Errorf("query card accrual: %w", err)
 	}
 
-	var (
-		costMinor    *int64
-		companyShare *int64
-		payer        string
-	)
-	err = tx.QueryRow(ctx, `
-		SELECT cost_minor, company_share_minor, COALESCE(payer, '')
-		FROM repair_jobs
-		WHERE container_id = $1 AND completed_at IS NOT NULL
-		ORDER BY completed_at DESC, id DESC
-		LIMIT 1`, containerID).Scan(&costMinor, &companyShare, &payer)
-	if err == nil {
-		f.HasRepair = true
-		if FieldVisible(role, FieldCostMinor) {
-			if costMinor != nil {
-				f.RepairCostKnown = true
-				f.RepairCostMinor = *costMinor
-				f.RepairCostText = formatMoneyMinor(*costMinor, "RUB")
-			}
-			f.RepairPayer = payer
-		}
-		if companyShare != nil && FieldVisible(role, FieldCompanyShareMinor) {
-			f.RepairShareConfirmed = true
-			f.RepairShareMinor = *companyShare
-			f.RepairShareText = formatMoneyMinor(*companyShare, "RUB")
-		}
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return f, fmt.Errorf("query card repair: %w", err)
-	}
 	return f, nil
+}
+
+func loadCardRepairJobs(ctx context.Context, tx pgx.Tx, containerID int64, role string) (*repairJobView, []repairJobView, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT rj.id, COALESCE(f.name_display, ''),
+		       rj.dispatched_at, rj.completed_at,
+		       rj.cost_minor, rj.payer, rj.company_share_minor,
+		       rj.result_condition, rj.share_confirmed_at
+		FROM repair_jobs rj
+		JOIN facilities f ON f.id = rj.contractor_facility_id
+		WHERE rj.container_id = $1
+		ORDER BY (rj.completed_at IS NULL) DESC, rj.id DESC`, containerID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("query card repair jobs: %w", err)
+	}
+	defer rows.Close()
+
+	canViewMoney := FieldVisible(role, FieldMoney)
+	var jobs []repairJobView
+	for rows.Next() {
+		var (
+			item             repairJobView
+			dispatchedAt     time.Time
+			completedAt      *time.Time
+			costMinor        *int64
+			payer            *string
+			companyShare     *int64
+			resultCondition  *string
+			shareConfirmedAt *time.Time
+		)
+		if err := rows.Scan(
+			&item.ID, &item.ContractorName,
+			&dispatchedAt, &completedAt,
+			&costMinor, &payer, &companyShare,
+			&resultCondition, &shareConfirmedAt,
+		); err != nil {
+			return nil, nil, fmt.Errorf("scan card repair job: %w", err)
+		}
+		item.DispatchedDisplay, item.DispatchedISO = formatTimestamp(dispatchedAt)
+		if completedAt != nil {
+			item.Completed = true
+			item.CompletedDisplay, item.CompletedISO = formatTimestamp(*completedAt)
+		}
+		if resultCondition != nil {
+			item.ResultCondition = *resultCondition
+			item.ResultLabel = ruRepairResult(*resultCondition)
+		}
+		if canViewMoney {
+			if costMinor != nil {
+				item.CostKnown = true
+				item.CostMinor = *costMinor
+				item.CostText = formatMoneyMinor(*costMinor, "RUB")
+			}
+			if payer != nil {
+				item.Payer = *payer
+			}
+			if companyShare != nil && FieldVisible(role, FieldCompanyShareMinor) {
+				item.ProposedShareValue = strconv.FormatInt(*companyShare, 10)
+				if shareConfirmedAt != nil {
+					item.ShareConfirmed = true
+					item.ShareMinor = *companyShare
+					item.ShareText = formatMoneyMinor(*companyShare, "RUB")
+				}
+			}
+		}
+		jobs = append(jobs, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate card repair jobs: %w", err)
+	}
+	var active *repairJobView
+	for i := range jobs {
+		if !jobs[i].Completed {
+			active = &jobs[i]
+			break
+		}
+	}
+	return active, jobs, nil
+}
+
+func ruRepairResult(code string) string {
+	switch code {
+	case "ok":
+		return "Исправен"
+	case "damaged":
+		return "Повреждён"
+	default:
+		return code
+	}
 }
 
 func axisEventID(id *int64) int64 {

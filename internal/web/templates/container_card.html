@@ -4,6 +4,7 @@
     <div>
       <p class="breadcrumb">
         <a href="/containers">← Парк контейнеров</a>
+        · <a href="/summary">Сводка</a>
         {{if .CanReadAccrual}} · <a href="/accruals?container={{.Number}}">Начисления по контейнеру</a>{{end}}
       </p>
       <h1>{{.Number}}</h1>
@@ -482,6 +483,127 @@
   </section>
   {{end}}
 
+  {{if .CanCompleteRepair}}
+  {{with index .FormErrors "repair-complete"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
+  {{end}}
+
+  {{if .CanDispatchRepair}}
+  <section class="repair-section event-form-section" aria-labelledby="repair-dispatch-heading">
+    <h2 id="repair-dispatch-heading">Передача в ремонт (REPAIR_DISPATCHED)</h2>
+    {{with index .FormErrors "repair-dispatch"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
+    {{if .ActiveRepair}}
+    <p class="hint">У контейнера уже есть активный ремонт №{{.ActiveRepair.ID}} (подрядчик: {{.ActiveRepair.ContractorName}}).</p>
+    {{else if ne .TechAxis.ValueCode "damaged"}}
+    <p class="hint">Передача в ремонт доступна только при подтверждённом техническом состоянии «Повреждён».</p>
+    {{end}}
+    <form method="post" action="/containers/{{.Number}}/repair/dispatch" class="event-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="operation_version" value="{{.Version}}">
+      <input type="hidden" name="form_token" value="{{.FormToken}}">
+      <div class="field">
+        <label for="repair_contractor_facility_id">Подрядчик</label>
+        <select id="repair_contractor_facility_id" name="contractor_facility_id" required>
+          <option value="">— выберите подрядчика —</option>
+          {{range .ContractorFacilities}}
+          <option value="{{.ID}}"{{if eq .ID $.RepairDispatchForm.ContractorFacilityID}} selected{{end}}>{{.NameDisplay}}</option>
+          {{end}}
+        </select>
+        <p class="hint">Передача в ремонт не меняет местонахождение контейнера; вывоз фиксируется отдельными прибытием и убытием.</p>
+      </div>
+      <div class="field">
+        <label for="repair_dispatched_at">Дата и время передачи</label>
+        <input id="repair_dispatched_at" name="dispatched_at" type="datetime-local" value="{{.RepairDispatchForm.DispatchedAt}}">
+        <p class="hint">Если пусто — будет записано текущее серверное время как время текущей команды. Явно указанное время проверяется на поздний или неоднозначный факт и при необходимости отправляется на сверку.</p>
+      </div>
+      <button type="submit" class="primary">Передать в ремонт</button>
+    </form>
+  </section>
+  {{end}}
+
+  {{if and .CanCompleteRepair .ActiveRepair}}
+  <section class="repair-section event-form-section" aria-labelledby="repair-complete-heading">
+    <h2 id="repair-complete-heading">Завершение ремонта (REPAIR_COMPLETED)</h2>
+    <p class="hint">Ремонт №{{.ActiveRepair.ID}} · Подрядчик: {{.ActiveRepair.ContractorName}} · Передан: <time datetime="{{.ActiveRepair.DispatchedISO}}">{{.ActiveRepair.DispatchedDisplay}}</time></p>
+    <form method="post" action="/repair/{{.ActiveRepair.ID}}/complete" class="event-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="operation_version" value="{{.Version}}">
+      <input type="hidden" name="form_token" value="{{.FormToken}}">
+      <div class="field">
+        <label for="repair_result_condition">Результат ремонта</label>
+        <select id="repair_result_condition" name="result_condition" required>
+          <option value="ok"{{if eq .RepairCompleteForm.ResultCondition "ok"}} selected{{end}}>Исправен</option>
+          <option value="damaged"{{if eq .RepairCompleteForm.ResultCondition "damaged"}} selected{{end}}>Повреждён</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="repair_completed_at">Дата и время завершения</label>
+        <input id="repair_completed_at" name="completed_at" type="datetime-local" value="{{.RepairCompleteForm.CompletedAt}}">
+        <p class="hint">Если пусто — будет записано текущее время; завершение должно быть позже передачи в ремонт.</p>
+      </div>
+      <div class="field">
+        <label for="repair_cost_minor">Стоимость ремонта (коп.)</label>
+        <input id="repair_cost_minor" name="cost_minor" type="number" min="0" step="1" value="{{.RepairCompleteForm.CostMinor}}" required>
+        <p class="hint">Указывается в копейках (например, 600000 = 6 000,00 ₽).</p>
+      </div>
+      <div class="field">
+        <label for="repair_payer">Плательщик</label>
+        <input id="repair_payer" name="payer" type="text" value="{{.RepairCompleteForm.Payer}}" required autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="repair_company_share_minor">Предлагаемая доля компании (коп., необязательно)</label>
+        <input id="repair_company_share_minor" name="company_share_minor" type="number" min="0" step="1" value="{{.RepairCompleteForm.CompanyShareMinor}}">
+        <p class="hint">Если оставить пустым, доля компании ожидает подтверждения бухгалтером.</p>
+      </div>
+      <button type="submit" class="primary">Завершить ремонт</button>
+    </form>
+  </section>
+  {{end}}
+
+  {{if .RepairJobs}}
+  <section class="repair-section" aria-labelledby="repair-jobs-heading">
+    <h2 id="repair-jobs-heading">Ремонты контейнера</h2>
+    {{with index .FormErrors "repair-confirm-share"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
+    {{range .RepairJobs}}
+    <article class="repair-job" id="repair-{{.ID}}" data-repair-id="{{.ID}}" data-repair-status="{{if .Completed}}completed{{else}}active{{end}}">
+      <h3>Ремонт №{{.ID}} — {{.ContractorName}}</h3>
+      <p class="hint">
+        Передан: <time datetime="{{.DispatchedISO}}">{{.DispatchedDisplay}}</time>
+        {{if .Completed}} · Завершён: <time datetime="{{.CompletedISO}}">{{.CompletedDisplay}}</time>{{end}}
+        {{if .ResultLabel}} · Результат: {{.ResultLabel}}{{end}}
+      </p>
+      {{if $.Finance.Visible}}
+        {{if .CostKnown}}
+        <p>Стоимость: <data value="{{.CostMinor}}">{{.CostText}}</data>{{if .Payer}} · Плательщик: {{.Payer}}{{end}}</p>
+        {{else if .Completed}}
+        <p>Стоимость не указана{{if .Payer}} · Плательщик: {{.Payer}}{{end}}</p>
+        {{end}}
+        {{if .ShareConfirmed}}
+        <p>Доля компании подтверждена: <data value="{{.ShareMinor}}">{{.ShareText}}</data></p>
+        {{else if .Completed}}
+        <p>Доля компании: Ожидает подтверждения</p>
+        {{end}}
+      {{end}}
+      {{if and $.CanConfirmShare .Completed (not .ShareConfirmed)}}
+      <form method="post" action="/repair/{{.ID}}/confirm-share" class="event-form">
+        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+        <input type="hidden" name="operation_version" value="{{$.Version}}">
+        <input type="hidden" name="form_token" value="{{$.FormToken}}">
+        <div class="field">
+          <label for="repair_confirm_payer_{{.ID}}">Плательщик</label>
+          <input id="repair_confirm_payer_{{.ID}}" name="payer" type="text" value="{{if eq $.RepairConfirmForm.JobID .ID}}{{$.RepairConfirmForm.Payer}}{{else}}{{.Payer}}{{end}}" required autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="repair_confirm_share_{{.ID}}">Доля компании (коп., 0 допускается)</label>
+          <input id="repair_confirm_share_{{.ID}}" name="company_share_minor" type="number" min="0" step="1" value="{{if eq $.RepairConfirmForm.JobID .ID}}{{$.RepairConfirmForm.CompanyShareMinor}}{{else}}{{.ProposedShareValue}}{{end}}" required>
+        </div>
+        <button type="submit" class="primary">Подтвердить долю компании</button>
+      </form>
+      {{end}}
+    </article>
+    {{end}}
+  </section>
+  {{end}}
+
   {{if .Finance.Visible}}
   <section class="finance-section" aria-labelledby="finance-heading">
     <h2 id="finance-heading">Финансы</h2>
@@ -510,22 +632,6 @@
         {{end}}
       </dl>
       {{if .CanReadAccrual}}<p class="hint"><a href="/accruals?container={{.Number}}">Открыть все начисления по контейнеру</a></p>{{end}}
-    </div>
-    {{end}}
-    {{if .Finance.HasRepair}}
-    <div class="finance-block" data-finance="repair">
-      <h3>Ремонт</h3>
-      <dl class="finance-list">
-        {{if .Finance.RepairCostKnown}}
-        <div><dt>Стоимость</dt><dd><data value="{{.Finance.RepairCostMinor}}">{{.Finance.RepairCostText}}</data></dd></div>
-        {{else}}
-        <div><dt>Стоимость</dt><dd>Ожидает подтверждения</dd></div>
-        {{end}}
-        {{if .Finance.RepairShareConfirmed}}
-        <div><dt>Доля компании</dt><dd><data value="{{.Finance.RepairShareMinor}}">{{.Finance.RepairShareText}}</data></dd></div>
-        {{end}}
-        <div><dt>Плательщик</dt><dd>{{.Finance.RepairPayer}}</dd></div>
-      </dl>
     </div>
     {{end}}
   </section>

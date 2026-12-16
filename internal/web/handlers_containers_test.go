@@ -807,7 +807,16 @@ func TestCardCompletedRepairWithNullCostMinorReturns200(t *testing.T) {
 		t.Fatalf("accountant card with NULL repair cost status = %d, want 200; body=%s", resp.StatusCode, body)
 	}
 	if !strings.Contains(body, "Ожидает подтверждения") {
-		t.Errorf("card missing pending repair cost label: %s", body)
+		t.Errorf("card missing pending repair share label: %s", body)
+	}
+	if !strings.Contains(body, "Стоимость не указана") {
+		t.Errorf("card missing explicit unknown repair cost label: %s", body)
+	}
+	if strings.Contains(body, `data-finance="repair"`) {
+		t.Errorf("card still renders duplicate old repair finance block: %s", body)
+	}
+	if got := strings.Count(body, "Ожидает подтверждения"); got != 1 {
+		t.Errorf("pending repair label rendered %d times, want 1: %s", got, body)
 	}
 	if strings.Contains(body, `data value="0"`) || strings.Contains(body, "0,00 ₽") {
 		t.Errorf("unknown repair cost was rendered as zero: %s", body)
@@ -819,7 +828,7 @@ func TestCardCompletedRepairWithNullCostMinorReturns200(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("dispatcher card with NULL repair cost status = %d, want 200", resp.StatusCode)
 	}
-	if strings.Contains(body, "Ожидает подтверждения") {
+	if strings.Contains(body, "Ожидает подтверждения") || strings.Contains(body, "Стоимость не указана") {
 		t.Errorf("dispatcher card exposed repair finance row: %s", body)
 	}
 }
