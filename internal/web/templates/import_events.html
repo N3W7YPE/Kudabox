@@ -118,7 +118,10 @@
 {{end}}
 
 {{if eq .Stage "review"}}
+{{if .ReturnTo}}<p><a href="{{.ReturnTo}}">Вернуться в карточку контейнера</a></p>{{end}}
 <p><a href="/imports/events">Вернуться к импорту событий</a></p>
+{{else if .ReturnTo}}
+<p><a href="{{.ReturnTo}}">Вернуться в карточку контейнера</a></p>
 {{end}}
 </main>
 </body>

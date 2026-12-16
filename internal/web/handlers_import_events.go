@@ -11,10 +11,12 @@ import (
 	"html/template"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
 	"kudabox/internal/containers"
+	"kudabox/internal/domain"
 	"kudabox/internal/imports"
 )
 
@@ -140,6 +142,7 @@ type importEventsPage struct {
 	Headers    []string
 	Rows       []importEventsRowView
 	Outcomes   []importEventsOutcomeView
+	ReturnTo   string
 }
 
 func eventsStatusLabel(status string) string {
@@ -205,8 +208,13 @@ func (h *EventsImportHandler) render(w http.ResponseWriter, status int, page imp
 }
 
 func (h *EventsImportHandler) renderError(w http.ResponseWriter, r *http.Request, status int, stage, message string) {
+	h.renderErrorWithReturn(w, r, status, stage, message, "")
+}
+
+func (h *EventsImportHandler) renderErrorWithReturn(w http.ResponseWriter, r *http.Request, status int, stage, message, returnTo string) {
 	page := h.newPage(r, stage)
 	page.Error = message
+	page.ReturnTo = returnTo
 	h.render(w, status, page)
 }
 
@@ -224,6 +232,10 @@ func (h *EventsImportHandler) dispatcherAuthor(w http.ResponseWriter, r *http.Re
 }
 
 func (h *EventsImportHandler) renderServiceError(w http.ResponseWriter, r *http.Request, stage string, err error) {
+	h.renderServiceErrorWithReturn(w, r, stage, err, "")
+}
+
+func (h *EventsImportHandler) renderServiceErrorWithReturn(w http.ResponseWriter, r *http.Request, stage string, err error, returnTo string) {
 	status := http.StatusInternalServerError
 	message := "Не удалось выполнить операцию импорта событий. Повторите попытку."
 	var fieldErr imports.CorrectionFieldError
@@ -238,7 +250,11 @@ func (h *EventsImportHandler) renderServiceError(w http.ResponseWriter, r *http.
 	case errors.Is(err, imports.ErrForbidden):
 		stage = "error"
 		status = http.StatusForbidden
-		message = "Недостаточно прав: импорт событий и разбор конфликтов доступны только диспетчеру."
+		if strings.Contains(err.Error(), "is not an operational event") || strings.Contains(err.Error(), "cannot be rejected operationally") {
+			message = "Принятие данной записи через операционную сверку недоступно (разрешено только отклонение)."
+		} else {
+			message = "Недостаточно прав: импорт событий и разбор конфликтов доступны только диспетчеру."
+		}
 	case errors.Is(err, containers.ErrNotFound), errors.Is(err, imports.ErrBatchNotFound):
 		status = http.StatusNotFound
 		message = "Загрузка или запись конфликта не найдена."
@@ -258,7 +274,7 @@ func (h *EventsImportHandler) renderServiceError(w http.ResponseWriter, r *http.
 		status = http.StatusBadRequest
 		message = "Некорректные данные загрузки, строки или решения по конфликту."
 	}
-	h.renderError(w, r, status, stage, message)
+	h.renderErrorWithReturn(w, r, status, stage, message, returnTo)
 }
 
 func formatEventFactDate(row imports.StagedEventRow) string {
@@ -482,12 +498,43 @@ func (h *EventsImportHandler) handleReviewReject(w http.ResponseWriter, r *http.
 		h.renderError(w, r, http.StatusBadRequest, "review", "Некорректная форма решения.")
 		return
 	}
+	returnTo := safeContainerCardReturnPath(r.PostFormValue("return_to"))
 	reason := r.FormValue("reason")
 	if err := h.Importer.RejectReview(r.Context(), reviewID, authorID, role, reason); err != nil {
-		h.renderServiceError(w, r, "review", err)
+		h.renderServiceErrorWithReturn(w, r, "review", err, returnTo)
+		return
+	}
+	if returnTo != "" {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, returnTo, http.StatusSeeOther)
 		return
 	}
 	page := h.newPage(r, "review")
 	page.Message = fmt.Sprintf("Запись конфликта №%d отклонена.", reviewID)
 	h.render(w, http.StatusOK, page)
+}
+
+func safeContainerCardReturnPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "/containers/") {
+		return ""
+	}
+	rest := strings.TrimPrefix(trimmed, "/containers/")
+	if rest == "" || strings.ContainsAny(rest, "/\\?#") {
+		return ""
+	}
+	decoded, err := url.PathUnescape(rest)
+	if err != nil || strings.ContainsAny(decoded, "/\\?#") {
+		return ""
+	}
+	num := domain.Normalize(decoded)
+	if num == "" {
+		return ""
+	}
+	for _, r := range num {
+		if !((r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+			return ""
+		}
+	}
+	return "/containers/" + url.PathEscape(num)
 }

@@ -15,6 +15,41 @@
     </p>
   </header>
 
+  {{if .PendingReviews}}
+  <section class="reviews-section" aria-labelledby="reviews-heading">
+    <h2 id="reviews-heading">Спорные записи (ожидают сверки)</h2>
+    <p class="hint">Контейнер помечен «На сверке» до разбора ожидающих записей.</p>
+    {{range .PendingReviews}}
+    <div class="review-item" data-review-id="{{.ID}}" data-review-event-type="{{.EventType}}" data-review-status="pending"{{if .RejectOnly}} data-review-reject-only="true"{{end}}>
+      <h3>Запись конфликта №{{.ID}} — {{.EventTypeLabel}} <code>{{.EventType}}</code></h3>
+      <p class="hint">
+        Причина: {{.ReasonLabel}}{{if .FactDisplay}} · Дата факта: <strong>{{.FactDisplay}}</strong>{{end}} · Источник: {{.SourceLabel}} (<code>{{.ExternalID}}</code>){{if .ExistingEventID}} · Конфликтующее событие <a href="#event-{{.ExistingEventID}}">№{{.ExistingEventID}}</a>{{end}}
+      </p>
+      {{if .RejectOnly}}
+      <p class="hint" role="status">{{.RejectOnlyNote}}</p>
+      {{else}}
+      <p class="hint">Для принятия с исправлением используйте <a href="/imports/events">импорт событий</a>; для отмены спорной записи отклоните её ниже.</p>
+      {{end}}
+      {{if .CanReject}}
+      <form method="post" action="/reviews/{{.ID}}/reject" class="event-form">
+        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+        <input type="hidden" name="return_to" value="/containers/{{$.Number}}">
+        <div class="field">
+          <label for="card-reject-reason-{{.ID}}">Причина отклонения</label>
+          <input id="card-reject-reason-{{.ID}}" name="reason" type="text" required autocomplete="off">
+        </div>
+        <button type="submit" class="primary">Отклонить запись сверки</button>
+      </form>
+      {{else if $.CanReviewConflict}}
+      <p class="hint">Данный тип записи нельзя отклонить через операционную сверку.</p>
+      {{else}}
+      <p class="hint">Разбор и отклонение спорной записи доступны только диспетчеру.</p>
+      {{end}}
+    </div>
+    {{end}}
+  </section>
+  {{end}}
+
   <section class="axes-section" aria-labelledby="axes-heading">
     <h2 id="axes-heading">Состояние контейнера</h2>
     <dl class="axes">

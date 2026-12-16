@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -640,5 +641,381 @@ func TestLeaseBrowserFlowRBACCSRFAndStaleVersion(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("demoted lease_mgr issue status = %d, want 403", resp.StatusCode)
+	}
+}
+
+func TestSafeContainerCardReturnPath(t *testing.T) {
+	tests := []struct {
+		raw  string
+		want string
+	}{
+		{"/containers/CSQU3054383", "/containers/CSQU3054383"},
+		{"/containers/csqu%203054383", "/containers/CSQU3054383"},
+		{"https://evil.example/containers/CSQU3054383", ""},
+		{"//evil.example/containers/CSQU3054383", ""},
+		{"/containers/CSQU3054383?next=evil", ""},
+		{"/containers/CSQU3054383/extra", ""},
+		{"/imports/events", ""},
+		{"", ""},
+	}
+	for _, tc := range tests {
+		if got := safeContainerCardReturnPath(tc.raw); got != tc.want {
+			t.Errorf("safeContainerCardReturnPath(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestContainerCardTemplateRendersPendingReviewsByRole(t *testing.T) {
+	baseData := containerCardPage{
+		Title:              "CSQU3054383 - Kudabox",
+		Number:             "CSQU3054383",
+		CSRFToken:          "csrf-1",
+		FormToken:          "form-1",
+		Version:            3,
+		AvailabilityReason: "needs_review",
+		AvailabilityLabel:  "На сверке",
+		FormErrors:         map[string]string{},
+		LocationAxis:       cardAxis{ValueCode: "at_facility", ValueLabel: "На площадке"},
+		LoadAxis:           cardAxis{ValueCode: "empty", ValueLabel: "Порожний"},
+		TripAxis:           cardAxis{ValueCode: "none", ValueLabel: "Нет"},
+		TechAxis:           cardAxis{ValueCode: "ok", ValueLabel: "Исправен"},
+	}
+
+	t.Run("dispatcher sees LEASE_RETURNED pending review with reject-only form and no accept form", func(t *testing.T) {
+		data := baseData
+		data.RoleLabel = "Диспетчер"
+		data.CanReviewConflict = true
+		data.PendingReviews = []pendingReviewView{{
+			ID:              77,
+			EventType:       "LEASE_RETURNED",
+			EventTypeLabel:  "Возврат аренды",
+			PendingReason:   "late_or_ambiguous_fact",
+			ReasonLabel:     "Поздний или неоднозначный факт (конфликт по дате)",
+			FactDisplay:     "2026-12-10",
+			Source:          "form",
+			SourceLabel:     "Форма",
+			ExternalID:      "form-lease-return-tok1",
+			ExistingEventID: 12,
+			RejectOnly:      true,
+			RejectOnlyNote:  "Возврат из аренды (LEASE_RETURNED) на сверке можно только отклонить.",
+			CanReject:       true,
+		}}
+
+		var buf bytes.Buffer
+		if err := containerCardTemplate.ExecuteTemplate(&buf, "layout", data); err != nil {
+			t.Fatalf("render card template: %v", err)
+		}
+		body := buf.String()
+		for _, want := range []string{
+			`data-review-id="77"`,
+			`data-review-event-type="LEASE_RETURNED"`,
+			`data-review-reject-only="true"`,
+			`Запись конфликта №77`,
+			`Возврат аренды`,
+			`action="/reviews/77/reject"`,
+			`name="csrf_token" value="csrf-1"`,
+			`name="return_to" value="/containers/CSQU3054383"`,
+			`name="reason"`,
+			`только отклонить`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("dispatcher pending review card missing %q", want)
+			}
+		}
+		if strings.Contains(body, `/reviews/77/accept`) {
+			t.Errorf("LEASE_RETURNED pending review unexpectedly rendered accept form")
+		}
+	})
+
+	t.Run("terminal worker sees pending review ID and status without reject form or money", func(t *testing.T) {
+		data := baseData
+		data.RoleLabel = "Сотрудник терминала"
+		data.CanReturnLease = true
+		data.PendingReviews = []pendingReviewView{{
+			ID:             77,
+			EventType:      "LEASE_RETURNED",
+			EventTypeLabel: "Возврат аренды",
+			ReasonLabel:    "Поздний или неоднозначный факт (конфликт по дате)",
+			FactDisplay:    "2026-12-10",
+			SourceLabel:    "Форма",
+			ExternalID:     "form-lease-return-tok1",
+			RejectOnly:     true,
+			RejectOnlyNote: "Возврат из аренды (LEASE_RETURNED) на сверке можно только отклонить.",
+			CanReject:      false,
+		}}
+
+		var buf bytes.Buffer
+		if err := containerCardTemplate.ExecuteTemplate(&buf, "layout", data); err != nil {
+			t.Fatalf("render card template: %v", err)
+		}
+		body := buf.String()
+		for _, want := range []string{
+			`data-review-id="77"`,
+			`Запись конфликта №77`,
+			`только диспетчеру`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("terminal pending review card missing %q", want)
+			}
+		}
+		for _, forbidden := range []string{`action="/reviews/77/reject"`, `action="/reviews/77/accept"`, `Финансы`, `rate_minor`} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("terminal pending review card unexpectedly exposed %q", forbidden)
+			}
+		}
+	})
+}
+
+func TestLeaseLateReturnCreatesCardPendingReviewRejectedOverHTTP(t *testing.T) {
+	pool := startWebTestDB(t)
+	ctx := context.Background()
+
+	store := containers.NewStore(pool)
+	gw := containers.NewGateway(pool, store)
+	dispatcherID := lookupUserID(t, pool, "dispatcher")
+	northID := lookupFacilityID(t, pool, "terminal-severny")
+	containerID := createFixtureContainer(t, pool, "CSQU3054383", "45G1")
+
+	invPayload, err := json.Marshal(domain.InventoryConfirmedPayload{
+		LocationMode:   "at_facility",
+		FacilityID:     &northID,
+		LastFacilityID: &northID,
+		LoadStatus:     "empty",
+		TripStatus:     "none",
+		TechCondition:  "ok",
+	})
+	if err != nil {
+		t.Fatalf("marshal inventory payload: %v", err)
+	}
+	if err := gw.WithCommand(ctx, containerID, containers.Actor{ID: dispatcherID, Role: RoleDispatcher}, func(tx *containers.Tx, locked containers.Container) error {
+		_, _, appendErr := store.AppendEvent(ctx, tx, locked.ID, dispatcherID, "inventory", "late-ret-inv", "late-ret-inv", domain.Event{
+			Type:     domain.EventInventoryConfirmed,
+			Planned:  domain.Actual,
+			FactDate: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC),
+			Reason:   "Начальная сверка",
+			Payload:  invPayload,
+		})
+		return appendErr
+	}); err != nil {
+		t.Fatalf("seed inventory event: %v", err)
+	}
+
+	baseURL := startContainerTestServer(t, pool)
+
+	leaseMgr := newBrowser()
+	loginClient(t, leaseMgr, baseURL, "lease_mgr", testDemoPassword)
+	leaseMgrCSRF := sessionCSRFForUser(t, pool, "lease_mgr")
+
+	terminal := newBrowser()
+	loginClient(t, terminal, baseURL, "terminal", testDemoPassword)
+	terminalCSRF := sessionCSRFForUser(t, pool, "terminal")
+
+	dispatcher := newBrowser()
+	loginClient(t, dispatcher, baseURL, "dispatcher", testDemoPassword)
+	dispatcherCSRF := sessionCSRFForUser(t, pool, "dispatcher")
+
+	// Issue lease on 2026-12-03.
+	_, lmCard := getWithClient(t, leaseMgr, baseURL+"/containers/CSQU3054383")
+	v1 := parseOperationVersion(t, lmCard)
+	issueToken := hiddenInputValue(t, lmCard, "form_token")
+	resp := postForm(t, leaseMgr, baseURL+"/containers/CSQU3054383/lease/issue", url.Values{
+		"csrf_token":        {leaseMgrCSRF},
+		"lessee":            {"ООО Поздний Возврат"},
+		"issued_on":         {"2026-12-03"},
+		"free_days":         {"1"},
+		"rate_minor":        {"100000"},
+		"operation_version": {v1},
+		"form_token":        {issueToken},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("issue status = %d, want 303", resp.StatusCode)
+	}
+
+	// Record same-day date-only GATE_IN on 2026-12-10 while lease is active.
+	_, dispCardBefore := getWithClient(t, dispatcher, baseURL+"/containers/CSQU3054383")
+	v2 := parseOperationVersion(t, dispCardBefore)
+	gateInToken := hiddenInputValue(t, dispCardBefore, "form_token")
+	resp = postForm(t, dispatcher, baseURL+"/containers/CSQU3054383/gate-in", url.Values{
+		"csrf_token":        {dispatcherCSRF},
+		"facility_id":       {strconv.FormatInt(northID, 10)},
+		"load_status":       {"empty"},
+		"fact_date":         {"2026-12-10"},
+		"reason":            {"Заезд на площадку в день возврата"},
+		"operation_version": {v2},
+		"form_token":        {gateInToken},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("gate-in status = %d, want 303", resp.StatusCode)
+	}
+
+	// Terminal submits LEASE_RETURNED on 2026-12-10 -> 409 Conflict with pending review on card.
+	_, termCard := getWithClient(t, terminal, baseURL+"/containers/CSQU3054383")
+	returnActionRe := regexp.MustCompile(`action="(/leases/([0-9]+)/return)"`)
+	match := returnActionRe.FindStringSubmatch(termCard)
+	if match == nil {
+		t.Fatalf("terminal card missing return form: %s", termCard)
+	}
+	returnPath := match[1]
+	v3 := parseOperationVersion(t, termCard)
+	returnToken := hiddenInputValue(t, termCard, "form_token")
+
+	resp = postForm(t, terminal, baseURL+returnPath, url.Values{
+		"csrf_token":        {terminalCSRF},
+		"returned_on":       {"2026-12-10"},
+		"facility_id":       {strconv.FormatInt(northID, 10)},
+		"load_status":       {"empty"},
+		"operation_version": {v3},
+		"form_token":        {returnToken},
+	})
+	conflictBodyBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	conflictBody := string(conflictBodyBytes)
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("same-day return status = %d, want 409; body=%s", resp.StatusCode, conflictBody)
+	}
+
+	var reviewID int64
+	if err := pool.QueryRow(ctx, `
+		SELECT id FROM event_reviews
+		WHERE container_id = $1 AND status = 'pending' AND candidate_payload->>'event_type' = 'LEASE_RETURNED'
+		ORDER BY id DESC LIMIT 1`, containerID).Scan(&reviewID); err != nil {
+		t.Fatalf("load pending LEASE_RETURNED review: %v", err)
+	}
+	for _, want := range []string{
+		`data-availability-reason="needs_review"`,
+		fmt.Sprintf(`data-review-id="%d"`, reviewID),
+		`data-review-event-type="LEASE_RETURNED"`,
+		`data-review-reject-only="true"`,
+		`только диспетчеру`,
+	} {
+		if !strings.Contains(conflictBody, want) {
+			t.Errorf("409 card response missing %q", want)
+		}
+	}
+	if strings.Contains(conflictBody, fmt.Sprintf(`action="/reviews/%d/reject"`, reviewID)) {
+		t.Errorf("terminal 409 card must not render dispatcher reject form")
+	}
+
+	// Lease stays active and no accrual was created.
+	var activeCount, accrualCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM leases WHERE container_id = $1 AND status = 'active'),
+		       (SELECT count(*) FROM accruals a JOIN leases l ON l.id = a.lease_id WHERE l.container_id = $1)`,
+		containerID).Scan(&activeCount, &accrualCount); err != nil {
+		t.Fatal(err)
+	}
+	if activeCount != 1 || accrualCount != 0 {
+		t.Fatalf("after 409 activeCount=%d accrualCount=%d, want 1/0", activeCount, accrualCount)
+	}
+
+	// Non-dispatcher cannot reject via HTTP -> 403.
+	rejectPath := fmt.Sprintf("/reviews/%d/reject", reviewID)
+	resp = postForm(t, terminal, baseURL+rejectPath, url.Values{
+		"csrf_token": {terminalCSRF},
+		"reason":     {"Попытка терминала"},
+		"return_to":  {"/containers/CSQU3054383"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("terminal reject status = %d, want 403", resp.StatusCode)
+	}
+
+	// Dispatcher sees pending review with reject form and return_to on container card.
+	dispResp, dispCard := getWithClient(t, dispatcher, baseURL+"/containers/CSQU3054383")
+	if dispResp.StatusCode != http.StatusOK {
+		t.Fatalf("dispatcher GET card status = %d, want 200", dispResp.StatusCode)
+	}
+	for _, want := range []string{
+		`data-availability-reason="needs_review"`,
+		fmt.Sprintf(`data-review-id="%d"`, reviewID),
+		`data-review-reject-only="true"`,
+		fmt.Sprintf(`action="%s"`, rejectPath),
+		`name="return_to" value="/containers/CSQU3054383"`,
+	} {
+		if !strings.Contains(dispCard, want) {
+			t.Errorf("dispatcher card missing %q", want)
+		}
+	}
+	if strings.Contains(dispCard, fmt.Sprintf(`/reviews/%d/accept`, reviewID)) {
+		t.Fatalf("dispatcher card must not render accept form for LEASE_RETURNED")
+	}
+
+	// Dispatcher cannot accept LEASE_RETURNED via HTTP -> 403, review remains pending.
+	resp = postForm(t, dispatcher, baseURL+fmt.Sprintf("/reviews/%d/accept", reviewID), url.Values{
+		"csrf_token":         {dispatcherCSRF},
+		"reason":             {"Попытка принять LEASE_RETURNED"},
+		"correction_payload": {`{"target_event_id":1}`},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("dispatcher accept LEASE_RETURNED status = %d, want 403", resp.StatusCode)
+	}
+
+	// Missing reason on reject -> 400 with link back to card, review remains pending.
+	resp = postForm(t, dispatcher, baseURL+rejectPath, url.Values{
+		"csrf_token": {dispatcherCSRF},
+		"reason":     {"   "},
+		"return_to":  {"/containers/CSQU3054383"},
+	})
+	emptyReasonBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(emptyReasonBytes), `/containers/CSQU3054383`) {
+		t.Fatalf("empty reason reject status=%d body=%s, want 400 with card link", resp.StatusCode, string(emptyReasonBytes))
+	}
+
+	// Dispatcher rejects review via card form -> 303 back to /containers/CSQU3054383, needs_review cleared.
+	resp = postForm(t, dispatcher, baseURL+rejectPath, url.Values{
+		"csrf_token": {dispatcherCSRF},
+		"reason":     {"Конфликт даты с GATE_IN 2026-12-10; возврат оформим согласованной датой"},
+		"return_to":  {"/containers/CSQU3054383"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/containers/CSQU3054383" {
+		t.Fatalf("dispatcher reject = %d Location=%q, want 303 /containers/CSQU3054383", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
+	var reviewStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM event_reviews WHERE id = $1`, reviewID).Scan(&reviewStatus); err != nil {
+		t.Fatal(err)
+	}
+	if reviewStatus != "rejected" {
+		t.Fatalf("review status after HTTP reject = %q, want rejected", reviewStatus)
+	}
+
+	_, cardAfterReject := getWithClient(t, dispatcher, baseURL+"/containers/CSQU3054383")
+	if !strings.Contains(cardAfterReject, `data-availability-reason="lease_active"`) {
+		t.Fatalf("card after reject missing lease_active availability: %s", cardAfterReject)
+	}
+	if strings.Contains(cardAfterReject, fmt.Sprintf(`data-review-id="%d"`, reviewID)) {
+		t.Fatalf("card after reject still shows resolved review")
+	}
+
+	// Terminal can now complete the return with a non-conflicting date (2026-12-11).
+	_, termCardAfterReject := getWithClient(t, terminal, baseURL+"/containers/CSQU3054383")
+	v4 := parseOperationVersion(t, termCardAfterReject)
+	returnToken2 := hiddenInputValue(t, termCardAfterReject, "form_token")
+	resp = postForm(t, terminal, baseURL+returnPath, url.Values{
+		"csrf_token":        {terminalCSRF},
+		"returned_on":       {"2026-12-11"},
+		"facility_id":       {strconv.FormatInt(northID, 10)},
+		"load_status":       {"empty"},
+		"operation_version": {v4},
+		"form_token":        {returnToken2},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("subsequent non-conflicting return status = %d, want 303", resp.StatusCode)
+	}
+
+	if err := pool.QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM leases WHERE container_id = $1 AND status = 'active'),
+		       (SELECT count(*) FROM accruals a JOIN leases l ON l.id = a.lease_id WHERE l.container_id = $1)`,
+		containerID).Scan(&activeCount, &accrualCount); err != nil {
+		t.Fatal(err)
+	}
+	if activeCount != 0 || accrualCount != 1 {
+		t.Fatalf("after follow-up return activeCount=%d accrualCount=%d, want 0/1", activeCount, accrualCount)
 	}
 }

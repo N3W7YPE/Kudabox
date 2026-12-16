@@ -320,6 +320,22 @@ type activeLeaseView struct {
 	IssuedOn string
 }
 
+type pendingReviewView struct {
+	ID              int64
+	EventType       string
+	EventTypeLabel  string
+	PendingReason   string
+	ReasonLabel     string
+	FactDisplay     string
+	Source          string
+	SourceLabel     string
+	ExternalID      string
+	ExistingEventID int64
+	RejectOnly      bool
+	RejectOnlyNote  string
+	CanReject       bool
+}
+
 type leaseIssueFormState struct {
 	Submitted bool
 	Lessee    string
@@ -370,7 +386,9 @@ type containerCardPage struct {
 	CanIssueLease         bool
 	CanReturnLease        bool
 	CanReadAccrual        bool
+	CanReviewConflict     bool
 	ActiveLease           *activeLeaseView
+	PendingReviews        []pendingReviewView
 	CSRFToken             string
 	FormToken             string
 	Version               int64
@@ -854,6 +872,10 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 	if err != nil {
 		return containerCardPage{}, false, err
 	}
+	pendingReviews, err := loadCardPendingReviews(ctx, tx, containerID, Can(role, ActionReviewOperationalConflict))
+	if err != nil {
+		return containerCardPage{}, false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return containerCardPage{}, false, fmt.Errorf("commit card snapshot: %w", err)
 	}
@@ -971,7 +993,9 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 		CanIssueLease:         Can(role, ActionIssueLease),
 		CanReturnLease:        Can(role, ActionReturnLease),
 		CanReadAccrual:        Can(role, ActionReadAccrual) && FieldVisible(role, FieldMoney),
+		CanReviewConflict:     Can(role, ActionReviewOperationalConflict),
 		ActiveLease:           activeLease,
+		PendingReviews:        pendingReviews,
 		CSRFToken:             csrfToken,
 		FormToken:             formToken,
 		Version:               version,
@@ -1059,6 +1083,110 @@ func loadCardActiveLease(ctx context.Context, tx pgx.Tx, containerID int64) (*ac
 		return nil, fmt.Errorf("query active lease: %w", err)
 	}
 	return &v, nil
+}
+
+func loadCardPendingReviews(ctx context.Context, tx pgx.Tx, containerID int64, canReviewConflict bool) ([]pendingReviewView, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT er.id,
+		       COALESCE(er.candidate_payload->>'event_type', ''),
+		       COALESCE(er.candidate_payload->>'pending_reason', ''),
+		       COALESCE(er.candidate_payload->>'fact_date', ''),
+		       COALESCE((er.candidate_payload->>'date_only')::boolean, FALSE),
+		       er.source,
+		       er.external_id,
+		       CASE WHEN (er.candidate_payload->>'existing_event_id') ~ '^[0-9]+$'
+		            THEN (er.candidate_payload->>'existing_event_id')::bigint
+		            ELSE 0 END,
+		       COALESCE(ce.container_id, 0)
+		FROM event_reviews er
+		LEFT JOIN container_events ce
+		  ON ce.id = CASE WHEN (er.candidate_payload->>'existing_event_id') ~ '^[0-9]+$'
+		                  THEN (er.candidate_payload->>'existing_event_id')::bigint
+		                  ELSE NULL END
+		WHERE er.container_id = $1 AND er.status = 'pending'
+		ORDER BY er.id ASC`, containerID)
+	if err != nil {
+		return nil, fmt.Errorf("query pending reviews: %w", err)
+	}
+	defer rows.Close()
+
+	var list []pendingReviewView
+	for rows.Next() {
+		var (
+			item                pendingReviewView
+			factRaw             string
+			dateOnly            bool
+			existingContainerID int64
+		)
+		if err := rows.Scan(
+			&item.ID, &item.EventType, &item.PendingReason, &factRaw, &dateOnly,
+			&item.Source, &item.ExternalID, &item.ExistingEventID, &existingContainerID,
+		); err != nil {
+			return nil, fmt.Errorf("scan pending review: %w", err)
+		}
+		item.EventTypeLabel = ruEventType(item.EventType)
+		item.ReasonLabel = ruPendingReviewReason(item.PendingReason)
+		item.FactDisplay = formatReviewFactTime(factRaw, dateOnly)
+		item.SourceLabel = ruSource(item.Source)
+
+		isOperational := isOperationalReviewEventType(item.EventType)
+		isLeaseReturn := item.EventType == string(domain.EventLeaseReturned)
+		isCrossContainer := existingContainerID > 0 && existingContainerID != containerID
+		item.CanReject = canReviewConflict && (isOperational || isLeaseReturn)
+
+		switch {
+		case isLeaseReturn:
+			item.RejectOnly = true
+			item.RejectOnlyNote = "Возврат из аренды (LEASE_RETURNED) на сверке можно только отклонить: принятие через операционную сверку недоступно, так как возврат закрывает аренду и создаёт начисление. Отклоните запись для снятия статуса «На сверке»; если возврат валиден, закройте аренду датой без конфликта с более поздними событиями либо передайте корректировку периода бухгалтеру."
+		case isCrossContainer:
+			item.RejectOnly = true
+			item.RejectOnlyNote = "Конфликт external_id между контейнерами можно только отклонить; принятие недоступно."
+		}
+		list = append(list, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read pending reviews: %w", err)
+	}
+	return list, nil
+}
+
+func isOperationalReviewEventType(eventType string) bool {
+	switch domain.EventType(eventType) {
+	case domain.EventGateIn, domain.EventGateOut, domain.EventTripAssigned, domain.EventTripReleased, domain.EventCorrection:
+		return true
+	default:
+		return false
+	}
+}
+
+func ruPendingReviewReason(code string) string {
+	switch code {
+	case "late_or_ambiguous_fact":
+		return "Поздний или неоднозначный факт (конфликт по дате)"
+	case "external_id_conflict":
+		return "Конфликт внешнего идентификатора (external_id)"
+	default:
+		return code
+	}
+}
+
+func formatReviewFactTime(factRaw string, dateOnly bool) string {
+	trimmed := strings.TrimSpace(factRaw)
+	if trimmed == "" {
+		return ""
+	}
+	if dateOnly {
+		if t, err := time.Parse("2006-01-02", trimmed); err == nil {
+			display, _ := formatFactTime(t, true)
+			return display
+		}
+		return trimmed
+	}
+	if t, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		display, _ := formatFactTime(t, false)
+		return display
+	}
+	return trimmed
 }
 
 func loadCardFinance(ctx context.Context, tx pgx.Tx, containerID int64, role string) (financeView, error) {

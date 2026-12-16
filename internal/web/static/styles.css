@@ -395,16 +395,21 @@ pre {
   font-weight: 600;
 }
 
-.finance-section {
+.finance-section,
+.reviews-section {
   margin-top: 1.5rem;
+  margin-bottom: 1.5rem;
   padding: 1rem;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
 }
 
-.finance-block + .finance-block {
+.finance-block + .finance-block,
+.review-item + .review-item {
   margin-top: 1rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
 }
 
 .finance-list {
