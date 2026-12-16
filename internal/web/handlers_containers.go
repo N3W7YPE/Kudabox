@@ -223,6 +223,7 @@ type timelineRow struct {
 	ExternalID    string
 	Reason        string
 	PayloadPretty string
+	PayloadHidden bool
 }
 
 type financeView struct {
@@ -242,6 +243,7 @@ type financeView struct {
 	AccrualVatText       string
 	AccrualTotalText     string
 	HasRepair            bool
+	RepairCostKnown      bool
 	RepairCostMinor      int64
 	RepairCostText       string
 	RepairShareConfirmed bool
@@ -730,7 +732,7 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 		return containerCardPage{}, false, fmt.Errorf("query container card: %w", err)
 	}
 
-	timeline, err := loadCardTimeline(ctx, tx, containerID)
+	timeline, err := loadCardTimeline(ctx, tx, containerID, FieldVisible(role, FieldMoney))
 	if err != nil {
 		return containerCardPage{}, false, err
 	}
@@ -812,16 +814,24 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 	return page, true, nil
 }
 
-func loadCardTimeline(ctx context.Context, tx pgx.Tx, containerID int64) ([]timelineRow, error) {
-	rows, err := tx.Query(ctx, `
+func loadCardTimeline(ctx context.Context, tx pgx.Tx, containerID int64, canViewPayload bool) ([]timelineRow, error) {
+	// Event payloads can contain financial fields (repair cost/share/payer,
+	// lease terms). Roles without view_money must not receive the payload from
+	// PostgreSQL or render it in HTML.
+	payloadColumn := "''::text"
+	if canViewPayload {
+		payloadColumn = "ce.payload::text"
+	}
+	query := fmt.Sprintf(`
 		SELECT ce.id, ce.append_seq, ce.event_type, ce.planned_or_actual,
 		       ce.fact_date, ce.date_only, ce.recorded_at,
 		       COALESCE(u.username, ''), ce.source, COALESCE(ce.source_ref, ''),
-		       ce.external_id, ce.reason, ce.payload
+		       ce.external_id, ce.reason, %s
 		FROM container_events ce
 		LEFT JOIN users u ON u.id = ce.author_id
 		WHERE ce.container_id = $1
-		ORDER BY ce.append_seq ASC`, containerID)
+		ORDER BY ce.append_seq ASC`, payloadColumn)
+	rows, err := tx.Query(ctx, query, containerID)
 	if err != nil {
 		return nil, fmt.Errorf("query container timeline: %w", err)
 	}
@@ -831,7 +841,7 @@ func loadCardTimeline(ctx context.Context, tx pgx.Tx, containerID int64) ([]time
 		var (
 			row                  timelineRow
 			factDate, recordedAt time.Time
-			payload              []byte
+			payload              string
 		)
 		if err := rows.Scan(
 			&row.ID, &row.AppendSeq, &row.Type, &row.PlannedActual,
@@ -846,7 +856,11 @@ func loadCardTimeline(ctx context.Context, tx pgx.Tx, containerID int64) ([]time
 		row.SourceLabel = ruSource(row.Source)
 		row.FactDisplay, row.FactISO = formatFactTime(factDate, row.DateOnly)
 		row.RecordedShow, row.RecordedISO = formatTimestamp(recordedAt)
-		row.PayloadPretty = prettyJSON(payload)
+		if canViewPayload {
+			row.PayloadPretty = prettyJSON([]byte(payload))
+		} else {
+			row.PayloadHidden = true
+		}
 		timeline = append(timeline, row)
 	}
 	if err := rows.Err(); err != nil {
@@ -910,7 +924,7 @@ func loadCardFinance(ctx context.Context, tx pgx.Tx, containerID int64, role str
 	}
 
 	var (
-		costMinor    int64
+		costMinor    *int64
 		companyShare *int64
 		payer        string
 	)
@@ -923,8 +937,11 @@ func loadCardFinance(ctx context.Context, tx pgx.Tx, containerID int64, role str
 	if err == nil {
 		f.HasRepair = true
 		if FieldVisible(role, FieldCostMinor) {
-			f.RepairCostMinor = costMinor
-			f.RepairCostText = formatMoneyMinor(costMinor, "RUB")
+			if costMinor != nil {
+				f.RepairCostKnown = true
+				f.RepairCostMinor = *costMinor
+				f.RepairCostText = formatMoneyMinor(*costMinor, "RUB")
+			}
 			f.RepairPayer = payer
 		}
 		if companyShare != nil && FieldVisible(role, FieldCompanyShareMinor) {

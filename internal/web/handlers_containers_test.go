@@ -685,6 +685,145 @@ func TestContainerGateInMutationPermissionsAndTokens(t *testing.T) {
 	})
 }
 
+func TestCardTimelinePayloadRedactionByViewMoney(t *testing.T) {
+	pool := startWebTestDB(t)
+	env := seedContainerFixtures(t, pool)
+	baseURL := startContainerTestServer(t, pool)
+	ctx := context.Background()
+
+	repairPayload := `{"repair_job_id":424242,"result_condition":"ok","cost_minor":777700,"payer":"ООО Синтетический подрядчик","company_share_minor":555500}`
+	leasePayload := `{"lease_id":313131,"terms":{"daily_rate_minor":999900,"free_days":3,"vat_mode":"vat_on_top","currency":"RUB"}}`
+	var repairEventID, leaseEventID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO container_events (
+			container_id, append_seq, event_type, planned_or_actual, fact_date,
+			author_id, source, source_ref, external_id, reason, payload, payload_hash
+		) VALUES ($1, 3, 'REPAIR_COMPLETED', 'actual', '2026-12-04T10:00:00Z',
+			$2, 'form', 'test-repair', 'payload-regression-repair', 'Синтетический ремонт', $3::jsonb, $4)
+		RETURNING id`,
+		env.firstContainerID, env.dispatcherID, repairPayload, strings.Repeat("c", 64)).Scan(&repairEventID); err != nil {
+		t.Fatalf("insert REPAIR_COMPLETED payload fixture: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO container_events (
+			container_id, append_seq, event_type, planned_or_actual, fact_date,
+			author_id, source, source_ref, external_id, reason, payload, payload_hash
+		) VALUES ($1, 4, 'LEASE_ISSUED', 'actual', '2026-12-05T10:00:00Z',
+			$2, 'form', 'test-lease', 'payload-regression-lease', 'Синтетическая аренда', $3::jsonb, $4)
+		RETURNING id`,
+		env.firstContainerID, env.dispatcherID, leasePayload, strings.Repeat("d", 64)).Scan(&leaseEventID); err != nil {
+		t.Fatalf("insert LEASE_ISSUED payload fixture: %v", err)
+	}
+
+	financialKeysAndValues := []string{
+		"cost_minor", "company_share_minor", "daily_rate_minor", "payer", "terms",
+		"777700", "555500", "999900", "ООО Синтетический подрядчик",
+	}
+
+	for _, username := range []string{"dispatcher", "terminal"} {
+		client := newBrowser()
+		loginClient(t, client, baseURL, username, testDemoPassword)
+		resp, body := getWithClient(t, client, baseURL+"/containers/CSQU3054383")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s card status = %d, want 200", username, resp.StatusCode)
+		}
+		if !strings.Contains(body, "Данные события скрыты для вашей роли") {
+			t.Errorf("%s card missing safe hidden-payload notice", username)
+		}
+		for _, forbidden := range financialKeysAndValues {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("%s card exposed protected timeline payload %q", username, forbidden)
+			}
+		}
+		if strings.Contains(body, "Финансы") {
+			t.Errorf("%s card exposed finance section", username)
+		}
+	}
+
+	for _, username := range []string{"accountant", "lease_mgr"} {
+		client := newBrowser()
+		loginClient(t, client, baseURL, username, testDemoPassword)
+		resp, body := getWithClient(t, client, baseURL+"/containers/CSQU3054383")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s card status = %d, want 200", username, resp.StatusCode)
+		}
+		for _, want := range []string{
+			"cost_minor", "777700", "company_share_minor", "555500",
+			"ООО Синтетический подрядчик", "terms", "daily_rate_minor", "999900",
+			fmt.Sprintf("data-event-id=%q", strconv.FormatInt(repairEventID, 10)),
+			fmt.Sprintf("data-event-id=%q", strconv.FormatInt(leaseEventID, 10)),
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s card missing allowed timeline payload %q", username, want)
+			}
+		}
+		if !strings.Contains(body, "Финансы") {
+			t.Errorf("%s card missing finance section", username)
+		}
+	}
+}
+
+func dropRepairCompletedCostRequiredCheck(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	ctx := context.Background()
+	var conname string
+	if err := pool.QueryRow(ctx, `
+		SELECT conname
+		FROM pg_constraint
+		WHERE conrelid = 'repair_jobs'::regclass
+		  AND contype = 'c'
+		  AND pg_get_constraintdef(oid) LIKE '%cost_minor IS NOT NULL%'
+		  AND pg_get_constraintdef(oid) LIKE '%completed_at IS NOT NULL%'
+		LIMIT 1`).Scan(&conname); err != nil {
+		t.Fatalf("find repair completion cost constraint: %v", err)
+	}
+	quoted := `"` + strings.ReplaceAll(conname, `"`, `""`) + `"`
+	if _, err := pool.Exec(ctx, `ALTER TABLE repair_jobs DROP CONSTRAINT `+quoted); err != nil {
+		t.Fatalf("drop repair completion cost constraint in disposable test DB: %v", err)
+	}
+}
+
+func TestCardCompletedRepairWithNullCostMinorReturns200(t *testing.T) {
+	pool := startWebTestDB(t)
+	env := seedContainerFixtures(t, pool)
+	baseURL := startContainerTestServer(t, pool)
+
+	dropRepairCompletedCostRequiredCheck(t, pool)
+	if _, err := pool.Exec(context.Background(), `
+		INSERT INTO repair_jobs (
+			container_id, contractor_facility_id, dispatched_at, completed_at,
+			dispatched_by, completed_by, cost_minor, payer, company_share_minor,
+			result_condition, share_confirmed_by, share_confirmed_at
+		) VALUES ($1, $2, now() - interval '2 days', now() - interval '1 day',
+			$3, $4, NULL, 'company', NULL, 'ok', NULL, NULL)`,
+		env.secondContainerID, env.contractorID, env.terminalID, env.terminalID); err != nil {
+		t.Fatalf("insert completed repair with NULL cost fixture: %v", err)
+	}
+
+	accountant := newBrowser()
+	loginClient(t, accountant, baseURL, "accountant", testDemoPassword)
+	resp, body := getWithClient(t, accountant, baseURL+"/containers/CSQU3050080")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("accountant card with NULL repair cost status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, "Ожидает подтверждения") {
+		t.Errorf("card missing pending repair cost label: %s", body)
+	}
+	if strings.Contains(body, `data value="0"`) || strings.Contains(body, "0,00 ₽") {
+		t.Errorf("unknown repair cost was rendered as zero: %s", body)
+	}
+
+	dispatcher := newBrowser()
+	loginClient(t, dispatcher, baseURL, "dispatcher", testDemoPassword)
+	resp, body = getWithClient(t, dispatcher, baseURL+"/containers/CSQU3050080")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dispatcher card with NULL repair cost status = %d, want 200", resp.StatusCode)
+	}
+	if strings.Contains(body, "Ожидает подтверждения") {
+		t.Errorf("dispatcher card exposed repair finance row: %s", body)
+	}
+}
+
 func countContainerEvents(t *testing.T, pool *pgxpool.Pool, containerID int64) int {
 	t.Helper()
 	var n int

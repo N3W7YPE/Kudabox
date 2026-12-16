@@ -125,7 +125,11 @@
     <div class="finance-block" data-finance="repair">
       <h3>Ремонт</h3>
       <dl class="finance-list">
+        {{if .Finance.RepairCostKnown}}
         <div><dt>Стоимость</dt><dd><data value="{{.Finance.RepairCostMinor}}">{{.Finance.RepairCostText}}</data></dd></div>
+        {{else}}
+        <div><dt>Стоимость</dt><dd>Ожидает подтверждения</dd></div>
+        {{end}}
         {{if .Finance.RepairShareConfirmed}}
         <div><dt>Доля компании</dt><dd><data value="{{.Finance.RepairShareMinor}}">{{.Finance.RepairShareText}}</data></dd></div>
         {{end}}
@@ -159,7 +163,7 @@
             <td>
               <strong>{{.TypeLabel}}</strong> <code>{{.Type}}</code>
               <span class="muted">{{.PlannedLabel}}</span>
-              {{if .PayloadPretty}}<details><summary>Данные события</summary><pre>{{.PayloadPretty}}</pre></details>{{end}}
+              {{if .PayloadPretty}}<details><summary>Данные события</summary><pre>{{.PayloadPretty}}</pre></details>{{else if .PayloadHidden}}<span class="muted">Данные события скрыты для вашей роли</span>{{end}}
             </td>
             <td><time datetime="{{.FactISO}}">{{.FactDisplay}}</time>{{if .DateOnly}} <span class="muted">(дата)</span>{{end}}</td>
             <td><time datetime="{{.RecordedISO}}">{{.RecordedShow}}</time></td>
