@@ -158,6 +158,36 @@ button.primary,
   margin-bottom: 1rem;
 }
 
+.top-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.top-nav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0.35rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.top-nav a[aria-current="page"] {
+  border-color: var(--accent);
+  background: var(--chip-bg);
+}
+
+.subtitle {
+  color: var(--muted);
+  margin: 0.25rem 0;
+}
+
 .breadcrumb {
   margin: 0 0 0.35rem;
 }
