@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"kudabox/internal/config"
 	"kudabox/internal/db"
 	"kudabox/internal/web"
@@ -23,6 +25,17 @@ const configPath = "config.yaml"
 func main() {
 	if err := run(); err != nil {
 		log.Fatal(err)
+	}
+}
+
+func webDeps(cfg config.Config, pool *pgxpool.Pool) web.Deps {
+	return web.Deps{
+		ListenAddr: cfg.ListenAddr,
+		CheckReady: func(checkCtx context.Context) error {
+			return db.Ready(checkCtx, pool)
+		},
+		DB:       pool,
+		PhotoDir: cfg.PhotoDir,
 	}
 }
 
@@ -54,12 +67,7 @@ func run() error {
 		return fmt.Errorf("migrate database: %w", err)
 	}
 
-	srv := web.New(web.Deps{
-		ListenAddr: cfg.ListenAddr,
-		CheckReady: func(checkCtx context.Context) error {
-			return db.Ready(checkCtx, pool)
-		},
-	})
+	srv := web.New(webDeps(cfg, pool))
 
 	errCh := make(chan error, 1)
 	go func() {
