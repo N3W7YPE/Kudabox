@@ -113,7 +113,9 @@ func (h *exchangeHandlers) handleSendExchange(w http.ResponseWriter, r *http.Req
 		case errors.Is(err, exchange.ErrPayloadMismatch):
 			http.Error(w, "конфликт содержимого запроса обмена (требуется сверка)", http.StatusConflict)
 			return
-		case errors.Is(err, exchange.ErrNeedsReconciliation), errors.Is(err, exchange.ErrBusinessRejected):
+		case errors.Is(err, exchange.ErrRemoteNotFound),
+			errors.Is(err, exchange.ErrNeedsReconciliation),
+			errors.Is(err, exchange.ErrBusinessRejected):
 			// Состояние уже зафиксировано в exchange_records; возвращаем пользователя к таблице.
 		default:
 			http.Error(w, "ошибка обмена с 1С", http.StatusBadGateway)

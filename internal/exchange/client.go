@@ -107,6 +107,9 @@ func ValidateConfig(cfg Config) error {
 		if strings.TrimSpace(cfg.LiveEntitySet) == "" {
 			return fmt.Errorf("%w: live OData entity set is required in live mode", ErrInvalidConfig)
 		}
+		if strings.TrimSpace(cfg.ExternalField) == "" {
+			return fmt.Errorf("%w: LEGACY_1C_EXTERNAL_FIELD is required in live mode", ErrInvalidConfig)
+		}
 		return nil
 	default:
 		return fmt.Errorf("%w: unsupported INTEGRATION_MODE %q (want mock or live)", ErrInvalidConfig, cfg.Mode)

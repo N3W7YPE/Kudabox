@@ -140,7 +140,10 @@ func (s *Service) sendLive(ctx context.Context, rec Record, payload AccrualPaylo
 	}
 	if existing != nil {
 		_, obs, readErr := s.liveClient.ReadByRefKey(ctx, existing.RefKey)
-		return obs, readErr
+		if readErr != nil {
+			return preserveLiveDocOnFailure(obs, *existing, readErr, DocumentUnknown), readErr
+		}
+		return obs, nil
 	}
 
 	body := map[string]any{
@@ -154,16 +157,37 @@ func (s *Service) sendLive(ctx context.Context, rec Record, payload AccrualPaylo
 		return createObs, err
 	}
 	if err := s.liveClient.Post(ctx, doc.RefKey); err != nil {
-		return Observation{
-			ObservedAt:     time.Now().UTC(),
-			Source:         "live-1c",
-			TransportState: TransportNeedsReconciliation,
-			DocumentState:  DocumentPending,
-			RefKey:         doc.RefKey,
-		}, err
+		return preserveLiveDocOnFailure(Observation{}, doc, err, DocumentPending), err
 	}
 	_, readObs, readErr := s.liveClient.ReadByRefKey(ctx, doc.RefKey)
-	return readObs, readErr
+	if readErr != nil {
+		return preserveLiveDocOnFailure(readObs, doc, readErr, DocumentPending), readErr
+	}
+	return readObs, nil
+}
+
+func preserveLiveDocOnFailure(obs Observation, doc ODataDocument, err error, fallbackDocState DocumentState) Observation {
+	if obs.ObservedAt.IsZero() {
+		obs.ObservedAt = time.Now().UTC()
+	}
+	if obs.Source == "" {
+		obs.Source = "live-1c"
+	}
+	if obs.TransportState == "" {
+		obs.TransportState = TransportNeedsReconciliation
+	}
+	if obs.RefKey == "" && doc.RefKey != "" {
+		obs.RefKey = doc.RefKey
+	}
+	if obs.InvoiceNumber == "" && doc.Number != "" {
+		obs.InvoiceNumber = doc.Number
+	}
+	if errors.Is(err, ErrRemoteNotFound) {
+		obs.DocumentState = DocumentMissing
+	} else if obs.DocumentState == "" {
+		obs.DocumentState = fallbackDocState
+	}
+	return obs
 }
 
 // RefreshStatus запрашивает текущее состояние счета в 1С без повторного создания.

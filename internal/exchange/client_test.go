@@ -32,6 +32,17 @@ func TestValidateConfigFailClosed(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "live missing external field fails closed",
+			cfg: Config{
+				Mode:          ModeLive,
+				LiveBaseURL:   "https://1cfresh.example/a/demo/odata/standard.odata",
+				LiveUsername:  "odata-svc",
+				LivePassword:  "synthetic-secret",
+				LiveEntitySet: "Document_Invoice",
+			},
+			wantErr: true,
+		},
+		{
 			name: "live complete config passes",
 			cfg: Config{
 				Mode:          ModeLive,
@@ -39,6 +50,7 @@ func TestValidateConfigFailClosed(t *testing.T) {
 				LiveUsername:  "odata-svc",
 				LivePassword:  "synthetic-secret",
 				LiveEntitySet: "Document_Invoice",
+				ExternalField: "KudaboxExternalId",
 			},
 			wantErr: false,
 		},
@@ -64,6 +76,9 @@ func TestValidateConfigFailClosed(t *testing.T) {
 			err := ValidateConfig(tc.cfg)
 			if tc.wantErr && !errors.Is(err, ErrInvalidConfig) {
 				t.Fatalf("ValidateConfig() error = %v, want ErrInvalidConfig", err)
+			}
+			if tc.name == "live missing external field fails closed" && !strings.Contains(err.Error(), "LEGACY_1C_EXTERNAL_FIELD") {
+				t.Fatalf("ValidateConfig() error = %v, want mention of LEGACY_1C_EXTERNAL_FIELD", err)
 			}
 			if !tc.wantErr && err != nil {
 				t.Fatalf("ValidateConfig() unexpected error: %v", err)
@@ -425,5 +440,139 @@ func TestSendLiveUsesConfiguredExternalFieldInPreflightAndCreateBody(t *testing.
 	}
 	if obs.DocumentState != DocumentIssued || obs.InvoiceNumber != "0000-000007" {
 		t.Fatalf("unexpected sendLive obs: %+v", obs)
+	}
+}
+
+func TestSendLivePreservesRefKeyOnPostAndReadBackFailures(t *testing.T) {
+	tests := []struct {
+		name           string
+		preflightDocs  []ODataDocument
+		postStatus     int
+		readStatus     int
+		wantErr        error
+		wantRefKey     string
+		wantInvoiceNum string
+		wantDocState   DocumentState
+	}{
+		{
+			name:         "create and post succeed then read-back 500 preserves created RefKey",
+			postStatus:   http.StatusOK,
+			readStatus:   http.StatusInternalServerError,
+			wantErr:      ErrNeedsReconciliation,
+			wantRefKey:   "11111111-2222-3333-4444-555555555555",
+			wantDocState: DocumentPending,
+		},
+		{
+			name:         "create and post succeed then read-back 404 preserves created RefKey as missing",
+			postStatus:   http.StatusOK,
+			readStatus:   http.StatusNotFound,
+			wantErr:      ErrRemoteNotFound,
+			wantRefKey:   "11111111-2222-3333-4444-555555555555",
+			wantDocState: DocumentMissing,
+		},
+		{
+			name:         "create succeeds then post 500 preserves created RefKey",
+			postStatus:   http.StatusInternalServerError,
+			readStatus:   http.StatusOK,
+			wantErr:      ErrNeedsReconciliation,
+			wantRefKey:   "11111111-2222-3333-4444-555555555555",
+			wantDocState: DocumentPending,
+		},
+		{
+			name: "preflight found then read-back 500 preserves existing RefKey and Number",
+			preflightDocs: []ODataDocument{
+				{RefKey: "22222222-3333-4444-5555-666666666666", Number: "0000-000099", Posted: true},
+			},
+			readStatus:     http.StatusInternalServerError,
+			wantErr:        ErrNeedsReconciliation,
+			wantRefKey:     "22222222-3333-4444-5555-666666666666",
+			wantInvoiceNum: "0000-000099",
+			wantDocState:   DocumentUnknown,
+		},
+		{
+			name: "preflight found then read-back 404 preserves existing RefKey as missing",
+			preflightDocs: []ODataDocument{
+				{RefKey: "22222222-3333-4444-5555-666666666666", Number: "0000-000099", Posted: true},
+			},
+			readStatus:     http.StatusNotFound,
+			wantErr:        ErrRemoteNotFound,
+			wantRefKey:     "22222222-3333-4444-5555-666666666666",
+			wantInvoiceNum: "0000-000099",
+			wantDocState:   DocumentMissing,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/Document_Invoice":
+					docs := tc.preflightDocs
+					if docs == nil {
+						docs = []ODataDocument{}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"value": docs})
+				case r.Method == http.MethodPost && r.URL.Path == "/Document_Invoice":
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(ODataDocument{
+						RefKey: "11111111-2222-3333-4444-555555555555",
+					})
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/Post()"):
+					w.WriteHeader(tc.postStatus)
+				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "guid'"):
+					w.WriteHeader(tc.readStatus)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			la, err := NewLiveAdapter(Config{
+				Mode:          ModeLive,
+				LiveBaseURL:   srv.URL,
+				LiveUsername:  "u",
+				LivePassword:  "p",
+				LiveEntitySet: "Document_Invoice",
+				ExternalField: "KudaboxExternalId",
+			}, srv.Client())
+			if err != nil {
+				t.Fatalf("NewLiveAdapter: %v", err)
+			}
+
+			svc := &Service{mode: ModeLive, liveClient: la}
+			obs, err := svc.sendLive(context.Background(), Record{ExternalID: "accrual-88"}, AccrualPayload{
+				ExternalID:      "accrual-88",
+				ContainerNumber: "CSQU3054383",
+				TotalMinor:      732000,
+				Currency:        "RUB",
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("sendLive() error = %v, want %v", err, tc.wantErr)
+			}
+			if obs.RefKey != tc.wantRefKey {
+				t.Fatalf("obs.RefKey = %q, want %q", obs.RefKey, tc.wantRefKey)
+			}
+			if obs.InvoiceNumber != tc.wantInvoiceNum {
+				t.Fatalf("obs.InvoiceNumber = %q, want %q", obs.InvoiceNumber, tc.wantInvoiceNum)
+			}
+			if obs.TransportState != TransportNeedsReconciliation {
+				t.Fatalf("obs.TransportState = %q, want %q", obs.TransportState, TransportNeedsReconciliation)
+			}
+			if obs.DocumentState != tc.wantDocState {
+				t.Fatalf("obs.DocumentState = %q, want %q", obs.DocumentState, tc.wantDocState)
+			}
+
+			persisted := ApplyObservation(Record{
+				AccrualID:      88,
+				ExternalID:     "accrual-88",
+				Mode:           ModeLive,
+				TransportState: TransportRequestInProgress,
+				DocumentState:  DocumentUnknown,
+			}, obs)
+			if persisted.CurrentRefKey != tc.wantRefKey || persisted.FirstObservedRefKey != tc.wantRefKey {
+				t.Fatalf("persisted RefKeys = (%q, %q), want %q", persisted.CurrentRefKey, persisted.FirstObservedRefKey, tc.wantRefKey)
+			}
+		})
 	}
 }

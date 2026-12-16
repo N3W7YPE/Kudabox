@@ -50,6 +50,7 @@ services:
       LEGACY_1C_URL: ${LEGACY_1C_URL:-}
       LEGACY_1C_USER: ${LEGACY_1C_USER:-}
       LEGACY_1C_PASSWORD: ${LEGACY_1C_PASSWORD:-}
+      LEGACY_1C_EXTERNAL_FIELD: ${LEGACY_1C_EXTERNAL_FIELD:-}
     ports:
       - "127.0.0.1:${APP_PORT:-8080}:8080"
     volumes:

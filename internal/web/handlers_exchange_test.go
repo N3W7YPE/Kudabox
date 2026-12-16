@@ -103,13 +103,19 @@ func TestAccrualsTemplateExchangeControlsZeroAndNonZero(t *testing.T) {
 	body := buf.String()
 
 	for _, want := range []string{
+		`data-integration-mode="mock"`,
+		`Режим 1С: mock (демо-заглушка)`,
 		`action="/accruals/1/exchange/send"`,
+		`Передать в 1С`,
 		`name="csrf_token" value="csrf-tok"`,
 		`name="operation_version" value="0"`,
 		`name="form_token" value="form-tok"`,
 		`Нулевое начисление (в 1С не передаётся)`,
 		`action="/accruals/2/exchange/refresh"`,
+		`Обновить статус`,
 		`name="operation_version" value="3"`,
+		`Требует сверки`,
+		`Режим: mock`,
 		`Не найден`,
 	} {
 		if !strings.Contains(body, want) {
@@ -344,11 +350,71 @@ func TestExchangeHTTPFlowZeroAccrualTokensStaleNotFoundAndPayloadMismatch(t *tes
 	loginClient(t, acc, baseURL, "accountant", testDemoPassword)
 	csrf := sessionCSRFForUser(t, pool, "accountant")
 
-	// 1. Zero accrual: send button hidden in /accruals, direct POST rejected with 400 and clear Russian message.
+	// 1. Zero accrual & mock badge: send button hidden in /accruals, mock badge rendered, direct POST rejected with 400 and clear Russian message.
 	_, listBody := getWithClient(t, acc, baseURL+"/accruals")
+	for _, want := range []string{
+		`data-integration-mode="mock"`,
+		`Режим 1С: mock (демо-заглушка)`,
+		`Не отправлялось`,
+		`Передать в 1С`,
+		`Нулевое начисление (в 1С не передаётся)`,
+	} {
+		if !strings.Contains(listBody, want) {
+			t.Fatalf("GET /accruals missing %q", want)
+		}
+	}
 	zeroSendPath := "/accruals/" + strconv.FormatInt(zeroID, 10) + "/exchange/send"
 	if strings.Contains(listBody, `action="`+zeroSendPath+`"`) {
 		t.Fatalf("zero accrual must not expose send form")
+	}
+
+	// 1a. Non-accountant role (terminal_worker) gets 403 on both send and refresh.
+	sendPath := "/accruals/" + strconv.FormatInt(nonZeroID, 10) + "/exchange/send"
+	refreshPath := "/accruals/" + strconv.FormatInt(nonZeroID, 10) + "/exchange/refresh"
+	terminal := newBrowser()
+	loginClient(t, terminal, baseURL, "terminal", testDemoPassword)
+	terminalCSRF := sessionCSRFForUser(t, pool, "terminal")
+
+	for _, endpoint := range []string{sendPath, refreshPath} {
+		resp := postForm(t, terminal, baseURL+endpoint, url.Values{
+			"csrf_token":        {terminalCSRF},
+			"operation_version": {"0"},
+			"form_token":        {"term-tok"},
+		})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("terminal_worker POST %s status = %d, want 403", endpoint, resp.StatusCode)
+		}
+	}
+
+	// 1b. Missing or invalid csrf_token gets 403 on both send and refresh.
+	for _, endpoint := range []string{sendPath, refreshPath} {
+		for _, tc := range []struct {
+			name string
+			vals url.Values
+		}{
+			{
+				name: "missing csrf_token",
+				vals: url.Values{
+					"operation_version": {"0"},
+					"form_token":        {"no-csrf-tok"},
+				},
+			},
+			{
+				name: "invalid csrf_token",
+				vals: url.Values{
+					"csrf_token":        {"invalid-csrf-token"},
+					"operation_version": {"0"},
+					"form_token":        {"bad-csrf-tok"},
+				},
+			},
+		} {
+			resp := postForm(t, acc, baseURL+endpoint, tc.vals)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("%s POST %s status = %d, want 403", tc.name, endpoint, resp.StatusCode)
+			}
+		}
 	}
 
 	resp := postForm(t, acc, baseURL+zeroSendPath, url.Values{
@@ -369,7 +435,6 @@ func TestExchangeHTTPFlowZeroAccrualTokensStaleNotFoundAndPayloadMismatch(t *tes
 	}
 
 	// 2. Non-zero accrual: form carries csrf_token, operation_version, form_token; missing/invalid tokens rejected.
-	sendPath := "/accruals/" + strconv.FormatInt(nonZeroID, 10) + "/exchange/send"
 	sendVersion := formFieldForAction(t, listBody, sendPath, "operation_version")
 	sendFormToken := formFieldForAction(t, listBody, sendPath, "form_token")
 	if sendVersion != "0" {
@@ -426,7 +491,20 @@ func TestExchangeHTTPFlowZeroAccrualTokensStaleNotFoundAndPayloadMismatch(t *tes
 
 	// 3. Refresh with valid tokens vs stale version -> 409; remote missing -> 303 + /accruals shows "Не найден" (no 404).
 	_, afterSendBody := getWithClient(t, acc, baseURL+"/accruals")
-	refreshPath := "/accruals/" + strconv.FormatInt(nonZeroID, 10) + "/exchange/refresh"
+	for _, want := range []string{
+		`data-integration-mode="mock"`,
+		`Режим 1С: mock (демо-заглушка)`,
+		`Выставлен`,
+		`Документ получен`,
+		`Режим: mock`,
+		`DEMO-0001`,
+		`action="` + refreshPath + `"`,
+		`Обновить статус`,
+	} {
+		if !strings.Contains(afterSendBody, want) {
+			t.Fatalf("GET /accruals after send missing %q", want)
+		}
+	}
 	refreshVersion := formFieldForAction(t, afterSendBody, refreshPath, "operation_version")
 	refreshFormToken := formFieldForAction(t, afterSendBody, refreshPath, "form_token")
 
