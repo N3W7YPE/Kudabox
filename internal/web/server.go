@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"kudabox/internal/containers"
 )
 
 const (
@@ -25,6 +27,10 @@ type Deps struct {
 	CheckReady func(context.Context) error
 	// DB задаёт пул PostgreSQL для сессий и чтения пользователей/ролей.
 	DB *pgxpool.Pool
+	// Store задаёт хранилище журнала и проекции контейнеров.
+	Store *containers.Store
+	// Gateway задаёт командный шлюз контейнеров.
+	Gateway *containers.Gateway
 	// PhotoDir задаёт закрытый каталог фото (вне web-root).
 	PhotoDir string
 	// SessionTTL задаёт срок жизни сессии; 0 означает 12 часов.
@@ -56,12 +62,18 @@ func newHandler(deps Deps) http.Handler {
 
 func routesMux(deps Deps) *http.ServeMux {
 	mux := http.NewServeMux()
+	handlers := newContainerHandlers(deps)
 	mux.HandleFunc("GET /healthz", handleHealthz)
 	mux.HandleFunc("GET /readyz", handleReadyz(deps.CheckReady))
 	mux.HandleFunc("GET /login", handleLoginGet)
 	mux.HandleFunc("POST /login", handleLoginPost)
 	mux.HandleFunc("POST /logout", handleLogout)
 	mux.HandleFunc("GET /photos/{id}", handlePhoto)
+	mux.HandleFunc("GET /", handlers.handleRoot)
+	mux.Handle("GET /containers", RequireRole(ActionReadCard)(http.HandlerFunc(handlers.handleList)))
+	mux.Handle("GET /containers/{number}", RequireRole(ActionReadCard)(http.HandlerFunc(handlers.handleCard)))
+	mux.Handle("POST /containers/{number}/gate-in", RequireRole(ActionRecordMovement)(http.HandlerFunc(handlers.handleGateIn)))
+	mux.Handle("GET /static/", staticFileServer())
 	return mux
 }
 
