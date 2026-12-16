@@ -11,7 +11,6 @@ import (
 
 	"kudabox/internal/containers"
 	"kudabox/internal/imports"
-	"kudabox/internal/leases"
 )
 
 const (
@@ -33,8 +32,6 @@ type Deps struct {
 	Store *containers.Store
 	// Gateway задаёт командный шлюз контейнеров.
 	Gateway *containers.Gateway
-	// Leases задаёт хранилище аренды и начислений.
-	Leases *leases.Store
 	// PhotoDir задаёт закрытый каталог фото (вне web-root).
 	PhotoDir string
 	// SessionTTL задаёт срок жизни сессии; 0 означает 12 часов.
@@ -99,12 +96,6 @@ func routesMux(deps Deps) *http.ServeMux {
 	mux.Handle("POST /imports/events/confirm", RequireRole(ActionRecordMovement)(http.HandlerFunc(eventsHandler.handleEventsConfirm)))
 	mux.Handle("POST /reviews/{id}/accept", RequireRole(ActionReviewOperationalConflict)(http.HandlerFunc(eventsHandler.handleReviewAccept)))
 	mux.Handle("POST /reviews/{id}/reject", RequireRole(ActionReviewOperationalConflict)(http.HandlerFunc(eventsHandler.handleReviewReject)))
-
-	leaseHandler := newLeaseHandlers(deps, handlers)
-	mux.Handle("POST /containers/{number}/lease/issue", RequireRole(ActionIssueLease)(http.HandlerFunc(leaseHandler.handleIssueLease)))
-	mux.Handle("POST /leases/{id}/return", RequireRole(ActionReturnLease)(http.HandlerFunc(leaseHandler.handleReturnLease)))
-	mux.Handle("GET /accruals", RequireRole(ActionReadAccrual)(http.HandlerFunc(leaseHandler.handleListAccruals)))
-
 	mux.Handle("GET /static/", staticFileServer())
 	return mux
 }
