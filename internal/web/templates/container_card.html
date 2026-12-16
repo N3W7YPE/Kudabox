@@ -1,0 +1,183 @@
+{{define "content"}}
+<article class="container-card" data-container-number="{{.Number}}">
+  <header class="page-header">
+    <div>
+      <p class="breadcrumb"><a href="/containers">← Парк контейнеров</a></p>
+      <h1>{{.Number}}</h1>
+      {{if .SizeTypeCode}}<p class="muted">Тип: {{.SizeTypeCode}}</p>{{end}}
+      <p class="muted">Роль: {{.RoleLabel}}</p>
+    </div>
+    <p class="availability-badge" data-availability-reason="{{.AvailabilityReason}}">
+      Доступность: {{.AvailabilityLabel}}{{if .AvailabilityReason}} <code>{{.AvailabilityReason}}</code>{{end}}
+    </p>
+  </header>
+
+  <section class="axes-section" aria-labelledby="axes-heading">
+    <h2 id="axes-heading">Состояние контейнера</h2>
+    <dl class="axes">
+      <div class="axis" data-axis="location">
+        <dt>Местонахождение</dt>
+        <dd>
+          <strong data-value="{{.LocationAxis.ValueCode}}">{{.LocationAxis.ValueLabel}}</strong>
+          {{if .LocationAxis.Extra}}<span>{{.LocationAxis.Extra}}</span>{{end}}
+          {{if .LocationAxis.HasEvent}}
+          <span class="provenance">Событие №{{.LocationAxis.EventID}} · <time datetime="{{.LocationAxis.EventAtISO}}">{{.LocationAxis.EventAtDisplay}}</time></span>
+          {{else}}<span class="muted">Нет подтверждающего события</span>{{end}}
+        </dd>
+      </div>
+      <div class="axis" data-axis="load">
+        <dt>Гружёность</dt>
+        <dd>
+          <strong data-value="{{.LoadAxis.ValueCode}}">{{.LoadAxis.ValueLabel}}</strong>
+          {{if .LoadAxis.HasEvent}}
+          <span class="provenance">Событие №{{.LoadAxis.EventID}} · <time datetime="{{.LoadAxis.EventAtISO}}">{{.LoadAxis.EventAtDisplay}}</time></span>
+          {{else}}<span class="muted">Нет подтверждающего события</span>{{end}}
+        </dd>
+      </div>
+      <div class="axis" data-axis="trip">
+        <dt>Перевозка</dt>
+        <dd>
+          <strong data-value="{{.TripAxis.ValueCode}}">{{.TripAxis.ValueLabel}}</strong>
+          {{if .TripAxis.Extra}}<span>{{.TripAxis.Extra}}</span>{{end}}
+          {{if .TripAxis.HasEvent}}
+          <span class="provenance">Событие №{{.TripAxis.EventID}} · <time datetime="{{.TripAxis.EventAtISO}}">{{.TripAxis.EventAtDisplay}}</time></span>
+          {{else}}<span class="muted">Нет подтверждающего события</span>{{end}}
+        </dd>
+      </div>
+      <div class="axis" data-axis="tech">
+        <dt>Техническое состояние</dt>
+        <dd>
+          <strong data-value="{{.TechAxis.ValueCode}}">{{.TechAxis.ValueLabel}}</strong>
+          {{if .TechAxis.HasEvent}}
+          <span class="provenance">Событие №{{.TechAxis.EventID}} · <time datetime="{{.TechAxis.EventAtISO}}">{{.TechAxis.EventAtDisplay}}</time></span>
+          {{else}}<span class="muted">Нет подтверждающего события</span>{{end}}
+        </dd>
+      </div>
+    </dl>
+  </section>
+
+  {{if .CanRecordMovement}}
+  <section class="event-form-section" aria-labelledby="gate-in-heading">
+    <h2 id="gate-in-heading">Отметить прибытие (GATE_IN)</h2>
+    {{if .GateInError}}<p class="form-error" role="alert">{{.GateInError}}</p>{{end}}
+    <form method="post" action="/containers/{{.Number}}/gate-in" class="event-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="operation_version" value="{{.Version}}">
+      <div class="field">
+        <label for="facility_id">Площадка прибытия</label>
+        <select id="facility_id" name="facility_id" required>
+          <option value="">— выберите площадку —</option>
+          {{range .Facilities}}
+          <option value="{{.ID}}"{{if eq .ID $.Form.FacilityID}} selected{{end}}>{{.NameDisplay}} ({{.TypeLabel}})</option>
+          {{end}}
+        </select>
+      </div>
+      <div class="field">
+        <label for="load_status">Гружёность</label>
+        <select id="load_status" name="load_status" required>
+          <option value="">— выберите —</option>
+          <option value="empty"{{if eq .Form.LoadStatus "empty"}} selected{{end}}>Порожний</option>
+          <option value="full"{{if eq .Form.LoadStatus "full"}} selected{{end}}>Гружёный</option>
+          <option value="unknown"{{if eq .Form.LoadStatus "unknown"}} selected{{end}}>Неизвестно</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="fact_date">Дата факта</label>
+        <input id="fact_date" name="fact_date" type="date" value="{{.Form.FactDate}}">
+        <p class="hint">Если пусто — будет записано текущее время.</p>
+      </div>
+      <div class="field">
+        <label for="reason">Причина / комментарий</label>
+        <input id="reason" name="reason" type="text" value="{{.Form.Reason}}" autocomplete="off">
+      </div>
+      <button type="submit" class="primary">Отметить прибытие</button>
+    </form>
+  </section>
+  {{else}}
+  <p class="hint">Форма прибытия доступна только диспетчеру.</p>
+  {{end}}
+
+  {{if .Finance.Visible}}
+  <section class="finance-section" aria-labelledby="finance-heading">
+    <h2 id="finance-heading">Финансы</h2>
+    {{if .Finance.HasLease}}
+    <div class="finance-block" data-finance="lease">
+      <h3>Аренда</h3>
+      <dl class="finance-list">
+        <div><dt>Арендатор</dt><dd>{{.Finance.Lessee}}</dd></div>
+        <div><dt>Выдача</dt><dd>{{.Finance.IssuedOn}}</dd></div>
+        <div><dt>Возврат</dt><dd>{{if .Finance.ReturnedOn}}{{.Finance.ReturnedOn}}{{else}}не возвращена{{end}}</dd></div>
+        <div><dt>Ставка в день</dt><dd><data value="{{.Finance.DailyRateMinor}}">{{.Finance.DailyRateText}}</data></dd></div>
+      </dl>
+    </div>
+    {{end}}
+    {{if .Finance.HasAccrual}}
+    <div class="finance-block" data-finance="accrual">
+      <h3>Начисление {{.Finance.AccrualNumber}}</h3>
+      <dl class="finance-list">
+        <div><dt>База</dt><dd><data value="{{.Finance.AccrualBaseMinor}}">{{.Finance.AccrualBaseText}}</data></dd></div>
+        <div><dt>НДС</dt><dd><data value="{{.Finance.AccrualVatMinor}}">{{.Finance.AccrualVatText}}</data></dd></div>
+        <div><dt>Итого</dt><dd><data value="{{.Finance.AccrualTotalMinor}}">{{.Finance.AccrualTotalText}}</data></dd></div>
+      </dl>
+    </div>
+    {{end}}
+    {{if .Finance.HasRepair}}
+    <div class="finance-block" data-finance="repair">
+      <h3>Ремонт</h3>
+      <dl class="finance-list">
+        {{if .Finance.RepairCostKnown}}
+        <div><dt>Стоимость</dt><dd><data value="{{.Finance.RepairCostMinor}}">{{.Finance.RepairCostText}}</data></dd></div>
+        {{else}}
+        <div><dt>Стоимость</dt><dd>Ожидает подтверждения</dd></div>
+        {{end}}
+        {{if .Finance.RepairShareConfirmed}}
+        <div><dt>Доля компании</dt><dd><data value="{{.Finance.RepairShareMinor}}">{{.Finance.RepairShareText}}</data></dd></div>
+        {{end}}
+        <div><dt>Плательщик</dt><dd>{{.Finance.RepairPayer}}</dd></div>
+      </dl>
+    </div>
+    {{end}}
+  </section>
+  {{end}}
+
+  <section class="timeline-section" aria-labelledby="timeline-heading">
+    <h2 id="timeline-heading">История событий</h2>
+    {{if .Timeline}}
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Хронология событий контейнера">
+      <table class="timeline-table">
+        <thead>
+          <tr>
+            <th scope="col">№</th>
+            <th scope="col">Событие</th>
+            <th scope="col">Факт</th>
+            <th scope="col">Внесено</th>
+            <th scope="col">Автор</th>
+            <th scope="col">Источник</th>
+            <th scope="col">Причина</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Timeline}}
+          <tr data-event-id="{{.ID}}" data-append-seq="{{.AppendSeq}}">
+            <th scope="row">#{{.AppendSeq}} <span class="muted">ID {{.ID}}</span></th>
+            <td>
+              <strong>{{.TypeLabel}}</strong> <code>{{.Type}}</code>
+              <span class="muted">{{.PlannedLabel}}</span>
+              {{if .PayloadPretty}}<details><summary>Данные события</summary><pre>{{.PayloadPretty}}</pre></details>{{else if .PayloadHidden}}<span class="muted">Данные события скрыты для вашей роли</span>{{end}}
+            </td>
+            <td><time datetime="{{.FactISO}}">{{.FactDisplay}}</time>{{if .DateOnly}} <span class="muted">(дата)</span>{{end}}</td>
+            <td><time datetime="{{.RecordedISO}}">{{.RecordedShow}}</time></td>
+            <td>{{.Author}}</td>
+            <td>{{.SourceLabel}} <code>{{.Source}}</code>{{if .SourceRef}} <span class="muted">{{.SourceRef}}</span>{{end}}</td>
+            <td>{{if .Reason}}{{.Reason}}{{else}}<span class="muted">—</span>{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <p class="empty-state">Событий пока нет.</p>
+    {{end}}
+  </section>
+</article>
+{{end}}
