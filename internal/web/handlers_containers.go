@@ -175,6 +175,7 @@ type containerListPage struct {
 	Title                string
 	Role                 string
 	RoleLabel            string
+	CanReadAccrual       bool
 	Filter               listFilterState
 	FilterFacilityOption int64
 	Facilities           []facilityOption
@@ -232,16 +233,23 @@ type financeView struct {
 	Lessee               string
 	IssuedOn             string
 	ReturnedOn           string
+	FreeDays             int
 	DailyRateMinor       int64
 	DailyRateText        string
+	LeaseIssueEventID    int64
+	LeaseReturnEventID   int64
 	HasAccrual           bool
 	AccrualNumber        string
+	AccrualPaidDays      int
+	AccrualFreeDays      int
 	AccrualBaseMinor     int64
 	AccrualVatMinor      int64
 	AccrualTotalMinor    int64
 	AccrualBaseText      string
 	AccrualVatText       string
 	AccrualTotalText     string
+	AccrualIssueEventID  int64
+	AccrualReturnEventID int64
 	HasRepair            bool
 	RepairCostKnown      bool
 	RepairCostMinor      int64
@@ -307,6 +315,42 @@ type correctionFormState struct {
 	Reason         string
 }
 
+type activeLeaseView struct {
+	ID       int64
+	IssuedOn string
+}
+
+type pendingReviewView struct {
+	ID              int64
+	EventType       string
+	EventTypeLabel  string
+	PendingReason   string
+	ReasonLabel     string
+	FactDisplay     string
+	Source          string
+	SourceLabel     string
+	ExternalID      string
+	ExistingEventID int64
+	RejectOnly      bool
+	RejectOnlyNote  string
+	CanReject       bool
+}
+
+type leaseIssueFormState struct {
+	Submitted bool
+	Lessee    string
+	IssuedOn  string
+	FreeDays  string
+	RateMinor string
+}
+
+type leaseReturnFormState struct {
+	Submitted  bool
+	ReturnedOn string
+	FacilityID int64
+	LoadStatus string
+}
+
 type cardFormSubmission struct {
 	GateIn       gateInFormState
 	GateOut      gateOutFormState
@@ -314,6 +358,8 @@ type cardFormSubmission struct {
 	TripReleased tripReleasedFormState
 	Inventory    inventoryFormState
 	Correction   correctionFormState
+	LeaseIssue   leaseIssueFormState
+	LeaseReturn  leaseReturnFormState
 }
 
 type containerCardPage struct {
@@ -337,6 +383,12 @@ type containerCardPage struct {
 	CanInventory          bool
 	CanCorrectOperational bool
 	CanCorrectFinancial   bool
+	CanIssueLease         bool
+	CanReturnLease        bool
+	CanReadAccrual        bool
+	CanReviewConflict     bool
+	ActiveLease           *activeLeaseView
+	PendingReviews        []pendingReviewView
 	CSRFToken             string
 	FormToken             string
 	Version               int64
@@ -346,6 +398,8 @@ type containerCardPage struct {
 	TripReleasedForm      tripReleasedFormState
 	InventoryForm         inventoryFormState
 	CorrectionForm        correctionFormState
+	LeaseIssueForm        leaseIssueFormState
+	LeaseReturnForm       leaseReturnFormState
 	GateInError           string
 	FormErrors            map[string]string
 	Finance               financeView
@@ -571,6 +625,7 @@ func (h *containerHandlers) handleList(w http.ResponseWriter, r *http.Request) {
 		Title:                "Парк контейнеров - Kudabox",
 		Role:                 role,
 		RoleLabel:            ruRole(role),
+		CanReadAccrual:       Can(role, ActionReadAccrual) && FieldVisible(role, FieldMoney),
 		Filter:               filter,
 		FilterFacilityOption: selectedFacilityID,
 		Facilities:           facilities,
@@ -813,6 +868,14 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 	if err != nil {
 		return containerCardPage{}, false, err
 	}
+	activeLease, err := loadCardActiveLease(ctx, tx, containerID)
+	if err != nil {
+		return containerCardPage{}, false, err
+	}
+	pendingReviews, err := loadCardPendingReviews(ctx, tx, containerID, Can(role, ActionReviewOperationalConflict))
+	if err != nil {
+		return containerCardPage{}, false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return containerCardPage{}, false, fmt.Errorf("commit card snapshot: %w", err)
 	}
@@ -857,6 +920,19 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 		correctionForm.TechCondition = techCondition
 		correctionForm.FacilityID = axisEventID(facilityID)
 		correctionForm.LastFacilityID = axisEventID(lastFacilityID)
+	}
+	leaseIssueForm := forms.LeaseIssue
+	if !leaseIssueForm.Submitted && leaseIssueForm.FreeDays == "" {
+		leaseIssueForm.FreeDays = "0"
+	}
+	leaseReturnForm := forms.LeaseReturn
+	if !leaseReturnForm.Submitted {
+		if leaseReturnForm.FacilityID == 0 && facilityID != nil {
+			leaseReturnForm.FacilityID = *facilityID
+		}
+		if leaseReturnForm.LoadStatus == "" {
+			leaseReturnForm.LoadStatus = "empty"
+		}
 	}
 
 	page := containerCardPage{
@@ -914,6 +990,12 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 		CanInventory:          Can(role, ActionOpeningInventory),
 		CanCorrectOperational: Can(role, ActionCorrectOperational),
 		CanCorrectFinancial:   Can(role, ActionCorrectFinancial),
+		CanIssueLease:         Can(role, ActionIssueLease),
+		CanReturnLease:        Can(role, ActionReturnLease),
+		CanReadAccrual:        Can(role, ActionReadAccrual) && FieldVisible(role, FieldMoney),
+		CanReviewConflict:     Can(role, ActionReviewOperationalConflict),
+		ActiveLease:           activeLease,
+		PendingReviews:        pendingReviews,
 		CSRFToken:             csrfToken,
 		FormToken:             formToken,
 		Version:               version,
@@ -923,6 +1005,8 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 		TripReleasedForm:      releasedForm,
 		InventoryForm:         inventoryForm,
 		CorrectionForm:        correctionForm,
+		LeaseIssueForm:        leaseIssueForm,
+		LeaseReturnForm:       leaseReturnForm,
 		FormErrors:            map[string]string{},
 		Finance:               finance,
 	}
@@ -984,6 +1068,127 @@ func loadCardTimeline(ctx context.Context, tx pgx.Tx, containerID int64, canView
 	return timeline, nil
 }
 
+func loadCardActiveLease(ctx context.Context, tx pgx.Tx, containerID int64) (*activeLeaseView, error) {
+	var v activeLeaseView
+	err := tx.QueryRow(ctx, `
+		SELECT id, issued_on::text
+		FROM leases
+		WHERE container_id = $1 AND status = 'active'
+		ORDER BY id DESC
+		LIMIT 1`, containerID).Scan(&v.ID, &v.IssuedOn)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("query active lease: %w", err)
+	}
+	return &v, nil
+}
+
+func loadCardPendingReviews(ctx context.Context, tx pgx.Tx, containerID int64, canReviewConflict bool) ([]pendingReviewView, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT er.id,
+		       COALESCE(er.candidate_payload->>'event_type', ''),
+		       COALESCE(er.candidate_payload->>'pending_reason', ''),
+		       COALESCE(er.candidate_payload->>'fact_date', ''),
+		       COALESCE((er.candidate_payload->>'date_only')::boolean, FALSE),
+		       er.source,
+		       er.external_id,
+		       CASE WHEN (er.candidate_payload->>'existing_event_id') ~ '^[0-9]+$'
+		            THEN (er.candidate_payload->>'existing_event_id')::bigint
+		            ELSE 0 END,
+		       COALESCE(ce.container_id, 0)
+		FROM event_reviews er
+		LEFT JOIN container_events ce
+		  ON ce.id = CASE WHEN (er.candidate_payload->>'existing_event_id') ~ '^[0-9]+$'
+		                  THEN (er.candidate_payload->>'existing_event_id')::bigint
+		                  ELSE NULL END
+		WHERE er.container_id = $1 AND er.status = 'pending'
+		ORDER BY er.id ASC`, containerID)
+	if err != nil {
+		return nil, fmt.Errorf("query pending reviews: %w", err)
+	}
+	defer rows.Close()
+
+	var list []pendingReviewView
+	for rows.Next() {
+		var (
+			item                pendingReviewView
+			factRaw             string
+			dateOnly            bool
+			existingContainerID int64
+		)
+		if err := rows.Scan(
+			&item.ID, &item.EventType, &item.PendingReason, &factRaw, &dateOnly,
+			&item.Source, &item.ExternalID, &item.ExistingEventID, &existingContainerID,
+		); err != nil {
+			return nil, fmt.Errorf("scan pending review: %w", err)
+		}
+		item.EventTypeLabel = ruEventType(item.EventType)
+		item.ReasonLabel = ruPendingReviewReason(item.PendingReason)
+		item.FactDisplay = formatReviewFactTime(factRaw, dateOnly)
+		item.SourceLabel = ruSource(item.Source)
+
+		isOperational := isOperationalReviewEventType(item.EventType)
+		isLeaseReturn := item.EventType == string(domain.EventLeaseReturned)
+		isCrossContainer := existingContainerID > 0 && existingContainerID != containerID
+		item.CanReject = canReviewConflict && (isOperational || isLeaseReturn)
+
+		switch {
+		case isLeaseReturn:
+			item.RejectOnly = true
+			item.RejectOnlyNote = "Возврат из аренды (LEASE_RETURNED) на сверке можно только отклонить: принятие через операционную сверку недоступно, так как возврат закрывает аренду и создаёт начисление. Отклоните запись для снятия статуса «На сверке»; если возврат валиден, закройте аренду датой без конфликта с более поздними событиями либо передайте корректировку периода бухгалтеру."
+		case isCrossContainer:
+			item.RejectOnly = true
+			item.RejectOnlyNote = "Конфликт external_id между контейнерами можно только отклонить; принятие недоступно."
+		}
+		list = append(list, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read pending reviews: %w", err)
+	}
+	return list, nil
+}
+
+func isOperationalReviewEventType(eventType string) bool {
+	switch domain.EventType(eventType) {
+	case domain.EventGateIn, domain.EventGateOut, domain.EventTripAssigned, domain.EventTripReleased, domain.EventCorrection:
+		return true
+	default:
+		return false
+	}
+}
+
+func ruPendingReviewReason(code string) string {
+	switch code {
+	case "late_or_ambiguous_fact":
+		return "Поздний или неоднозначный факт (конфликт по дате)"
+	case "external_id_conflict":
+		return "Конфликт внешнего идентификатора (external_id)"
+	default:
+		return code
+	}
+}
+
+func formatReviewFactTime(factRaw string, dateOnly bool) string {
+	trimmed := strings.TrimSpace(factRaw)
+	if trimmed == "" {
+		return ""
+	}
+	if dateOnly {
+		if t, err := time.Parse("2006-01-02", trimmed); err == nil {
+			display, _ := formatFactTime(t, true)
+			return display
+		}
+		return trimmed
+	}
+	if t, err := time.Parse(time.RFC3339Nano, trimmed); err == nil {
+		display, _ := formatFactTime(t, false)
+		return display
+	}
+	return trimmed
+}
+
 func loadCardFinance(ctx context.Context, tx pgx.Tx, containerID int64, role string) (financeView, error) {
 	f := financeView{Visible: FieldVisible(role, FieldMoney)}
 	if !f.Visible {
@@ -991,22 +1196,28 @@ func loadCardFinance(ctx context.Context, tx pgx.Tx, containerID int64, role str
 	}
 	var (
 		lessee, issuedOn, returnedOn string
+		freeDays                     int
 		dailyRate                    int64
+		leaseIssueEventID            *int64
+		leaseReturnEventID           *int64
 	)
 	err := tx.QueryRow(ctx, `
-		SELECT lessee, issued_on::text, COALESCE(returned_on::text, ''), daily_rate_minor
+		SELECT lessee, issued_on::text, COALESCE(returned_on::text, ''), free_days, daily_rate_minor, issued_event_id, returned_event_id
 		FROM leases
 		WHERE container_id = $1
 		ORDER BY (status = 'active') DESC, issued_on DESC, id DESC
-		LIMIT 1`, containerID).Scan(&lessee, &issuedOn, &returnedOn, &dailyRate)
+		LIMIT 1`, containerID).Scan(&lessee, &issuedOn, &returnedOn, &freeDays, &dailyRate, &leaseIssueEventID, &leaseReturnEventID)
 	if err == nil {
 		f.HasLease = true
 		if FieldVisible(role, FieldDailyRateMinor) {
 			f.Lessee = lessee
 			f.IssuedOn = issuedOn
 			f.ReturnedOn = returnedOn
+			f.FreeDays = freeDays
 			f.DailyRateMinor = dailyRate
 			f.DailyRateText = formatMoneyMinor(dailyRate, "RUB")
+			f.LeaseIssueEventID = axisEventID(leaseIssueEventID)
+			f.LeaseReturnEventID = axisEventID(leaseReturnEventID)
 		}
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return f, fmt.Errorf("query card lease: %w", err)
@@ -1014,25 +1225,31 @@ func loadCardFinance(ctx context.Context, tx pgx.Tx, containerID int64, role str
 
 	var (
 		number, currency                string
+		paidDays, freeDaysApplied       int
 		baseMinor, vatMinor, totalMinor int64
+		accrualIssueID, accrualReturnID *int64
 	)
 	err = tx.QueryRow(ctx, `
-		SELECT a.number, a.base_minor, a.vat_minor, a.total_minor, a.currency
+		SELECT a.number, a.paid_days, a.free_days_applied, a.base_minor, a.vat_minor, a.total_minor, a.currency, a.issue_event_id, a.return_event_id
 		FROM accruals a
 		JOIN leases l ON l.id = a.lease_id
 		WHERE l.container_id = $1
 		ORDER BY a.id DESC
-		LIMIT 1`, containerID).Scan(&number, &baseMinor, &vatMinor, &totalMinor, &currency)
+		LIMIT 1`, containerID).Scan(&number, &paidDays, &freeDaysApplied, &baseMinor, &vatMinor, &totalMinor, &currency, &accrualIssueID, &accrualReturnID)
 	if err == nil {
 		f.HasAccrual = true
 		if FieldVisible(role, FieldTotalMinor) {
 			f.AccrualNumber = number
+			f.AccrualPaidDays = paidDays
+			f.AccrualFreeDays = freeDaysApplied
 			f.AccrualBaseMinor = baseMinor
 			f.AccrualVatMinor = vatMinor
 			f.AccrualTotalMinor = totalMinor
 			f.AccrualBaseText = formatMoneyMinor(baseMinor, currency)
 			f.AccrualVatText = formatMoneyMinor(vatMinor, currency)
 			f.AccrualTotalText = formatMoneyMinor(totalMinor, currency)
+			f.AccrualIssueEventID = axisEventID(accrualIssueID)
+			f.AccrualReturnEventID = axisEventID(accrualReturnID)
 		}
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return f, fmt.Errorf("query card accrual: %w", err)
@@ -1187,6 +1404,19 @@ func (h *containerHandlers) lookupContainerID(ctx context.Context, number string
 	return containerID, nil
 }
 
+func verifyContainerCommandLock(ctx context.Context, tx *containers.Tx, locked containers.Container, actorID int64, action string, token OperationToken) error {
+	if err := authorizeCommandActor(ctx, tx, actorID, action, locked.ID, locked.ID); err != nil {
+		return err
+	}
+	var currentVersion int64
+	if err := tx.QueryRow(ctx, `
+		SELECT COALESCE((SELECT version FROM container_state WHERE container_id = $1), 0)`,
+		locked.ID).Scan(&currentVersion); err != nil {
+		return fmt.Errorf("load current operation version: %w", err)
+	}
+	return ValidateOperationToken(token, currentVersion)
+}
+
 func (h *containerHandlers) executeContainerCommand(
 	r *http.Request,
 	number string,
@@ -1213,20 +1443,11 @@ func (h *containerHandlers) executeContainerCommand(
 	}
 	sourceRef, externalID := formEventIdentity(kind, operationToken)
 	return h.gateway.WithCommand(ctx, containerID, containers.Actor{ID: actorID, Role: role}, func(tx *containers.Tx, locked containers.Container) error {
-		if err := authorizeCommandActor(ctx, tx, actorID, action, locked.ID, locked.ID); err != nil {
+		if err := verifyContainerCommandLock(ctx, tx, locked, actorID, action, token); err != nil {
 			return err
 		}
 		if locked.ContainerNumber != number {
 			return fmt.Errorf("%w: container number mismatch", containers.ErrInvalid)
-		}
-		var currentVersion int64
-		if err := tx.QueryRow(ctx, `
-			SELECT COALESCE((SELECT version FROM container_state WHERE container_id = $1), 0)`,
-			locked.ID).Scan(&currentVersion); err != nil {
-			return fmt.Errorf("load current operation version: %w", err)
-		}
-		if err := ValidateOperationToken(token, currentVersion); err != nil {
-			return err
 		}
 		event, err := build(ctx, tx, locked)
 		if err != nil {
