@@ -416,9 +416,10 @@ func (h *surveyHandlers) buildSurveyPage(ctx context.Context, r *http.Request, c
 			returnEventDisplay = display
 		}
 	}
-	if !submitted || form.ReturnEventID <= 0 {
-		form.ReturnEventID = returnEventID
-	}
+	// Hidden return_event_id and operation_version always reflect the current
+	// projection, including on 409 error pages, so resubmitting a corrected
+	// form works. Only user-visible fields are preserved from the submission.
+	form.ReturnEventID = returnEventID
 	if !submitted {
 		form.Verdict = ""
 	}
@@ -470,6 +471,19 @@ func authorizeSurveyRead(r *http.Request, containerID int64) error {
 		return err
 	}
 	return AuthorizeRequest(r, ActionUploadPhoto, scope)
+}
+
+func ruSurveyVerdict(verdict string) string {
+	switch verdict {
+	case "wear":
+		return "Нормальный износ"
+	case "damage":
+		return "Повреждение"
+	case "bad_repair":
+		return "Некачественный ремонт"
+	default:
+		return verdict
+	}
 }
 
 func multipartValue(r *http.Request, name string) string {

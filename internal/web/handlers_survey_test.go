@@ -342,6 +342,15 @@ func TestSurveySuccessPhotoRouteAndCardAction(t *testing.T) {
 	if !strings.Contains(cardAfter, `data-value="damaged"`) {
 		t.Fatalf("card after survey missing damaged technical condition")
 	}
+	if !strings.Contains(cardAfter, fmt.Sprintf(`href="/photos/%d"`, photoID)) {
+		t.Fatalf("card after survey missing photo link /photos/%d", photoID)
+	}
+	if !strings.Contains(cardAfter, "Фото осмотра") {
+		t.Fatalf("card after survey missing survey photo block")
+	}
+	if !strings.Contains(cardAfter, "Данные события скрыты для вашей роли") {
+		t.Fatalf("terminal card timeline payload should remain hidden")
+	}
 
 	// Photo route returns stored image with safe headers.
 	photoResp, photoBody := getWithClient(t, terminal, fmt.Sprintf("%s/photos/%d", env.baseURL, photoID))
@@ -375,6 +384,44 @@ func TestSurveySuccessPhotoRouteAndCardAction(t *testing.T) {
 	lmPhotoResp, _ := getWithClient(t, leaseMgr, fmt.Sprintf("%s/photos/%d", env.baseURL, photoID))
 	if lmPhotoResp.StatusCode != http.StatusForbidden {
 		t.Fatalf("lease_mgr GET photo status = %d, want 403", lmPhotoResp.StatusCode)
+	}
+	_, lmCard := getWithClient(t, leaseMgr, env.baseURL+"/containers/CSQU3054383")
+	if strings.Contains(lmCard, "/photos/") {
+		t.Fatalf("lease_manager card exposed survey photo link/href")
+	}
+	for _, tc := range []struct {
+		name     string
+		username string
+	}{
+		{"dispatcher", "dispatcher"},
+		{"accountant", "accountant"},
+	} {
+		client := newBrowser()
+		loginClient(t, client, env.baseURL, tc.username, testDemoPassword)
+		_, card := getWithClient(t, client, env.baseURL+"/containers/CSQU3054383")
+		photoHref := fmt.Sprintf(`href="/photos/%d"`, photoID)
+		if !strings.Contains(card, photoHref) {
+			t.Fatalf("%s card missing survey photo link %s", tc.name, photoHref)
+		}
+		pResp, _ := getWithClient(t, client, fmt.Sprintf("%s/photos/%d", env.baseURL, photoID))
+		if pResp.StatusCode != http.StatusOK {
+			t.Fatalf("%s GET survey photo status = %d, want 200", tc.name, pResp.StatusCode)
+		}
+	}
+
+	// A new browser session after a server restart still reaches the photo from the card.
+	restartDeps := Deps{DB: env.pool, PhotoDir: env.photoDir}
+	restartTS := startTestServer(t, withMiddleware(restartDeps, routesMux(restartDeps)))
+	restartedTerminal := newBrowser()
+	loginClient(t, restartedTerminal, restartTS.URL, "terminal", testDemoPassword)
+	_, restartedCard := getWithClient(t, restartedTerminal, restartTS.URL+"/containers/CSQU3054383")
+	photoHref := fmt.Sprintf(`href="/photos/%d"`, photoID)
+	if !strings.Contains(restartedCard, photoHref) {
+		t.Fatalf("restarted-session card missing survey photo link %s", photoHref)
+	}
+	restartedPhotoResp, restartedPhotoBody := getWithClient(t, restartedTerminal, restartTS.URL+fmt.Sprintf("/photos/%d", photoID))
+	if restartedPhotoResp.StatusCode != http.StatusOK || !bytes.Equal([]byte(restartedPhotoBody), storedBytes) {
+		t.Fatalf("restarted-session photo fetch = %d/%d bytes, want 200 matching stored photo", restartedPhotoResp.StatusCode, len(restartedPhotoBody))
 	}
 
 	// Direct filesystem/web paths do not expose photos.
@@ -656,6 +703,13 @@ func TestSurveyRBACCSRFStaleStateAndReturnEventConflicts(t *testing.T) {
 	if !strings.Contains(wrongTypeBody, "Событие другого типа") {
 		t.Fatalf("wrong event type error did not preserve description")
 	}
+	wrongTypeHidden := surveyFormHidden(t, wrongTypeBody)
+	if wrongTypeHidden["return_event_id"] != strconv.FormatInt(env.returnEventID, 10) {
+		t.Fatalf("wrong-type error form return_event_id = %q, want current projection %d", wrongTypeHidden["return_event_id"], env.returnEventID)
+	}
+	if wrongTypeHidden["operation_version"] != strconv.FormatInt(currentStateVersion(t, env.pool, env.containerID), 10) {
+		t.Fatalf("wrong-type error form version = %q, want current version", wrongTypeHidden["operation_version"])
+	}
 
 	_, otherReturnEventID, _ := env.issueAndReturn(t, "CSQU3050080", 1, 2)
 	foreignFields := surveyFields(freshHidden, "wear", "", "", "Событие чужого контейнера")
@@ -666,6 +720,13 @@ func TestSurveyRBACCSRFStaleStateAndReturnEventConflicts(t *testing.T) {
 	}
 	if !strings.Contains(foreignBody, "Событие чужого контейнера") {
 		t.Fatalf("foreign event error did not preserve description")
+	}
+	foreignHidden := surveyFormHidden(t, foreignBody)
+	if foreignHidden["return_event_id"] != strconv.FormatInt(env.returnEventID, 10) {
+		t.Fatalf("foreign error form return_event_id = %q, want current projection %d", foreignHidden["return_event_id"], env.returnEventID)
+	}
+	if foreignHidden["operation_version"] != strconv.FormatInt(currentStateVersion(t, env.pool, env.containerID), 10) {
+		t.Fatalf("foreign error form version = %q, want current version", foreignHidden["operation_version"])
 	}
 	if surveyStagingFileCount(t, env.photoDir) != 0 {
 		t.Fatal("return event conflicts left staging temp")
@@ -711,11 +772,20 @@ func TestSurveyRBACCSRFStaleStateAndReturnEventConflicts(t *testing.T) {
 	if !strings.Contains(oldBody, "Старый подтверждённый возврат") {
 		t.Fatalf("old return event error did not preserve description")
 	}
+	oldErrorHidden := surveyFormHidden(t, oldBody)
+	if oldErrorHidden["return_event_id"] != strconv.FormatInt(secondReturn, 10) {
+		t.Fatalf("old-return error form return_event_id = %q, want current projection %d", oldErrorHidden["return_event_id"], secondReturn)
+	}
+	if oldErrorHidden["operation_version"] != strconv.FormatInt(currentStateVersion(t, env.pool, env.containerID), 10) {
+		t.Fatalf("old-return error form version = %q, want current version", oldErrorHidden["operation_version"])
+	}
 	if s, p, _ := surveyRowCounts(t, env.pool); s != 0 || p != 0 {
 		t.Fatalf("old return request created rows: surveys/photos = %d/%d", s, p)
 	}
 
-	newFields := surveyFields(newHidden, "damage", "SCF-10", "CEDEX-7", "Актуальный возврат")
+	// Resubmitting directly from the 409 error page uses the refreshed hidden
+	// return_event_id and operation_version and succeeds.
+	newFields := surveyFields(oldErrorHidden, "damage", "SCF-10", "CEDEX-7", "Актуальный возврат")
 	newResp, newBody := postSurvey(t, terminal, target, newFields, validPhoto, map[string]string{CSRFHeaderName: terminalCSRF})
 	if newResp.StatusCode != http.StatusSeeOther || newResp.Header.Get("Location") != "/containers/CSQU3054383" {
 		t.Fatalf("current returnEventID POST = %d Location=%q body=%s, want 303 card", newResp.StatusCode, newResp.Header.Get("Location"), newBody)
@@ -726,5 +796,95 @@ func TestSurveyRBACCSRFStaleStateAndReturnEventConflicts(t *testing.T) {
 	}
 	if savedReturnID != secondReturn {
 		t.Fatalf("saved survey return_event_id = %d, want %d", savedReturnID, secondReturn)
+	}
+}
+
+func TestSurveySameDayReturnHTTPSucceedsWithoutReviewOrOrphan(t *testing.T) {
+	pool := startWebTestDB(t)
+	photoDir := t.TempDir()
+	deps := Deps{DB: pool, PhotoDir: photoDir}
+	ts := startTestServer(t, withMiddleware(deps, routesMux(deps)))
+	cStore := containers.NewStore(pool)
+	gw := containers.NewGateway(pool, cStore)
+	lStore := leases.NewStore(pool, gw, cStore, leases.DefaultTerms())
+	env := &surveyTestEnv{
+		pool:         pool,
+		baseURL:      ts.URL,
+		photoDir:     photoDir,
+		terminalID:   lookupUserID(t, pool, "terminal"),
+		leaseMgrID:   lookupUserID(t, pool, "lease_mgr"),
+		dispatcherID: lookupUserID(t, pool, "dispatcher"),
+		accountantID: lookupUserID(t, pool, "accountant"),
+		northID:      lookupFacilityID(t, pool, "terminal-severny"),
+		store:        cStore,
+		gateway:      gw,
+		leaseStore:   lStore,
+	}
+	loc, err := time.LoadLocation(domain.DefaultOperatorTimezone)
+	if err != nil {
+		t.Fatalf("load operator timezone: %v", err)
+	}
+	nowLocal := time.Now().In(loc)
+	today := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, time.UTC)
+	env.containerID = createFixtureContainer(t, pool, "CSQU3054383", "42G1")
+	leaseID, err := lStore.Issue(context.Background(), env.containerID, "ООО Сегодня", today.AddDate(0, 0, -1), 0, 120000, env.leaseMgrID)
+	if err != nil {
+		t.Fatalf("issue same-day lease: %v", err)
+	}
+	res, err := lStore.Return(context.Background(), leaseID, today, env.northID, "empty", env.terminalID)
+	if err != nil {
+		t.Fatalf("same-day return: %v", err)
+	}
+	env.returnEventID = res.ReturnEventID
+	env.leaseID = leaseID
+
+	terminal := newBrowser()
+	loginClient(t, terminal, env.baseURL, "terminal", testDemoPassword)
+	csrf := sessionCSRFForUser(t, pool, "terminal")
+	_, hidden := getSurveyForm(t, terminal, env.baseURL, "CSQU3054383")
+	fields := surveyFields(hidden, "damage", "SCF-10", "", "Осмотр в день возврата")
+	photo := &surveyUpload{field: "photo", filename: "today.jpg", contentType: "image/jpeg", data: surveyJPEGFixture(t)}
+	resp, body := postSurvey(t, terminal, env.baseURL+"/containers/CSQU3054383/survey", fields, photo, map[string]string{CSRFHeaderName: csrf})
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/containers/CSQU3054383" {
+		t.Fatalf("same-day survey POST = %d Location=%q body=%s, want 303 card", resp.StatusCode, resp.Header.Get("Location"), body)
+	}
+	var pending, surveys, photosCount int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM event_reviews WHERE container_id = $1 AND status = 'pending'`, env.containerID).Scan(&pending); err != nil {
+		t.Fatalf("count pending reviews: %v", err)
+	}
+	if pending != 0 {
+		t.Fatalf("same-day survey pending reviews = %d, want 0", pending)
+	}
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM surveys WHERE container_id = $1`, env.containerID).Scan(&surveys); err != nil {
+		t.Fatalf("count surveys: %v", err)
+	}
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM photos WHERE survey_id IN (SELECT id FROM surveys WHERE container_id = $1)`, env.containerID).Scan(&photosCount); err != nil {
+		t.Fatalf("count photos: %v", err)
+	}
+	if surveys != 1 || photosCount != 1 {
+		t.Fatalf("same-day survey rows = surveys %d photos %d, want 1/1", surveys, photosCount)
+	}
+	var techCondition string
+	if err := pool.QueryRow(context.Background(), `SELECT tech_condition FROM container_state WHERE container_id = $1`, env.containerID).Scan(&techCondition); err != nil {
+		t.Fatalf("load tech condition: %v", err)
+	}
+	if techCondition != "damaged" {
+		t.Fatalf("same-day survey tech_condition = %q, want damaged", techCondition)
+	}
+	if surveyStagingFileCount(t, photoDir) != 0 {
+		t.Fatal("same-day survey left staging temp file")
+	}
+	entries, err := os.ReadDir(photoDir)
+	if err != nil {
+		t.Fatalf("read photo dir: %v", err)
+	}
+	fileCount := 0
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			fileCount++
+		}
+	}
+	if fileCount != 1 {
+		t.Fatalf("same-day survey finalized files = %d, want exactly 1 referenced photo", fileCount)
 	}
 }

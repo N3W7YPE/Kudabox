@@ -25,6 +25,7 @@ import (
 
 	"kudabox/internal/containers"
 	"kudabox/internal/db"
+	"kudabox/internal/domain"
 	"kudabox/internal/leases"
 	"kudabox/internal/photos"
 )
@@ -269,6 +270,25 @@ func TestPhotosSaveTempReencodesStripsMetadataAndRejectsUnsafeInputs(t *testing.
 		}
 	})
 
+	t.Run("heif and avif brands rejected as unsupported", func(t *testing.T) {
+		for _, brand := range []string{"heif", "avif"} {
+			data := []byte{0, 0, 0, 20, 'f', 't', 'y', 'p'}
+			data = append(data, []byte(brand)...)
+			data = append(data, 0, 0, 0, 0)
+			data = append(data, []byte(brand)...)
+			_, err := store.SaveTemp(bytes.NewReader(data), photos.MaxBytes)
+			if !errors.Is(err, photos.ErrUnsupportedImage) {
+				t.Fatalf("SaveTemp(%s) error = %v, want ErrUnsupportedImage", brand, err)
+			}
+			if !strings.Contains(err.Error(), "JPEG") || !strings.Contains(err.Error(), "PNG") {
+				t.Fatalf("SaveTemp(%s) error = %q, want clear JPEG/PNG guidance", brand, err)
+			}
+			if stagingFileCount(t, store) != 0 {
+				t.Fatalf("%s rejection left staging file", brand)
+			}
+		}
+	})
+
 	t.Run("oversized bytes rejected", func(t *testing.T) {
 		oversized := make([]byte, 11<<20)
 		copy(oversized, makeJPEGBytes(t, 8, 8))
@@ -459,14 +479,19 @@ func openInspectionTestEnv(t *testing.T) *inspectionEnv {
 
 func (e *inspectionEnv) createReturnedContainer(t *testing.T, number string, issueDay, returnDay int) (int64, int64) {
 	t.Helper()
+	issued := time.Date(2026, 12, issueDay, 9, 0, 0, 0, time.UTC)
+	returned := time.Date(2026, 12, returnDay, 15, 0, 0, 0, time.UTC)
+	return e.createReturnedContainerDates(t, number, issued, returned)
+}
+
+func (e *inspectionEnv) createReturnedContainerDates(t *testing.T, number string, issued, returned time.Time) (int64, int64) {
+	t.Helper()
 	ctx := context.Background()
 	var containerID int64
 	if err := e.pool.QueryRow(ctx, `
 		INSERT INTO containers (container_number, size_type_code) VALUES ($1, '42G1') RETURNING id`, number).Scan(&containerID); err != nil {
 		t.Fatalf("insert container %s: %v", number, err)
 	}
-	issued := time.Date(2026, 12, issueDay, 9, 0, 0, 0, time.UTC)
-	returned := time.Date(2026, 12, returnDay, 15, 0, 0, 0, time.UTC)
 	leaseID, err := e.leaseStore.Issue(ctx, containerID, "ООО Тестовый арендатор", issued, 0, 120000, e.leaseMgrID)
 	if err != nil {
 		t.Fatalf("Issue(%s): %v", number, err)
@@ -780,6 +805,129 @@ func TestCreateSurveyRejectsInvalidInputsForeignWrongAndEarlierReturnEvents(t *t
 	_ = otherContainerID
 }
 
+func TestCreateSurveySameDayAndFutureReturnDatesSucceedWithoutReviewOrOrphan(t *testing.T) {
+	env := openInspectionTestEnv(t)
+	ctx := context.Background()
+	loc, err := time.LoadLocation(domain.DefaultOperatorTimezone)
+	if err != nil {
+		t.Fatalf("load operator timezone: %v", err)
+	}
+	nowLocal := time.Now().In(loc)
+	today := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, time.UTC)
+	jpegFixture := makeJPEGBytes(t, 36, 28)
+
+	cases := []struct {
+		name          string
+		number        string
+		issueDate     time.Time
+		returnDate    time.Time
+		verdict       string
+		wantCondition string
+	}{
+		{
+			name:          "date-only return today Europe/Kaliningrad -> survey today",
+			number:        "CSQU3054383",
+			issueDate:     today.AddDate(0, 0, -1),
+			returnDate:    today,
+			verdict:       "damage",
+			wantCondition: "damaged",
+		},
+		{
+			name:          "future date-only return -> survey today uses actual command time",
+			number:        "CSQU3050080",
+			issueDate:     today.AddDate(0, 0, -1),
+			returnDate:    today.AddDate(0, 0, 3),
+			verdict:       "wear",
+			wantCondition: "ok",
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			containerID, returnEventID := env.createReturnedContainerDates(t, tc.number, tc.issueDate, tc.returnDate)
+			tmpPath := saveTempBytes(t, env.photoStore, jpegFixture)
+			before := time.Now().UTC()
+			surveyID, err := env.inspectionSt.CreateSurvey(ctx, containerID, returnEventID, tc.verdict, "", "", "Осмотр в день возврата", env.terminalID, fmt.Sprintf("op-relative-date-%d", i), tmpPath)
+			after := time.Now().UTC()
+			if err != nil {
+				t.Fatalf("CreateSurvey(%s) error: %v", tc.name, err)
+			}
+			if surveyID <= 0 {
+				t.Fatalf("CreateSurvey(%s) surveyID = %d, want positive", tc.name, surveyID)
+			}
+			var pendingReviews int
+			if err := env.pool.QueryRow(ctx, `SELECT count(*) FROM event_reviews WHERE container_id = $1 AND status = 'pending'`, containerID).Scan(&pendingReviews); err != nil {
+				t.Fatalf("count pending reviews: %v", err)
+			}
+			if pendingReviews != 0 {
+				t.Fatalf("pending reviews after survey = %d, want 0", pendingReviews)
+			}
+			var (
+				techCondition string
+				techEventID   int64
+				eventType     string
+				dateOnly      bool
+				factDate      time.Time
+			)
+			if err := env.pool.QueryRow(ctx, `
+				SELECT tech_condition, tech_event_id FROM container_state WHERE container_id = $1`, containerID).
+				Scan(&techCondition, &techEventID); err != nil {
+				t.Fatalf("load projection: %v", err)
+			}
+			if techCondition != tc.wantCondition || techEventID <= 0 {
+				t.Fatalf("projection after survey = %q/%d, want %q with event", techCondition, techEventID, tc.wantCondition)
+			}
+			if err := env.pool.QueryRow(ctx, `
+				SELECT event_type, date_only, fact_date FROM container_events WHERE id = $1`, techEventID).
+				Scan(&eventType, &dateOnly, &factDate); err != nil {
+				t.Fatalf("load survey event: %v", err)
+			}
+			if eventType != "SURVEY_COMPLETED" || dateOnly {
+				t.Fatalf("survey event = type %q date_only %v, want SURVEY_COMPLETED datetime", eventType, dateOnly)
+			}
+			if factDate.Before(before.Add(-2*time.Second)) || factDate.After(after.Add(2*time.Second)) {
+				t.Fatalf("survey event fact_date = %v, want actual current time in [%v, %v]", factDate, before, after)
+			}
+			if stagingFileCount(t, env.photoStore) != 0 {
+				t.Fatal("survey left staging temp file")
+			}
+			var storedPath string
+			if err := env.pool.QueryRow(ctx, `SELECT stored_path FROM photos WHERE survey_id = $1`, surveyID).Scan(&storedPath); err != nil {
+				t.Fatalf("load survey photo path: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(env.photoDir, storedPath)); err != nil {
+				t.Fatalf("survey photo missing: %v", err)
+			}
+			// No unreferenced finalized orphan may remain after a successful transaction.
+			referenced := map[string]bool{}
+			rows, err := env.pool.Query(ctx, `SELECT stored_path FROM photos`)
+			if err != nil {
+				t.Fatalf("list referenced photos: %v", err)
+			}
+			for rows.Next() {
+				var p string
+				if err := rows.Scan(&p); err != nil {
+					rows.Close()
+					t.Fatalf("scan referenced photo: %v", err)
+				}
+				referenced[p] = true
+			}
+			rows.Close()
+			entries, err := os.ReadDir(env.photoDir)
+			if err != nil {
+				t.Fatalf("read photo dir: %v", err)
+			}
+			for _, entry := range entries {
+				if entry.IsDir() {
+					continue
+				}
+				if !referenced[entry.Name()] {
+					t.Fatalf("unreferenced orphan file %q remained after successful survey", entry.Name())
+				}
+			}
+		})
+	}
+}
+
 func TestCreateSurveyPhotoBoundaryDBFailureAndOrphanCleanup(t *testing.T) {
 	env := openInspectionTestEnv(t)
 	ctx := context.Background()
@@ -799,7 +947,12 @@ func TestCreateSurveyPhotoBoundaryDBFailureAndOrphanCleanup(t *testing.T) {
 		t.Fatalf("surveys after rename failure = %d, want %d", got, before)
 	}
 
-	// DB failure after finalize: keep the final file as an orphan, no partial rows.
+	if err := os.Remove(outside); err != nil {
+		t.Fatalf("remove outside temp fixture: %v", err)
+	}
+
+	// DB failure after finalize rolls the command back and cleans the finalized
+	// file; no partial rows or orphan remain.
 	if _, err := env.pool.Exec(ctx, `
 		CREATE FUNCTION test_fail_photo_insert() RETURNS trigger AS $$
 		BEGIN
@@ -838,21 +991,14 @@ func TestCreateSurveyPhotoBoundaryDBFailureAndOrphanCleanup(t *testing.T) {
 	if projectedCondition != "awaiting_survey" || projectedEventID != returnEventID {
 		t.Fatalf("projection after DB failure = %s/or %d, want awaiting_survey/%d", projectedCondition, projectedEventID, returnEventID)
 	}
-
-	// Find the unreferenced final orphan created by the failed transaction.
-	orphanPath := ""
 	entries, err := os.ReadDir(env.photoDir)
 	if err != nil {
 		t.Fatalf("read photo dir: %v", err)
 	}
 	for _, entry := range entries {
-		if entry.IsDir() || entry.Name() == filepath.Base(outside) {
-			continue
+		if !entry.IsDir() {
+			t.Fatalf("finalized file %q remained after rolled-back command", entry.Name())
 		}
-		orphanPath = filepath.Join(env.photoDir, entry.Name())
-	}
-	if orphanPath == "" {
-		t.Fatal("finalized orphan file missing after DB failure")
 	}
 	if _, err := env.pool.Exec(ctx, `DROP TRIGGER test_fail_photo_insert ON photos`); err != nil {
 		t.Fatalf("drop failure trigger: %v", err)
@@ -880,33 +1026,29 @@ func TestCreateSurveyPhotoBoundaryDBFailureAndOrphanCleanup(t *testing.T) {
 		t.Fatalf("age referenced file: %v", err)
 	}
 
-	// Young orphan is preserved inside grace; referenced old file is preserved.
-	maxBefore := 0
-	if err := env.pool.QueryRow(ctx, `SELECT max(id) FROM photos`).Scan(&maxBefore); err != nil {
-		t.Fatalf("read max photo id: %v", err)
+	// Grace cleanup still protects referenced and young files, and removes old orphans.
+	oldOrphan := filepath.Join(env.photoDir, "manual-old-orphan.jpg")
+	if err := os.WriteFile(oldOrphan, jpegFixture, 0o600); err != nil {
+		t.Fatalf("write old orphan: %v", err)
+	}
+	if err := os.Chtimes(oldOrphan, old, old); err != nil {
+		t.Fatalf("age old orphan: %v", err)
+	}
+	youngOrphan := filepath.Join(env.photoDir, "manual-young-orphan.jpg")
+	if err := os.WriteFile(youngOrphan, jpegFixture, 0o600); err != nil {
+		t.Fatalf("write young orphan: %v", err)
 	}
 	if _, err := env.inspectionSt.DeleteOrphans(time.Hour); err != nil {
 		t.Fatalf("DeleteOrphans(grace) error: %v", err)
 	}
-	if _, err := os.Stat(orphanPath); err != nil {
+	if _, err := os.Stat(youngOrphan); err != nil {
 		t.Fatalf("young orphan was deleted inside grace: %v", err)
 	}
-	if _, err := os.Stat(referencedAbs); err != nil {
-		t.Fatalf("referenced file was deleted: %v", err)
-	}
-
-	// Old unreferenced orphan is deleted; referenced file remains.
-	if err := os.Chtimes(orphanPath, old, old); err != nil {
-		t.Fatalf("age orphan: %v", err)
-	}
-	if _, err := env.inspectionSt.DeleteOrphans(time.Hour); err != nil {
-		t.Fatalf("DeleteOrphans(old grace) error: %v", err)
-	}
-	if _, err := os.Stat(orphanPath); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(oldOrphan); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("old orphan still exists after cleanup: %v", err)
 	}
 	if _, err := os.Stat(referencedAbs); err != nil {
-		t.Fatalf("referenced file was deleted by cleanup: %v", err)
+		t.Fatalf("referenced file was deleted: %v", err)
 	}
 
 	// One photo per survey is enforced by DB uniqueness.

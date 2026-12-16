@@ -122,9 +122,19 @@ func (s *Store) CreateSurveyWithOptions(ctx context.Context, containerID, return
 		return 0, fmt.Errorf("%w: staged photo path is required", ErrInvalid)
 	}
 	finalized := false
+	finalizedPath := ""
+	callbackSucceeded := false
 	defer func() {
 		if !finalized {
 			_ = s.photos.DiscardTemp(tmpPath)
+			return
+		}
+		// A callback error rolls the command back deterministically, so the
+		// finalized file is certainly unreferenced and can be removed now. If
+		// the callback succeeded but commit itself failed, the commit outcome
+		// may be ambiguous; keep that orphan for grace-period cleanup.
+		if !callbackSucceeded && finalizedPath != "" {
+			_ = s.photos.DiscardStored(finalizedPath)
 		}
 	}()
 
@@ -196,6 +206,7 @@ func (s *Store) CreateSurveyWithOptions(ctx context.Context, containerID, return
 				return ErrOperationConflict
 			}
 			resultSurveyID = existingSurveyID
+			callbackSucceeded = true
 			return nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -244,6 +255,7 @@ func (s *Store) CreateSurveyWithOptions(ctx context.Context, containerID, return
 			return fmt.Errorf("finalize survey photo: %w", err)
 		}
 		finalized = true
+		finalizedPath = storedPath
 
 		var newSurveyID int64
 		if err := tx.QueryRow(ctx, `
@@ -270,7 +282,7 @@ func (s *Store) CreateSurveyWithOptions(ctx context.Context, containerID, return
 		if err != nil {
 			return fmt.Errorf("marshal SURVEY_COMPLETED payload: %w", err)
 		}
-		if _, _, err := s.containerStore.AppendEvent(
+		if _, _, err := s.containerStore.AppendCurrentEvent(
 			ctx, tx, containerID, authorID,
 			"form",
 			"survey:"+operationID,
@@ -288,6 +300,7 @@ func (s *Store) CreateSurveyWithOptions(ctx context.Context, containerID, return
 		}
 
 		resultSurveyID = newSurveyID
+		callbackSucceeded = true
 		return nil
 	})
 	if err != nil {

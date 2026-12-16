@@ -35,7 +35,7 @@ const (
 
 // Ошибки приёма и проверки изображений. Тексты понятны пользователю на русском.
 var (
-	ErrUnsupportedImage = errors.New("формат HEIC не поддерживается: выберите фото в формате JPEG или PNG")
+	ErrUnsupportedImage = errors.New("формат HEIC/HEIF/AVIF не поддерживается: выберите фото в формате JPEG или PNG")
 	ErrImageTooLarge    = errors.New("фото больше допустимого размера 10 МБ")
 	ErrInvalidImage     = errors.New("файл не является корректным изображением JPEG или PNG")
 	ErrTooManyPixels    = errors.New("изображение слишком большое по числу пикселей")
@@ -293,6 +293,25 @@ func (s *Store) DiscardTemp(tmpPath string) error {
 	return nil
 }
 
+// DiscardStored удаляет опубликованный файл при детерминированном откате
+// команды до фиксации ссылки в БД. Временные файлы staging не затрагивает.
+func (s *Store) DiscardStored(storedPath string) error {
+	if s == nil || s.dir == "" {
+		return errors.New("photos: store dir is empty")
+	}
+	absPath, err := s.Resolve(storedPath)
+	if err != nil {
+		return err
+	}
+	if s.isInStaging(absPath) {
+		return errors.New("photos: stored path points into staging")
+	}
+	if err := os.Remove(absPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("discard stored photo: %w", err)
+	}
+	return nil
+}
+
 // Resolve возвращает безопасный абсолютный путь для относительного stored_path.
 func (s *Store) Resolve(storedPath string) (string, error) {
 	if s == nil || s.dir == "" {
@@ -471,7 +490,7 @@ func isHEIC(data []byte) bool {
 	brands := map[string]struct{}{
 		"heic": {}, "heix": {}, "hevc": {}, "hevx": {},
 		"heim": {}, "heis": {}, "hevm": {}, "hevs": {},
-		"mif1": {}, "msf1": {},
+		"heif": {}, "avif": {}, "mif1": {}, "msf1": {},
 	}
 	if _, ok := brands[string(data[8:12])]; ok {
 		return true

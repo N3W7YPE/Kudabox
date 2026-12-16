@@ -628,6 +628,33 @@ pre {
   min-width: 0;
 }
 
+.survey-photo-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.survey-photo-list li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.survey-photo-list .button-link {
+  justify-content: flex-start;
+  min-height: 44px;
+}
+
+.survey-photo-list .hint {
+  margin: 0;
+}
+
 @media (max-width: 640px) {
   .survey-page {
     padding-left: 0.75rem;
