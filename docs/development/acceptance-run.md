@@ -18,7 +18,7 @@
 | `govulncheck ./...` | Локально (`govulncheck@v1.11.0`) + CI (`v1.9.0`) | **PASS** (0 vulnerabilities in project code) |
 | `go test -count=1 ./...` (с PostgreSQL 16 testcontainers) | GitHub Actions CI (`main` `d257694`: [run 49910610744](https://github.com/N3W7YPE/Kudabox/actions/runs/49910610744)) | **PASS** (все пакеты `cmd/*`, `internal/*`) |
 | `bash -n scripts/smoke.sh` + fail-fast без `DEMO_PASSWORD` / `--verify-persistence` | Локально (`feat/t15-acceptance-run`) | **PASS** (exit 0 / exit 1 с понятным сообщением) |
-| `TestT15SmokeScriptEndToEndAndRestartPersistence` (`internal/web/smoke_script_test.go`: PG16 testcontainer + реальный `cmd/mock1c` + HTTP-сервер + `./scripts/smoke.sh` + рестарт `app`/`mock-1c` + `./scripts/smoke.sh --verify-persistence`) | GitHub Actions CI (`go test -count=1 ./...` на ветке T15) | **Ожидает прогона CI на PR** (обновим ссылкой на run после завершения) |
+| `TestT15SmokeScriptEndToEndAndRestartPersistence` (`internal/web/smoke_script_test.go`: PG16 testcontainer + реальный `cmd/mock1c` + HTTP-сервер + `./scripts/smoke.sh` + рестарт `app`/`mock-1c` + `./scripts/smoke.sh --verify-persistence`) | GitHub Actions CI (`feat/t15-acceptance-run` `b8a1672`: [run 49914667484](https://github.com/N3W7YPE/Kudabox/actions/runs/49914667484)) | **PASS** (11 шагов + рестарт `app` и `mock-1c` + `--verify-persistence`, все 4 проверки CI зелёные) |
 | Локальный `docker compose` / `testcontainers-go` | Локальная машина агента | **NOT RUN** (в среде нет `docker`) |
 
 ---
