@@ -4379,3 +4379,86 @@ RETURNING id`, cid, actor.ID, seedID).Scan(&nonCorrectionReviewID); err != nil {
 		t.Fatalf("repeat accept with missing stored payload error = %v, want ErrReviewDecided", err)
 	}
 }
+
+func TestAppendCurrentEventSkipsHistoricalLateCheckForGeneratedSurvey(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	loc, err := time.LoadLocation(domain.DefaultOperatorTimezone)
+	if err != nil {
+		t.Fatalf("load operator timezone: %v", err)
+	}
+	nowLocal := time.Now().In(loc)
+	today := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, time.UTC)
+	dispatcher := Actor{ID: env.dispatcherID, Role: "dispatcher"}
+	terminal := Actor{ID: env.terminalWorkerID, Role: "terminal_worker"}
+
+	seedAwaiting := func(number string) int64 {
+		cid := env.createContainer(number)
+		seed := domain.Event{
+			Type:     domain.EventInventoryConfirmed,
+			Planned:  domain.Actual,
+			FactDate: today,
+			DateOnly: true,
+			Reason:   "same-day inventory",
+			Payload: mustJSON(domain.InventoryConfirmedPayload{
+				LocationMode:   "at_facility",
+				FacilityID:     &env.facilityNorthID,
+				LastFacilityID: &env.facilityNorthID,
+				LoadStatus:     "empty",
+				TripStatus:     "none",
+				TripNumber:     "",
+				TechCondition:  "awaiting_survey",
+			}),
+		}
+		if _, _, err := env.appendEvent(cid, dispatcher, env.dispatcherID, "inventory", "seed:"+number, "seed:"+number, seed); err != nil {
+			t.Fatalf("seed awaiting container %s: %v", number, err)
+		}
+		return cid
+	}
+	survey := func() domain.Event {
+		return domain.Event{
+			Type:     domain.EventSurveyCompleted,
+			Planned:  domain.Actual,
+			FactDate: time.Now().UTC(),
+			DateOnly: false,
+			Reason:   "same-day survey",
+			Payload:  mustJSON(domain.SurveyCompletedPayload{SurveyID: 1, Verdict: "wear"}),
+		}
+	}
+
+	// The generic public path keeps conservative late/ambiguous behavior.
+	cidRegular := seedAwaiting("CSQU3054383")
+	if _, _, err := env.appendEvent(cidRegular, terminal, env.terminalWorkerID, "form", "survey:regular", "form-survey-regular", survey()); !errors.Is(err, ErrConflict) {
+		t.Fatalf("generic AppendEvent same-day survey error = %v, want ErrConflict", err)
+	}
+	if n := env.count(`SELECT count(*) FROM event_reviews WHERE container_id = $1 AND status = 'pending'`, cidRegular); n != 1 {
+		t.Fatalf("generic same-day survey pending reviews = %d, want 1", n)
+	}
+
+	// A generated current command skips the historical late check while still
+	// validating the locked transition and updating the projection.
+	cidCurrent := seedAwaiting("CSQU3050080")
+	var eventID int64
+	var seq int
+	err = env.gateway.WithCommand(ctx, cidCurrent, terminal, func(tx *Tx, locked Container) error {
+		var appendErr error
+		eventID, seq, appendErr = env.store.AppendCurrentEvent(ctx, tx, locked.ID, env.terminalWorkerID, "form", "survey:current", "form-survey-current", survey())
+		return appendErr
+	})
+	if err != nil {
+		t.Fatalf("AppendCurrentEvent same-day survey error: %v", err)
+	}
+	if eventID <= 0 || seq != 2 {
+		t.Fatalf("AppendCurrentEvent result = id %d seq %d, want positive id and seq 2", eventID, seq)
+	}
+	if n := env.count(`SELECT count(*) FROM event_reviews WHERE container_id = $1 AND status = 'pending'`, cidCurrent); n != 0 {
+		t.Fatalf("current same-day survey pending reviews = %d, want 0", n)
+	}
+	snap, ok := env.projection(cidCurrent)
+	if !ok || snap.TechCondition != "ok" || snap.TechEventID == nil || *snap.TechEventID != eventID {
+		t.Fatalf("projection after current survey = %+v (ok=%v), want tech ok with event %d", snap, ok, eventID)
+	}
+	if mismatch, err := env.store.RebuildAndCompare(ctx, cidCurrent); err != nil || mismatch {
+		t.Fatalf("RebuildAndCompare after current survey = %v, %v, want false, nil", mismatch, err)
+	}
+}

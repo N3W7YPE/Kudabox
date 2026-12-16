@@ -108,6 +108,10 @@ func routesMux(deps Deps) *http.ServeMux {
 	mux.Handle("POST /leases/{id}/return", RequireRole(ActionReturnLease)(http.HandlerFunc(leaseHandler.handleReturnLease)))
 	mux.Handle("GET /accruals", RequireRole(ActionReadAccrual)(http.HandlerFunc(leaseHandler.handleListAccruals)))
 
+	surveyHandler := newSurveyHandlers(deps, handlers)
+	mux.Handle("GET /containers/{number}/survey", RequireRole(ActionCompleteSurvey)(http.HandlerFunc(surveyHandler.handleSurveyForm)))
+	mux.Handle("POST /containers/{number}/survey", RequireRole(ActionCompleteSurvey)(http.HandlerFunc(surveyHandler.handleSurveyPost)))
+
 	exchangeHandler := newExchangeHandlers(deps, leaseHandler)
 	mux.Handle("POST /accruals/{id}/exchange/send", RequireRole(ActionSendExchange)(http.HandlerFunc(exchangeHandler.handleSendExchange)))
 	mux.Handle("POST /accruals/{id}/exchange/refresh", RequireRole(ActionRefreshExchange)(http.HandlerFunc(exchangeHandler.handleRefreshExchange)))

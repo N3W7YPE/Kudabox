@@ -548,3 +548,131 @@ pre {
 .import-page code {
   word-break: break-all;
 }
+
+/* Mobile survey (T11) */
+.card-header-side {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  align-items: flex-start;
+}
+
+.card-action {
+  margin: 0;
+}
+
+.survey-page {
+  max-width: 720px;
+}
+
+.survey-page .page-header {
+  margin-bottom: 0.5rem;
+}
+
+.survey-page h1 {
+  overflow-wrap: anywhere;
+}
+
+.survey-form textarea {
+  width: 100%;
+  min-height: 120px;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.survey-form input[type="file"] {
+  min-height: 44px;
+  padding: 0.35rem;
+  max-width: 100%;
+}
+
+.survey-form .field-wide {
+  grid-column: 1 / -1;
+}
+
+.photo-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.photo-preview[hidden] {
+  display: none;
+}
+
+.photo-preview img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  max-height: 320px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  object-fit: contain;
+}
+
+.survey-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.survey-summary p {
+  margin: 0.35rem 0;
+}
+
+.survey-form-section {
+  min-width: 0;
+}
+
+.survey-photo-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.75rem;
+}
+
+.survey-photo-list li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+}
+
+.survey-photo-list .button-link {
+  justify-content: flex-start;
+  min-height: 44px;
+}
+
+.survey-photo-list .hint {
+  margin: 0;
+}
+
+@media (max-width: 640px) {
+  .survey-page {
+    padding-left: 0.75rem;
+    padding-right: 0.75rem;
+  }
+
+  .survey-form {
+    grid-template-columns: 1fr;
+  }
+
+  .survey-actions button,
+  .photo-preview button {
+    width: 100%;
+  }
+
+  .card-header-side,
+  .card-action,
+  .card-action .button-link {
+    width: 100%;
+  }
+}

@@ -25,7 +25,7 @@ import (
 //go:embed templates/layout.html templates/containers.html templates/container_card.html
 var containerTemplateFiles embed.FS
 
-//go:embed static/htmx.min.js static/styles.css
+//go:embed static/htmx.min.js static/styles.css static/survey.js
 var staticFiles embed.FS
 
 var (
@@ -225,6 +225,16 @@ type timelineRow struct {
 	Reason        string
 	PayloadPretty string
 	PayloadHidden bool
+	PhotoID       int64
+}
+
+type surveyPhotoView struct {
+	PhotoID          int64
+	SurveyID         int64
+	Verdict          string
+	VerdictLabel     string
+	Description      string
+	CreatedAtDisplay string
 }
 
 type financeView struct {
@@ -385,10 +395,13 @@ type containerCardPage struct {
 	CanCorrectFinancial   bool
 	CanIssueLease         bool
 	CanReturnLease        bool
+	CanStartSurvey        bool
+	CanViewPhoto          bool
 	CanReadAccrual        bool
 	CanReviewConflict     bool
 	ActiveLease           *activeLeaseView
 	PendingReviews        []pendingReviewView
+	SurveyPhotos          []surveyPhotoView
 	CSRFToken             string
 	FormToken             string
 	Version               int64
@@ -856,9 +869,17 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 		return containerCardPage{}, false, fmt.Errorf("query container card: %w", err)
 	}
 
-	timeline, err := loadCardTimeline(ctx, tx, containerID, FieldVisible(role, FieldMoney))
+	canViewPhoto := Can(role, ActionViewPhoto)
+	timeline, err := loadCardTimeline(ctx, tx, containerID, FieldVisible(role, FieldMoney), canViewPhoto)
 	if err != nil {
 		return containerCardPage{}, false, err
+	}
+	var surveyPhotos []surveyPhotoView
+	if canViewPhoto {
+		surveyPhotos, err = loadCardSurveyPhotos(ctx, tx, containerID)
+		if err != nil {
+			return containerCardPage{}, false, err
+		}
 	}
 	facilities, err := queryFacilities(ctx, tx)
 	if err != nil {
@@ -875,6 +896,16 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 	pendingReviews, err := loadCardPendingReviews(ctx, tx, containerID, Can(role, ActionReviewOperationalConflict))
 	if err != nil {
 		return containerCardPage{}, false, err
+	}
+	surveyReturnConfirmed := false
+	if techCondition == "awaiting_survey" && techEventID != nil {
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM container_events
+				WHERE id = $1 AND container_id = $2 AND event_type = 'LEASE_RETURNED'
+			)`, *techEventID, containerID).Scan(&surveyReturnConfirmed); err != nil {
+			return containerCardPage{}, false, fmt.Errorf("check survey return event: %w", err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return containerCardPage{}, false, fmt.Errorf("commit card snapshot: %w", err)
@@ -992,10 +1023,13 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 		CanCorrectFinancial:   Can(role, ActionCorrectFinancial),
 		CanIssueLease:         Can(role, ActionIssueLease),
 		CanReturnLease:        Can(role, ActionReturnLease),
+		CanStartSurvey:        Can(role, ActionCompleteSurvey) && Can(role, ActionUploadPhoto) && surveyReturnConfirmed,
+		CanViewPhoto:          canViewPhoto,
 		CanReadAccrual:        Can(role, ActionReadAccrual) && FieldVisible(role, FieldMoney),
 		CanReviewConflict:     Can(role, ActionReviewOperationalConflict),
 		ActiveLease:           activeLease,
 		PendingReviews:        pendingReviews,
+		SurveyPhotos:          surveyPhotos,
 		CSRFToken:             csrfToken,
 		FormToken:             formToken,
 		Version:               version,
@@ -1013,7 +1047,7 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 	return page, true, nil
 }
 
-func loadCardTimeline(ctx context.Context, tx pgx.Tx, containerID int64, canViewPayload bool) ([]timelineRow, error) {
+func loadCardTimeline(ctx context.Context, tx pgx.Tx, containerID int64, canViewPayload, canViewPhoto bool) ([]timelineRow, error) {
 	// Event payloads can contain financial fields (repair cost/share/payer,
 	// lease terms). Roles without view_money must not receive the payload from
 	// PostgreSQL or render it in HTML.
@@ -1021,15 +1055,31 @@ func loadCardTimeline(ctx context.Context, tx pgx.Tx, containerID int64, canView
 	if canViewPayload {
 		payloadColumn = "ce.payload::text"
 	}
+	photoColumn := "0::bigint"
+	if canViewPhoto {
+		photoColumn = `COALESCE((
+			SELECT p.id
+			FROM surveys s
+			JOIN photos p ON p.survey_id = s.id
+			WHERE ce.event_type = 'SURVEY_COMPLETED'
+			  AND s.container_id = ce.container_id
+			  AND s.id = CASE
+			      WHEN coalesce(ce.payload->>'survey_id', '') ~ '^[0-9]+$'
+			      THEN (ce.payload->>'survey_id')::bigint
+			      ELSE NULL
+			  END
+			LIMIT 1
+		), 0)`
+	}
 	query := fmt.Sprintf(`
 		SELECT ce.id, ce.append_seq, ce.event_type, ce.planned_or_actual,
 		       ce.fact_date, ce.date_only, ce.recorded_at,
 		       COALESCE(u.username, ''), ce.source, COALESCE(ce.source_ref, ''),
-		       ce.external_id, ce.reason, %s
+		       ce.external_id, ce.reason, %s, %s
 		FROM container_events ce
 		LEFT JOIN users u ON u.id = ce.author_id
 		WHERE ce.container_id = $1
-		ORDER BY ce.append_seq ASC`, payloadColumn)
+		ORDER BY ce.append_seq ASC`, payloadColumn, photoColumn)
 	rows, err := tx.Query(ctx, query, containerID)
 	if err != nil {
 		return nil, fmt.Errorf("query container timeline: %w", err)
@@ -1046,7 +1096,7 @@ func loadCardTimeline(ctx context.Context, tx pgx.Tx, containerID int64, canView
 			&row.ID, &row.AppendSeq, &row.Type, &row.PlannedActual,
 			&factDate, &row.DateOnly, &recordedAt,
 			&row.Author, &row.Source, &row.SourceRef,
-			&row.ExternalID, &row.Reason, &payload,
+			&row.ExternalID, &row.Reason, &payload, &row.PhotoID,
 		); err != nil {
 			return nil, fmt.Errorf("scan timeline row: %w", err)
 		}
@@ -1066,6 +1116,36 @@ func loadCardTimeline(ctx context.Context, tx pgx.Tx, containerID int64, canView
 		return nil, fmt.Errorf("read timeline rows: %w", err)
 	}
 	return timeline, nil
+}
+
+func loadCardSurveyPhotos(ctx context.Context, tx pgx.Tx, containerID int64) ([]surveyPhotoView, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT p.id, s.id, s.verdict, s.description, s.created_at
+		FROM surveys s
+		JOIN photos p ON p.survey_id = s.id
+		WHERE s.container_id = $1
+		ORDER BY s.id DESC`, containerID)
+	if err != nil {
+		return nil, fmt.Errorf("query survey photos for card: %w", err)
+	}
+	defer rows.Close()
+	var list []surveyPhotoView
+	for rows.Next() {
+		var (
+			item    surveyPhotoView
+			created time.Time
+		)
+		if err := rows.Scan(&item.PhotoID, &item.SurveyID, &item.Verdict, &item.Description, &created); err != nil {
+			return nil, fmt.Errorf("scan survey photo: %w", err)
+		}
+		item.VerdictLabel = ruSurveyVerdict(item.Verdict)
+		item.CreatedAtDisplay, _ = formatTimestamp(created)
+		list = append(list, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read survey photos for card: %w", err)
+	}
+	return list, nil
 }
 
 func loadCardActiveLease(ctx context.Context, tx pgx.Tx, containerID int64) (*activeLeaseView, error) {

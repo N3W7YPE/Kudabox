@@ -550,6 +550,16 @@ func (s *Store) AppendEvent(ctx context.Context, tx *Tx, containerID, authorID i
 	return s.appendEvent(ctx, tx, containerID, authorID, source, sourceRef, externalID, ev, false)
 }
 
+// AppendCurrentEvent добавляет событие текущей серверной команды, которая
+// выполняется сейчас под блокировкой контейнера. В отличие от AppendEvent он не
+// применяет conservative late check исторического backfill: порядок append и
+// проверка перехода reducer'ом под блокировкой являются основанием для
+// сгенерированного сервером события (например, SURVEY_COMPLETED после
+// подтверждённого возврата, в том числе в день date-only возврата).
+func (s *Store) AppendCurrentEvent(ctx context.Context, tx *Tx, containerID, authorID int64, source, sourceRef, externalID string, ev domain.Event) (int64, int, error) {
+	return s.appendEvent(ctx, tx, containerID, authorID, source, sourceRef, externalID, ev, true)
+}
+
 func (s *Store) appendEvent(ctx context.Context, tx *Tx, containerID, authorID int64, source, sourceRef, externalID string, ev domain.Event, skipLateCheck bool) (int64, int, error) {
 	if tx == nil || tx.tx == nil {
 		return 0, 0, fmt.Errorf("%w: transaction is nil", ErrInvalid)

@@ -10,9 +10,14 @@
       {{if .SizeTypeCode}}<p class="muted">Тип: {{.SizeTypeCode}}</p>{{end}}
       <p class="muted">Роль: {{.RoleLabel}}</p>
     </div>
-    <p class="availability-badge" data-availability-reason="{{.AvailabilityReason}}">
-      Доступность: {{.AvailabilityLabel}}{{if .AvailabilityReason}} <code>{{.AvailabilityReason}}</code>{{end}}
-    </p>
+    <div class="card-header-side">
+      <p class="availability-badge" data-availability-reason="{{.AvailabilityReason}}">
+        Доступность: {{.AvailabilityLabel}}{{if .AvailabilityReason}} <code>{{.AvailabilityReason}}</code>{{end}}
+      </p>
+      {{if .CanStartSurvey}}
+      <p class="card-action"><a class="button-link primary" data-action="survey" href="/containers/{{.Number}}/survey">Оформить осмотр</a></p>
+      {{end}}
+    </div>
   </header>
 
   {{if .PendingReviews}}
@@ -93,6 +98,21 @@
       </div>
     </dl>
   </section>
+
+  {{if and .CanViewPhoto .SurveyPhotos}}
+  <section class="event-form-section survey-photos-section" aria-labelledby="survey-photos-heading">
+    <h2 id="survey-photos-heading">Фото осмотров</h2>
+    <ul class="survey-photo-list">
+      {{range .SurveyPhotos}}
+      <li data-survey-id="{{.SurveyID}}" data-photo-id="{{.PhotoID}}">
+        <a class="button-link secondary" href="/photos/{{.PhotoID}}" target="_blank" rel="noopener">Фото осмотра №{{.SurveyID}}</a>
+        <span class="muted">Вердикт: {{.VerdictLabel}}{{if .CreatedAtDisplay}} · {{.CreatedAtDisplay}}{{end}}</span>
+        {{if .Description}}<p class="hint">{{.Description}}</p>{{end}}
+      </li>
+      {{end}}
+    </ul>
+  </section>
+  {{end}}
 
   {{if .CanRecordMovement}}
   <section class="event-form-section" aria-labelledby="gate-in-heading">
@@ -535,6 +555,7 @@
               <strong>{{.TypeLabel}}</strong> <code>{{.Type}}</code>
               <span class="muted">{{.PlannedLabel}}</span>
               {{if .PayloadPretty}}<details><summary>Данные события</summary><pre>{{.PayloadPretty}}</pre></details>{{else if .PayloadHidden}}<span class="muted">Данные события скрыты для вашей роли</span>{{end}}
+              {{if and .PhotoID $.CanViewPhoto}}<p><a href="/photos/{{.PhotoID}}" target="_blank" rel="noopener">Фото осмотра</a></p>{{end}}
             </td>
             <td><time datetime="{{.FactISO}}">{{.FactDisplay}}</time>{{if .DateOnly}} <span class="muted">(дата)</span>{{end}}</td>
             <td><time datetime="{{.RecordedISO}}">{{.RecordedShow}}</time></td>
