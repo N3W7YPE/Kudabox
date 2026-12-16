@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"kudabox/internal/containers"
+	"kudabox/internal/imports"
 )
 
 const (
@@ -73,6 +74,28 @@ func routesMux(deps Deps) *http.ServeMux {
 	mux.Handle("GET /containers", RequireRole(ActionReadCard)(http.HandlerFunc(handlers.handleList)))
 	mux.Handle("GET /containers/{number}", RequireRole(ActionReadCard)(http.HandlerFunc(handlers.handleCard)))
 	mux.Handle("POST /containers/{number}/gate-in", RequireRole(ActionRecordMovement)(http.HandlerFunc(handlers.handleGateIn)))
+	mux.Handle("POST /containers/{number}/gate-out", RequireRole(ActionRecordMovement)(http.HandlerFunc(handlers.handleGateOut)))
+	mux.Handle("POST /containers/{number}/trip-assigned", RequireRole(ActionAssignTrip)(http.HandlerFunc(handlers.handleTripAssigned)))
+	mux.Handle("POST /containers/{number}/trip-released", RequireRole(ActionReleaseTrip)(http.HandlerFunc(handlers.handleTripReleased)))
+	mux.Handle("POST /containers/{number}/inventory", RequireRole(ActionOpeningInventory)(http.HandlerFunc(handlers.handleInventoryConfirmed)))
+	mux.Handle("POST /containers/{number}/correction", RequireRole(ActionReadCard)(http.HandlerFunc(handlers.handleCorrection)))
+
+	registryHandler, err := NewRegistryImportHandler(imports.NewRegistryImporter(deps.DB), CurrentAuthor)
+	if err != nil {
+		panic(err)
+	}
+	eventsHandler, err := NewEventsImportHandler(imports.NewEventsImporter(deps.DB), CurrentAuthor)
+	if err != nil {
+		panic(err)
+	}
+	mux.Handle("GET /imports/registry", RequireRole(ActionImportRegistry)(http.HandlerFunc(registryHandler.handleForm)))
+	mux.Handle("POST /imports/registry/preview", RequireRole(ActionImportRegistry)(http.HandlerFunc(registryHandler.handlePreview)))
+	mux.Handle("POST /imports/registry/confirm", RequireRole(ActionImportRegistry)(http.HandlerFunc(registryHandler.handleConfirm)))
+	mux.Handle("GET /imports/events", RequireRole(ActionRecordMovement)(http.HandlerFunc(eventsHandler.handleEventsForm)))
+	mux.Handle("POST /imports/events/preview", RequireRole(ActionRecordMovement)(http.HandlerFunc(eventsHandler.handleEventsPreview)))
+	mux.Handle("POST /imports/events/confirm", RequireRole(ActionRecordMovement)(http.HandlerFunc(eventsHandler.handleEventsConfirm)))
+	mux.Handle("POST /reviews/{id}/accept", RequireRole(ActionReviewOperationalConflict)(http.HandlerFunc(eventsHandler.handleReviewAccept)))
+	mux.Handle("POST /reviews/{id}/reject", RequireRole(ActionReviewOperationalConflict)(http.HandlerFunc(eventsHandler.handleReviewReject)))
 	mux.Handle("GET /static/", staticFileServer())
 	return mux
 }

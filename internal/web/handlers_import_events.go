@@ -129,6 +129,7 @@ type importEventsOutcomeView struct {
 type importEventsPage struct {
 	Stage      string
 	Error      string
+	CSRFToken  string
 	Message    string
 	Producer   string
 	MaxBytesMB int64
@@ -177,13 +178,14 @@ func eventsReviewStatusLabel(status string) string {
 	}
 }
 
-func (h *EventsImportHandler) newPage(stage string) importEventsPage {
+func (h *EventsImportHandler) newPage(r *http.Request, stage string) importEventsPage {
 	maxMB := (h.Limit.MaxBytes + (1 << 20) - 1) >> 20
 	if maxMB < 1 {
 		maxMB = 1
 	}
 	return importEventsPage{
 		Stage:      stage,
+		CSRFToken:  optionalCSRFToken(r),
 		Producer:   imports.DefaultEventsProducer,
 		MaxBytesMB: maxMB,
 		MaxRows:    h.Limit.MaxRows,
@@ -202,8 +204,8 @@ func (h *EventsImportHandler) render(w http.ResponseWriter, status int, page imp
 	_, _ = w.Write(buf.Bytes())
 }
 
-func (h *EventsImportHandler) renderError(w http.ResponseWriter, status int, stage, message string) {
-	page := h.newPage(stage)
+func (h *EventsImportHandler) renderError(w http.ResponseWriter, r *http.Request, status int, stage, message string) {
+	page := h.newPage(r, stage)
 	page.Error = message
 	h.render(w, status, page)
 }
@@ -215,13 +217,13 @@ func (h *EventsImportHandler) dispatcherAuthor(w http.ResponseWriter, r *http.Re
 		return 0, "", false
 	}
 	if role != "dispatcher" {
-		h.renderError(w, http.StatusForbidden, "error", "Недостаточно прав: импорт событий и разбор конфликтов доступны только диспетчеру.")
+		h.renderError(w, r, http.StatusForbidden, "error", "Недостаточно прав: импорт событий и разбор конфликтов доступны только диспетчеру.")
 		return 0, "", false
 	}
 	return id, role, true
 }
 
-func (h *EventsImportHandler) renderServiceError(w http.ResponseWriter, stage string, err error) {
+func (h *EventsImportHandler) renderServiceError(w http.ResponseWriter, r *http.Request, stage string, err error) {
 	status := http.StatusInternalServerError
 	message := "Не удалось выполнить операцию импорта событий. Повторите попытку."
 	var fieldErr imports.CorrectionFieldError
@@ -256,7 +258,7 @@ func (h *EventsImportHandler) renderServiceError(w http.ResponseWriter, stage st
 		status = http.StatusBadRequest
 		message = "Некорректные данные загрузки, строки или решения по конфликту."
 	}
-	h.renderError(w, status, stage, message)
+	h.renderError(w, r, status, stage, message)
 }
 
 func formatEventFactDate(row imports.StagedEventRow) string {
@@ -277,7 +279,7 @@ func (h *EventsImportHandler) handleEventsForm(w http.ResponseWriter, r *http.Re
 	if _, _, ok := h.dispatcherAuthor(w, r); !ok {
 		return
 	}
-	h.render(w, http.StatusOK, h.newPage("upload"))
+	h.render(w, http.StatusOK, h.newPage(r, "upload"))
 }
 
 func (h *EventsImportHandler) handleEventsPreview(w http.ResponseWriter, r *http.Request) {
@@ -293,9 +295,9 @@ func (h *EventsImportHandler) handleEventsPreview(w http.ResponseWriter, r *http
 	if err := r.ParseMultipartForm(eventsMultipartParseMemory); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			h.renderError(w, http.StatusRequestEntityTooLarge, "upload", fmt.Sprintf("Файл больше %d МБ.", (h.Limit.MaxBytes+(1<<20)-1)>>20))
+			h.renderError(w, r, http.StatusRequestEntityTooLarge, "upload", fmt.Sprintf("Файл больше %d МБ.", (h.Limit.MaxBytes+(1<<20)-1)>>20))
 		} else {
-			h.renderError(w, http.StatusBadRequest, "upload", "Форма загрузки повреждена.")
+			h.renderError(w, r, http.StatusBadRequest, "upload", "Форма загрузки повреждена.")
 		}
 		return
 	}
@@ -304,21 +306,21 @@ func (h *EventsImportHandler) handleEventsPreview(w http.ResponseWriter, r *http
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
-		h.renderError(w, http.StatusBadRequest, "upload", "Выберите файл XLSX.")
+		h.renderError(w, r, http.StatusBadRequest, "upload", "Выберите файл XLSX.")
 		return
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, h.Limit.MaxBytes+1))
 	if err != nil {
-		h.renderError(w, http.StatusBadRequest, "upload", "Не удалось прочитать файл.")
+		h.renderError(w, r, http.StatusBadRequest, "upload", "Не удалось прочитать файл.")
 		return
 	}
 	if int64(len(data)) > h.Limit.MaxBytes {
-		h.renderError(w, http.StatusRequestEntityTooLarge, "upload", fmt.Sprintf("Файл больше %d МБ.", (h.Limit.MaxBytes+(1<<20)-1)>>20))
+		h.renderError(w, r, http.StatusRequestEntityTooLarge, "upload", fmt.Sprintf("Файл больше %d МБ.", (h.Limit.MaxBytes+(1<<20)-1)>>20))
 		return
 	}
 	if len(data) == 0 {
-		h.renderError(w, http.StatusBadRequest, "upload", "Файл пуст.")
+		h.renderError(w, r, http.StatusBadRequest, "upload", "Файл пуст.")
 		return
 	}
 	producer := imports.DefaultEventsProducer
@@ -326,20 +328,20 @@ func (h *EventsImportHandler) handleEventsPreview(w http.ResponseWriter, r *http
 	hash := hex.EncodeToString(sum[:])
 	rows, err := imports.ParseEvents(bytes.NewReader(data), h.Limit)
 	if err != nil {
-		h.renderServiceError(w, "upload", err)
+		h.renderServiceError(w, r, "upload", err)
 		return
 	}
 	batchID, err := h.Importer.StageEvents(r.Context(), header.Filename, hash, producer, rows, authorID)
 	if err != nil {
-		h.renderServiceError(w, "upload", err)
+		h.renderServiceError(w, r, "upload", err)
 		return
 	}
 	staged, err := h.Importer.EventsBatchRows(r.Context(), batchID, authorID)
 	if err != nil {
-		h.renderServiceError(w, "preview", err)
+		h.renderServiceError(w, r, "preview", err)
 		return
 	}
-	page := h.newPage("preview")
+	page := h.newPage(r, "preview")
 	page.BatchID = batchID
 	page.FileName = header.Filename
 	page.FileSHA256 = hash
@@ -377,12 +379,12 @@ func (h *EventsImportHandler) handleEventsConfirm(w http.ResponseWriter, r *http
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		h.renderError(w, http.StatusBadRequest, "upload", "Некорректная форма подтверждения.")
+		h.renderError(w, r, http.StatusBadRequest, "upload", "Некорректная форма подтверждения.")
 		return
 	}
 	batchID, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("batch_id")), 10, 64)
 	if err != nil || batchID <= 0 {
-		h.renderError(w, http.StatusBadRequest, "upload", "Не указан номер загрузки.")
+		h.renderError(w, r, http.StatusBadRequest, "upload", "Не указан номер загрузки.")
 		return
 	}
 	rawIDs := r.Form["row_ids"]
@@ -393,17 +395,17 @@ func (h *EventsImportHandler) handleEventsConfirm(w http.ResponseWriter, r *http
 	for _, raw := range rawIDs {
 		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 		if err != nil || id <= 0 {
-			h.renderError(w, http.StatusBadRequest, "upload", "Некорректный список выбранных строк.")
+			h.renderError(w, r, http.StatusBadRequest, "upload", "Некорректный список выбранных строк.")
 			return
 		}
 		rowIDs = append(rowIDs, id)
 	}
 	outcomes, err := h.Importer.ConfirmEvents(r.Context(), batchID, rowIDs, authorID)
 	if err != nil {
-		h.renderServiceError(w, "upload", err)
+		h.renderServiceError(w, r, "upload", err)
 		return
 	}
-	page := h.newPage("confirm")
+	page := h.newPage(r, "confirm")
 	page.BatchID = batchID
 	for _, outcome := range outcomes {
 		page.Outcomes = append(page.Outcomes, importEventsOutcomeView{
@@ -440,11 +442,11 @@ func (h *EventsImportHandler) handleReviewAccept(w http.ResponseWriter, r *http.
 	}
 	reviewID, ok := parseEventReviewID(r)
 	if !ok {
-		h.renderError(w, http.StatusBadRequest, "review", "Некорректный номер записи конфликта.")
+		h.renderError(w, r, http.StatusBadRequest, "review", "Некорректный номер записи конфликта.")
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		h.renderError(w, http.StatusBadRequest, "review", "Некорректная форма решения.")
+		h.renderError(w, r, http.StatusBadRequest, "review", "Некорректная форма решения.")
 		return
 	}
 	reason := r.FormValue("reason")
@@ -454,10 +456,10 @@ func (h *EventsImportHandler) handleReviewAccept(w http.ResponseWriter, r *http.
 		correctionPayload = json.RawMessage(correction)
 	}
 	if err := h.Importer.AcceptReview(r.Context(), reviewID, authorID, role, reason, correctionPayload); err != nil {
-		h.renderServiceError(w, "review", err)
+		h.renderServiceError(w, r, "review", err)
 		return
 	}
-	page := h.newPage("review")
+	page := h.newPage(r, "review")
 	page.Message = fmt.Sprintf("Решение по записи конфликта №%d сохранено.", reviewID)
 	h.render(w, http.StatusOK, page)
 }
@@ -473,19 +475,19 @@ func (h *EventsImportHandler) handleReviewReject(w http.ResponseWriter, r *http.
 	}
 	reviewID, ok := parseEventReviewID(r)
 	if !ok {
-		h.renderError(w, http.StatusBadRequest, "review", "Некорректный номер записи конфликта.")
+		h.renderError(w, r, http.StatusBadRequest, "review", "Некорректный номер записи конфликта.")
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		h.renderError(w, http.StatusBadRequest, "review", "Некорректная форма решения.")
+		h.renderError(w, r, http.StatusBadRequest, "review", "Некорректная форма решения.")
 		return
 	}
 	reason := r.FormValue("reason")
 	if err := h.Importer.RejectReview(r.Context(), reviewID, authorID, role, reason); err != nil {
-		h.renderServiceError(w, "review", err)
+		h.renderServiceError(w, r, "review", err)
 		return
 	}
-	page := h.newPage("review")
+	page := h.newPage(r, "review")
 	page.Message = fmt.Sprintf("Запись конфликта №%d отклонена.", reviewID)
 	h.render(w, http.StatusOK, page)
 }

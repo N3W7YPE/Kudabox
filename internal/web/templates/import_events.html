@@ -4,26 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Импорт событий контейнеров</title>
-<style>
-body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; color: #1f2933; }
-main { max-width: 1200px; margin: 0 auto; }
-table { width: 100%; border-collapse: collapse; margin: 12px 0; }
-th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; vertical-align: top; }
-th { background: #f1f5f9; }
-.scroll { overflow-x: auto; }
-.error { padding: 10px 12px; border: 1px solid #b91c1c; background: #fef2f2; color: #991b1b; }
-.ok { padding: 10px 12px; border: 1px solid #15803d; background: #f0fdf4; color: #166534; }
-.hint { color: #475569; font-size: 0.95rem; }
-button { padding: 8px 14px; margin: 8px 0; }
-input[type="text"], textarea { max-width: 100%; }
-input[type="file"] { display: block; margin: 8px 0; }
-[data-status="error"], [data-status="invalid"], [data-status="conflict"] { background: #fff7ed; }
-.review { border: 1px solid #cbd5e1; padding: 12px; margin: 16px 0; }
-code { word-break: break-all; }
-</style>
+<link rel="stylesheet" href="/static/styles.css">
+<script src="/static/htmx.min.js" defer></script>
 </head>
 <body>
-<main>
+<main class="import-page">
 <h1>Импорт событий контейнеров</h1>
 {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
 {{if .Message}}<p class="ok" role="status">{{.Message}}</p>{{end}}
@@ -31,7 +16,11 @@ code { word-break: break-all; }
 
 {{if eq .Stage "upload"}}
 <p class="hint">Файл XLSX до {{.MaxBytesMB}} МБ, не более {{.MaxRows}} строк. Допустимы события GATE_IN, GATE_OUT, TRIP_ASSIGNED, TRIP_RELEASED. Дата без времени хранится как календарная дата; время факта - Europe/Kaliningrad.</p>
-<form method="post" action="/imports/events/preview" enctype="multipart/form-data">
+<noscript><p class="error" role="alert">Для загрузки файла включите JavaScript: форма использует htmx для передачи CSRF-заголовка. Отправка без него отклоняется.</p></noscript>
+<form method="post" action="/imports/events/preview" enctype="multipart/form-data"
+      hx-post="/imports/events/preview" hx-encoding="multipart/form-data"
+      hx-headers='{"X-CSRF-Token":"{{.CSRFToken}}"}' hx-target="main" hx-select="main" hx-swap="outerHTML">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 <p>Источник (producer): <strong>{{.Producer}}</strong></p>
 <p><label for="file">Файл XLSX</label><br><input id="file" name="file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required></p>
 <button type="submit">Проверить файл</button>
@@ -42,6 +31,7 @@ code { word-break: break-all; }
 <h2>Предпросмотр загрузки событий №{{.BatchID}}</h2>
 <p>Файл: <strong>{{.FileName}}</strong>. Источник: <strong>{{.Producer}}</strong>. SHA-256: <code>{{.FileSHA256}}</code></p>
 <form method="post" action="/imports/events/confirm">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 <input type="hidden" name="batch_id" value="{{.BatchID}}">
 <div class="scroll">
 <table>
@@ -107,6 +97,7 @@ code { word-break: break-all; }
 <p class="hint" role="status">Конфликт external_id между контейнерами можно только отклонить; принятие недоступно.</p>
 {{else}}
 <form method="post" action="/reviews/{{.ReviewID}}/accept">
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
 <p><label for="accept-reason-{{.ReviewID}}">Причина принятия</label><br><input id="accept-reason-{{.ReviewID}}" name="reason" type="text" required></p>
 <p><label for="accept-payload-{{.ReviewID}}">Новые значения осей (JSON-объект: target_event_id, location_mode, facility_id, last_facility_id, load_status, trip_status, trip_number)</label><br>
 <textarea id="accept-payload-{{.ReviewID}}" name="correction_payload" rows="5" cols="60" required placeholder='{"target_event_id":1,"location_mode":"at_facility","facility_id":1,"last_facility_id":1,"load_status":"full","trip_status":"none","trip_number":""}'></textarea></p>
@@ -114,6 +105,7 @@ code { word-break: break-all; }
 </form>
 {{end}}
 <form method="post" action="/reviews/{{.ReviewID}}/reject">
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
 <p><label for="reject-reason-{{.ReviewID}}">Причина отклонения</label><br><input id="reject-reason-{{.ReviewID}}" name="reason" type="text" required></p>
 <button type="submit">Отклонить</button>
 </form>

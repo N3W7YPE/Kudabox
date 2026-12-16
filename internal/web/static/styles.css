@@ -427,3 +427,89 @@ pre {
     flex-direction: column;
   }
 }
+
+
+/* Import pages (T7/T8) */
+.import-page table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 12px 0;
+}
+
+.import-page th,
+.import-page td {
+  border: 1px solid var(--border);
+  padding: 6px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.import-page th {
+  background: var(--chip-bg);
+}
+
+.import-page .scroll {
+  overflow-x: auto;
+}
+
+.import-page .error {
+  padding: 10px 12px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  background: #fef2f2;
+  color: #991b1b;
+}
+
+.import-page .ok {
+  padding: 10px 12px;
+  border: 1px solid #15803d;
+  border-radius: var(--radius);
+  background: #f0fdf4;
+  color: #166534;
+}
+
+.import-page .hint {
+  color: var(--muted);
+  font-size: 0.95rem;
+}
+
+.import-page button {
+  margin: 8px 0;
+}
+
+.import-page textarea {
+  width: 100%;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.import-page input[type="text"],
+.import-page textarea {
+  max-width: 100%;
+}
+
+.import-page input[type="file"] {
+  display: block;
+  margin: 8px 0;
+}
+
+.import-page [data-status="error"],
+.import-page [data-status="invalid"],
+.import-page [data-status="conflict"] {
+  background: #fff7ed;
+}
+
+.import-page .review {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+  margin: 16px 0;
+}
+
+.import-page code {
+  word-break: break-all;
+}
