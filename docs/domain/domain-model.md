@@ -9,7 +9,7 @@
 | **Container** | Единица парка (строков реестра; всегда существует — на неё берётся блокировка) | `container_number` (ISO 6346, уникален, нормализован), `size_type_code`, `owner_code` (BIC, опц.) |
 | **Facility** | Площадка | `name_normalized`, `name_display`, `type` (terminal/depo/contractor), `unlocode` (опц.), `facility_code` (опц.) |
 | **ContainerEvent** | Принятое событие журнала (источник истины) | `id`, `container_id`, `append_seq` (монотонный per-container), `event_type`, `planned_or_actual`, `fact_time` (+`time_precision`: date/datetime), `recorded_at`, `author_id`, `source` (form/import/inventory), `source_ref` (лист+строка или ID формы), `external_id` (ID источника; непустой для принятых), `reason`, payload (typed jsonb), `payload_hash`; `UNIQUE(container_id, append_seq)`, `UNIQUE(source, external_id) WHERE external_id <> ''` |
-| **EventReview** | Спорная входящая запись (отдельная сущность, не «событие с пустым ID») | `id`, `container_id`, `candidate_payload` (immutable), `source`, `external_id`, `status` (pending/accepted/rejected), `reviewed_by`, `reviewed_at`, `reason`, `accepted_event_id` (NULL до accept) |
+| **EventReview** | Спорная входящая запись (отдельная сущность, не «событие с пустым ID») | `id`, `container_id`, `candidate_payload` (immutable; содержит `payload_hash`, `existing_event_id`, `pending_reason`), `source`, `external_id`, `status` (pending/accepted/rejected), `reviewed_by`, `reviewed_at`, `reason`, `accepted_event_id` (NULL до accept) |
 | **ContainerState** | Проекция текущего состояния (ADR-0003, производна от журнала) | Оси: `location_mode` (unknown/at_facility/in_transit) + `facility_id` + `last_facility_id` + `location_event_id` + `at`; `load_status` (full/empty/unknown) + `load_event_id` + `at`; `trip_status` (none/active) + `trip_number` + `trip_event_id` + `at` (release-история — в журнале); `tech_condition` (unknown/ok/damaged/awaiting_survey/in_repair) + `tech_event_id` + `at`; `availability_reason` (вычисляется) |
 | **Lease** | Аренда | `container_id`, `lessee`, `issued_on`, `returned_on`, `daily_rate_minor`, `free_days`, `day_rule`, `vat_mode`, `vat_rate_bps`, `rounding_mode`, `currency`, `timezone`, `terms_version`, `status` (active/closed); partial unique — максимум одна активная на контейнер; интервалы не пересекаются |
 | **Accrual** | Начисление | `lease_id`, `kind` (ORIGINAL/ADJUSTMENT), `adjusts_accrual_id` (для корректировки), `date_from`/`date_to_exclusive`, `period_days`, `paid_days`, `free_days_applied`, `rate_minor`, `vat_mode`, `vat_rate_bps`, `base_minor`, `vat_minor`, `total_minor`, `events` (ID выдачи/возврата), `terms_version`; `UNIQUE(lease_id) WHERE kind='ORIGINAL'` |
@@ -26,16 +26,26 @@
 | `GATE_IN` (actual) | место (`location_mode=at_facility`), гружёность | facility, load_status |
 | `GATE_OUT` (actual) | место (`location_mode=in_transit`), `last_facility` сохраняется | — |
 | `TRIP_ASSIGNED` (planned) | назначение (`trip_status=active`) | trip_number |
-| `TRIP_RELEASED` (planned→actual) | назначение снято (`trip_status=none`) | trip_number, причина (отмена/выполнение/снято для аренды) |
-| `LEASE_ISSUED` | аренда (не ось состояния) | lease_id, условия (снапшот) |
-| `LEASE_RETURNED` | место, гружёность, техсостояние → awaiting_survey | facility, load_status, lease_id (закрывает аренду, создаёт ORIGINAL-начисление той же транзакцией) |
-| `SURVEY_COMPLETED` (INSP) | техсостояние | survey_id, verdict: wear→ok; damage/bad_repair→damaged |
-| `REPAIR_DISPATCHED` | техсостояние → in_repair | repair_job_id, подрядчик; **место не меняет** |
-| `REPAIR_COMPLETED` | техсостояние → result_condition (ok/damaged) | repair_job_id, стоимость, плательщик, предлагаемая доля; финансовая доля подтверждается бухгалтером отдельно; **не перемещает контейнер** |
-| `INVENTORY_CONFIRMED` | начальная сверка остатков на дату | оси на дату сверки (location, load, condition, trip) |
-| `CORRECTION` | явная исправленная коррекция подтверждённого факта | типизированные новые значения осей + ссылка на исходное событие + причина; исходная запись остаётся в журнале; отправленное в 1С начисление не трогается |
+| `TRIP_RELEASED` (planned или actual) | назначение снято (`trip_status=none`) | trip_number, причина (отмена/выполнение/снято для аренды) |
+| `LEASE_ISSUED` (actual) | аренда (не ось состояния) | lease_id, условия (снапшот) |
+| `LEASE_RETURNED` (actual) | место, гружёность, техсостояние → awaiting_survey | facility, load_status, lease_id (закрывает аренду, создаёт ORIGINAL-начисление той же транзакцией) |
+| `SURVEY_COMPLETED` (INSP, actual) | техсостояние | survey_id, verdict: wear→ok; damage/bad_repair→damaged |
+| `REPAIR_DISPATCHED` (actual) | техсостояние → in_repair | repair_job_id, подрядчик; **место не меняет** |
+| `REPAIR_COMPLETED` (actual) | техсостояние → result_condition (ok/damaged) | repair_job_id, стоимость, плательщик, предлагаемая доля; финансовая доля подтверждается бухгалтером отдельно; **не перемещает контейнер** |
+| `INVENTORY_CONFIRMED` (actual) | начальная сверка остатков на дату | оси на дату сверки (location, load, condition, trip) |
+| `CORRECTION` (actual) | явная исправленная коррекция подтверждённого факта | типизированные новые значения осей + ссылка на исходное событие + причина; исходная запись остаётся в журнале; отправленное в 1С начисление не трогается |
+
+Матрица `planned_or_actual`: `GATE_IN`, `GATE_OUT`, `LEASE_ISSUED`, `LEASE_RETURNED`, `SURVEY_COMPLETED`, `REPAIR_DISPATCHED`, `REPAIR_COMPLETED`, `INVENTORY_CONFIRMED`, `CORRECTION` — только `actual`; `TRIP_ASSIGNED` — только `planned`; `TRIP_RELEASED` — `planned` или `actual`. Пустое или иное значение отклоняется reducer'ом (`ErrTransition`).
 
 Правила: `append_seq` выделяется под блокировкой строки `containers`; порядок применения — по `append_seq`. Принятое событие уникально по `(source, external_id)` (непустой). Повтор с теми же данными (совпал `payload_hash`) — replay, без новой записи; тот же ID с другими данными — запись `EventReview` (pending), а не событие. Спорные записи (`pending`: заднее число, которое может изменить более новую ось; конфликт ID; неподтверждённые остатки) **не меняют проекцию, аренду, начисление и 1С**. Accept/reject — один раз под блокировкой контейнера, идемпотентно, с фиксацией автора и причины; accept фиксирует явную коррекцию текущего состояния (`CORRECTION`), reject не меняет ничего. Диспетчер разбирает операционные конфликты движения; подтверждение сырых финансовых фактов диспетчером запрещено — корректировки аренды/начислений ведёт бухгалтер. Даты без времени хранятся как интервалы даты и не превращаются в полночь.
+
+### Reviews, коррекции и effective availability (T5/T8)
+
+- `pending`-ревью не пишет `container_state`; `reject` не меняет проекцию. Карточка, реестр и сводка T9/T12 читают effective `availability_reason` из view `container_availability` в том же SQL-запросе, что и данные контейнера: при любом pending-ревью возвращается `needs_review`, иначе базовая причина `container_state`. Rebuild/compare сверяет базовую причину, а не effective-значение view.
+- `target_event_id` accept-коррекции должен быть положительным ID существующего события того же контейнера; если в `candidate_payload` задан `existing_event_id > 0`, `target_event_id` обязан с ним совпадать, иначе `ErrInvalid` до записи. Конфликт `external_id` между контейнерами (`existing_event_id` указывает на событие другого контейнера) — **reject-only**: accept отклоняется `ErrInvalid`, ревью остаётся `pending`, reject доступен; T9 показывает для такого ревью подсказку и только reject-форму (флаг `ReviewRejectOnly`), без accept.
+- `CORRECTION` передаёт полное типизированное состояние осей, но provenance частичная: в append, replay и rebuild `*_event_id`/`*_at` обновляются только для осей, значение которых реально изменилось относительно предыдущего состояния; неизменённые оси сохраняют прежние ссылки и время. Сервер может добавить в pending-payload диспетчера текущий `tech_condition` для полноты состояния, не меняя факт provenance.
+- Повтор решения проверяет статус и действие до валидации payload. Accepted-повтор с пустым/`null` или тем же семантическим payload (порядок ключей не важен; отсутствие серверного `tech_condition` при его наличии в сохранённой коррекции эквивалентно) идемпотентен и не создаёт записей; другой/битый payload, пустой объект/массив или противоположное действие — `ErrReviewDecided` (409). Rejected-повтор идемпотентен; accept после reject — `ErrReviewDecided`.
+- Поздний или identity-конфликтный `REPAIR_DISPATCHED` в команде, где `Tx.CreateRepairJob` уже создал заявку: gateway откатывает мутации команды к savepoint (заявка, событие, проекция не сохраняются), затем на чистом conflict-пути коммитит только `pending`-ревью и возвращает `ErrConflict` с существующим `ReviewID`; effective availability — `needs_review`. Грязный путь (мутации после вставки ревью/ошибка callback) откатывает транзакцию целиком и возвращает типизированную `ErrInvalid`, а не `ConflictError` с несуществующим ID. Обычный поздний факт без предшествующих мутаций также коммитит pending-ревью.
 
 ## 3. Состояние контейнера (производная сводка осей)
 
@@ -96,13 +106,13 @@ stateDiagram-v2
 ## 6. Сводка по парку (классификация на чтении, один приоритет, сумма корзин = парк)
 
 Каждый уникальный контейнер попадает ровно в одну корзину в порядке приоритета:
-1. **На сверке / конфликт** (pending-запись, неразрешённый конфликт, неизвестная ось) — высший приоритет;
+1. **На сверке / конфликт** — высший приоритет: только неразрешённое pending-ревью (`hasPendingReview=true`), неразрешённый конфликт, противоречивые или невалидные оси (например, `at_facility` без `facility_id`, активный рейс без `trip_number`, недопустимый enum); accepted/rejected-ревью решены и не удерживают контейнер в `on_review`; валидные согласованные unknown-оси сюда не относятся;
 2. **В ремонте** (активный RepairJob / состояние in_repair);
 3. **Используется**: активное назначение, или `location_mode=in_transit`, или открытая аренда;
-4. **Простой**: подтверждённое `ok`, `location_mode=at_facility` на площадке оператора, нет активных перевозки/аренды/ремонта;
-5. **Недоступен / остаточная корзина**: awaiting_survey, unknown location/condition и прочее недоступное — показывается явно, не теряется.
+4. **Простой**: известная гружёность `full` или `empty`, подтверждённое `ok`, `location_mode=at_facility` с валидным `facility_id` на площадке оператора (`onOperatorSite=true` по тому же снапшоту `facilities`, что и состояние, в T9/T12), нет активных перевозки/аренды/ремонта/ожидания осмотра; `load_status=unknown` на площадке оператора сюда не попадает;
+5. **Недоступен / остаточная корзина**: `awaiting_survey`, неизвестная гружёность (`unknown`), прочее недоступное, включая неполное, но согласованное состояние с `unknown` location/load/condition, — показывается явно, не теряется.
 
-Число в плитке и drill-down используют один и тот же предикат в одном снапшоте; drill-down с другим временем показывает as-of время. Расход на ремонт — подтверждённая `company_share_minor` завершённых ремонтов в полуинтервале `[from, to)` часового пояса оператора; неизвестная доля — pending, не ноль; метрика называется расходом на ремонт, отдельно от аренды и 1С.
+`Classify` принимает `onOperatorSite` из того же снимка площадок, что и состояние (T9/T12). Число в плитке и drill-down используют один и тот же предикат в одном снапшоте; drill-down с другим временем показывает as-of время. Расход на ремонт — подтверждённая `company_share_minor` завершённых ремонтов в полуинтервале `[from, to)` часового пояса оператора; неизвестная доля — pending, не ноль; метрика называется расходом на ремонт, отдельно от аренды и 1С.
 
 ## 7. Связь операционного и финансового учёта
 

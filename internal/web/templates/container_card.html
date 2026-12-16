@@ -1,0 +1,435 @@
+{{define "content"}}
+<article class="container-card" data-container-number="{{.Number}}">
+  <header class="page-header">
+    <div>
+      <p class="breadcrumb"><a href="/containers">← Парк контейнеров</a></p>
+      <h1>{{.Number}}</h1>
+      {{if .SizeTypeCode}}<p class="muted">Тип: {{.SizeTypeCode}}</p>{{end}}
+      <p class="muted">Роль: {{.RoleLabel}}</p>
+    </div>
+    <p class="availability-badge" data-availability-reason="{{.AvailabilityReason}}">
+      Доступность: {{.AvailabilityLabel}}{{if .AvailabilityReason}} <code>{{.AvailabilityReason}}</code>{{end}}
+    </p>
+  </header>
+
+  <section class="axes-section" aria-labelledby="axes-heading">
+    <h2 id="axes-heading">Состояние контейнера</h2>
+    <dl class="axes">
+      <div class="axis" data-axis="location">
+        <dt>Местонахождение</dt>
+        <dd>
+          <strong data-value="{{.LocationAxis.ValueCode}}">{{.LocationAxis.ValueLabel}}</strong>
+          {{if .LocationAxis.Extra}}<span>{{.LocationAxis.Extra}}</span>{{end}}
+          {{if .LocationAxis.HasEvent}}
+          <span class="provenance">Событие №{{.LocationAxis.EventID}} · <time datetime="{{.LocationAxis.EventAtISO}}">{{.LocationAxis.EventAtDisplay}}</time></span>
+          {{else}}<span class="muted">Нет подтверждающего события</span>{{end}}
+        </dd>
+      </div>
+      <div class="axis" data-axis="load">
+        <dt>Гружёность</dt>
+        <dd>
+          <strong data-value="{{.LoadAxis.ValueCode}}">{{.LoadAxis.ValueLabel}}</strong>
+          {{if .LoadAxis.HasEvent}}
+          <span class="provenance">Событие №{{.LoadAxis.EventID}} · <time datetime="{{.LoadAxis.EventAtISO}}">{{.LoadAxis.EventAtDisplay}}</time></span>
+          {{else}}<span class="muted">Нет подтверждающего события</span>{{end}}
+        </dd>
+      </div>
+      <div class="axis" data-axis="trip">
+        <dt>Перевозка</dt>
+        <dd>
+          <strong data-value="{{.TripAxis.ValueCode}}">{{.TripAxis.ValueLabel}}</strong>
+          {{if .TripAxis.Extra}}<span>{{.TripAxis.Extra}}</span>{{end}}
+          {{if .TripAxis.HasEvent}}
+          <span class="provenance">Событие №{{.TripAxis.EventID}} · <time datetime="{{.TripAxis.EventAtISO}}">{{.TripAxis.EventAtDisplay}}</time></span>
+          {{else}}<span class="muted">Нет подтверждающего события</span>{{end}}
+        </dd>
+      </div>
+      <div class="axis" data-axis="tech">
+        <dt>Техническое состояние</dt>
+        <dd>
+          <strong data-value="{{.TechAxis.ValueCode}}">{{.TechAxis.ValueLabel}}</strong>
+          {{if .TechAxis.HasEvent}}
+          <span class="provenance">Событие №{{.TechAxis.EventID}} · <time datetime="{{.TechAxis.EventAtISO}}">{{.TechAxis.EventAtDisplay}}</time></span>
+          {{else}}<span class="muted">Нет подтверждающего события</span>{{end}}
+        </dd>
+      </div>
+    </dl>
+  </section>
+
+  {{if .CanRecordMovement}}
+  <section class="event-form-section" aria-labelledby="gate-in-heading">
+    <h2 id="gate-in-heading">Отметить прибытие (GATE_IN)</h2>
+    {{if .GateInError}}<p class="form-error" role="alert">{{.GateInError}}</p>{{end}}
+    <form method="post" action="/containers/{{.Number}}/gate-in" class="event-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="operation_version" value="{{.Version}}">
+      <input type="hidden" name="form_token" value="{{.FormToken}}">
+      <div class="field">
+        <label for="facility_id">Площадка прибытия</label>
+        <select id="facility_id" name="facility_id" required>
+          <option value="">— выберите площадку —</option>
+          {{range .Facilities}}
+          <option value="{{.ID}}"{{if eq .ID $.Form.FacilityID}} selected{{end}}>{{.NameDisplay}} ({{.TypeLabel}})</option>
+          {{end}}
+        </select>
+      </div>
+      <div class="field">
+        <label for="load_status">Гружёность</label>
+        <select id="load_status" name="load_status" required>
+          <option value="">— выберите —</option>
+          <option value="empty"{{if eq .Form.LoadStatus "empty"}} selected{{end}}>Порожний</option>
+          <option value="full"{{if eq .Form.LoadStatus "full"}} selected{{end}}>Гружёный</option>
+          <option value="unknown"{{if eq .Form.LoadStatus "unknown"}} selected{{end}}>Неизвестно</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="fact_date">Дата факта</label>
+        <input id="fact_date" name="fact_date" type="date" value="{{.Form.FactDate}}">
+        <p class="hint">Если пусто — будет записано текущее время.</p>
+      </div>
+      <div class="field">
+        <label for="reason">Причина / комментарий</label>
+        <input id="reason" name="reason" type="text" value="{{.Form.Reason}}" autocomplete="off">
+      </div>
+      <button type="submit" class="primary">Отметить прибытие</button>
+    </form>
+  </section>
+  {{else}}
+  <p class="hint">Форма прибытия доступна только диспетчеру.</p>
+  {{end}}
+
+  {{if .CanRecordMovement}}
+  <section class="event-form-section" aria-labelledby="gate-out-heading">
+    <h2 id="gate-out-heading">Отметить убытие (GATE_OUT)</h2>
+    {{with index .FormErrors "gate-out"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
+    <form method="post" action="/containers/{{.Number}}/gate-out" class="event-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="operation_version" value="{{.Version}}">
+      <input type="hidden" name="form_token" value="{{.FormToken}}">
+      <div class="field">
+        <label for="gate_out_fact_date">Дата факта убытия</label>
+        <input id="gate_out_fact_date" name="fact_date" type="date" value="{{.GateOutForm.FactDate}}">
+        <p class="hint">Если пусто — будет записано текущее время.</p>
+      </div>
+      <div class="field">
+        <label for="gate_out_reason">Причина / комментарий</label>
+        <input id="gate_out_reason" name="reason" type="text" value="{{.GateOutForm.Reason}}" autocomplete="off">
+      </div>
+      <button type="submit" class="primary">Отметить убытие</button>
+    </form>
+  </section>
+  {{end}}
+
+  {{if .CanAssignTrip}}
+  <section class="event-form-section" aria-labelledby="trip-assigned-heading">
+    <h2 id="trip-assigned-heading">Назначить перевозку (TRIP_ASSIGNED)</h2>
+    {{with index .FormErrors "trip-assigned"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
+    <form method="post" action="/containers/{{.Number}}/trip-assigned" class="event-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="operation_version" value="{{.Version}}">
+      <input type="hidden" name="form_token" value="{{.FormToken}}">
+      <div class="field">
+        <label for="trip_assigned_number">Номер перевозки</label>
+        <input id="trip_assigned_number" name="trip_number" type="text" value="{{.TripAssignedForm.TripNumber}}" required autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="trip_assigned_fact_date">Дата факта назначения</label>
+        <input id="trip_assigned_fact_date" name="fact_date" type="date" value="{{.TripAssignedForm.FactDate}}">
+        <p class="hint">Если пусто — будет записано текущее время.</p>
+      </div>
+      <div class="field">
+        <label for="trip_assigned_reason">Причина / комментарий</label>
+        <input id="trip_assigned_reason" name="reason" type="text" value="{{.TripAssignedForm.Reason}}" autocomplete="off">
+      </div>
+      <button type="submit" class="primary">Назначить перевозку</button>
+    </form>
+  </section>
+  {{end}}
+
+  {{if .CanReleaseTrip}}
+  <section class="event-form-section" aria-labelledby="trip-released-heading">
+    <h2 id="trip-released-heading">Снять назначение перевозки (TRIP_RELEASED)</h2>
+    {{with index .FormErrors "trip-released"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
+    <form method="post" action="/containers/{{.Number}}/trip-released" class="event-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="operation_version" value="{{.Version}}">
+      <input type="hidden" name="form_token" value="{{.FormToken}}">
+      <div class="field">
+        <label for="trip_released_number">Номер перевозки</label>
+        <input id="trip_released_number" name="trip_number" type="text" value="{{.TripReleasedForm.TripNumber}}" required autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="trip_released_planned">Вид снятия</label>
+        <select id="trip_released_planned" name="planned_or_actual" required>
+          <option value="actual"{{if eq .TripReleasedForm.PlannedActual "actual"}} selected{{end}}>Фактическое</option>
+          <option value="planned"{{if eq .TripReleasedForm.PlannedActual "planned"}} selected{{end}}>Плановое</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="trip_released_reason">Причина снятия (обязательно)</label>
+        <input id="trip_released_reason" name="reason" type="text" value="{{.TripReleasedForm.Reason}}" required autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="trip_released_fact_date">Дата факта снятия</label>
+        <input id="trip_released_fact_date" name="fact_date" type="date" value="{{.TripReleasedForm.FactDate}}">
+        <p class="hint">Если пусто — будет записано текущее время.</p>
+      </div>
+      <button type="submit" class="primary">Снять назначение</button>
+    </form>
+  </section>
+  {{end}}
+
+  {{if .CanInventory}}
+  <section class="event-form-section" aria-labelledby="inventory-heading">
+    <h2 id="inventory-heading">Начальная сверка контейнера (INVENTORY_CONFIRMED)</h2>
+    {{with index .FormErrors "inventory"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
+    <form method="post" action="/containers/{{.Number}}/inventory" class="event-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="operation_version" value="{{.Version}}">
+      <input type="hidden" name="form_token" value="{{.FormToken}}">
+      <div class="field">
+        <label for="inventory_location_mode">Местонахождение</label>
+        <select id="inventory_location_mode" name="location_mode" required>
+          <option value="unknown"{{if eq .InventoryForm.LocationMode "unknown"}} selected{{end}}>Неизвестно</option>
+          <option value="at_facility"{{if eq .InventoryForm.LocationMode "at_facility"}} selected{{end}}>На площадке</option>
+          <option value="in_transit"{{if eq .InventoryForm.LocationMode "in_transit"}} selected{{end}}>В пути</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="inventory_facility_id">Площадка</label>
+        <select id="inventory_facility_id" name="facility_id">
+          <option value="">— нет —</option>
+          {{range .Facilities}}
+          <option value="{{.ID}}"{{if eq .ID $.InventoryForm.FacilityID}} selected{{end}}>{{.NameDisplay}} ({{.TypeLabel}})</option>
+          {{end}}
+        </select>
+      </div>
+      <div class="field">
+        <label for="inventory_last_facility_id">Последняя площадка</label>
+        <select id="inventory_last_facility_id" name="last_facility_id">
+          <option value="">— нет —</option>
+          {{range .Facilities}}
+          <option value="{{.ID}}"{{if eq .ID $.InventoryForm.LastFacilityID}} selected{{end}}>{{.NameDisplay}} ({{.TypeLabel}})</option>
+          {{end}}
+        </select>
+      </div>
+      <div class="field">
+        <label for="inventory_load_status">Гружёность</label>
+        <select id="inventory_load_status" name="load_status" required>
+          <option value="unknown"{{if eq .InventoryForm.LoadStatus "unknown"}} selected{{end}}>Неизвестно</option>
+          <option value="full"{{if eq .InventoryForm.LoadStatus "full"}} selected{{end}}>Гружёный</option>
+          <option value="empty"{{if eq .InventoryForm.LoadStatus "empty"}} selected{{end}}>Порожний</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="inventory_trip_status">Перевозка</label>
+        <select id="inventory_trip_status" name="trip_status" required>
+          <option value="none"{{if eq .InventoryForm.TripStatus "none"}} selected{{end}}>Нет</option>
+          <option value="active"{{if eq .InventoryForm.TripStatus "active"}} selected{{end}}>Активна</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="inventory_trip_number">Номер перевозки</label>
+        <input id="inventory_trip_number" name="trip_number" type="text" value="{{.InventoryForm.TripNumber}}" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="inventory_tech_condition">Техническое состояние</label>
+        <select id="inventory_tech_condition" name="tech_condition" required>
+          <option value="unknown"{{if eq .InventoryForm.TechCondition "unknown"}} selected{{end}}>Неизвестно</option>
+          <option value="ok"{{if eq .InventoryForm.TechCondition "ok"}} selected{{end}}>Исправен</option>
+          <option value="damaged"{{if eq .InventoryForm.TechCondition "damaged"}} selected{{end}}>Повреждён</option>
+          <option value="awaiting_survey"{{if eq .InventoryForm.TechCondition "awaiting_survey"}} selected{{end}}>Ждёт осмотра</option>
+          <option value="in_repair"{{if eq .InventoryForm.TechCondition "in_repair"}} selected{{end}}>В ремонте</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="inventory_fact_date">Дата сверки</label>
+        <input id="inventory_fact_date" name="fact_date" type="date" value="{{.InventoryForm.FactDate}}">
+        <p class="hint">Если пусто — будет записано текущее время.</p>
+      </div>
+      <div class="field">
+        <label for="inventory_reason">Причина / комментарий</label>
+        <input id="inventory_reason" name="reason" type="text" value="{{.InventoryForm.Reason}}" autocomplete="off">
+      </div>
+      <button type="submit" class="primary">Подтвердить сверку</button>
+    </form>
+  </section>
+  {{end}}
+
+  {{if or .CanCorrectOperational .CanCorrectFinancial}}
+  <section class="event-form-section" aria-labelledby="correction-heading">
+    <h2 id="correction-heading">Корректировка подтверждённого факта (CORRECTION)</h2>
+    {{with index .FormErrors "correction"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
+    <p class="hint">Исходная запись остаётся в истории; создаётся новая запись коррекции с причиной.</p>
+    {{if .CanCorrectOperational}}<p class="hint">Диспетчер изменяет операционные оси. Техническое состояние и финансовые поля изменяет только бухгалтер.</p>{{end}}
+    {{if .CanCorrectFinancial}}<p class="hint">Бухгалтер изменяет техническое состояние. Операционные оси сохраняются из текущего состояния: {{.LocationAxis.ValueLabel}}, {{.LoadAxis.ValueLabel}}, {{.TripAxis.ValueLabel}}.</p>{{end}}
+    <form method="post" action="/containers/{{.Number}}/correction" class="event-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="operation_version" value="{{.Version}}">
+      <input type="hidden" name="form_token" value="{{.FormToken}}">
+      <div class="field">
+        <label for="correction_target">Исходное событие</label>
+        <select id="correction_target" name="target_event_id" required>
+          <option value="">— выберите исходное событие —</option>
+          {{range .Timeline}}
+          <option value="{{.ID}}"{{if eq .ID $.CorrectionForm.TargetEventID}} selected{{end}}>#{{.AppendSeq}} {{.TypeLabel}} (ID {{.ID}}, {{.FactDisplay}})</option>
+          {{end}}
+        </select>
+      </div>
+      {{if .CanCorrectOperational}}
+      <div class="field">
+        <label for="correction_location_mode">Местонахождение</label>
+        <select id="correction_location_mode" name="location_mode" required>
+          <option value="unknown"{{if eq .CorrectionForm.LocationMode "unknown"}} selected{{end}}>Неизвестно</option>
+          <option value="at_facility"{{if eq .CorrectionForm.LocationMode "at_facility"}} selected{{end}}>На площадке</option>
+          <option value="in_transit"{{if eq .CorrectionForm.LocationMode "in_transit"}} selected{{end}}>В пути</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="correction_facility_id">Площадка</label>
+        <select id="correction_facility_id" name="facility_id">
+          <option value="">— нет —</option>
+          {{range .Facilities}}
+          <option value="{{.ID}}"{{if eq .ID $.CorrectionForm.FacilityID}} selected{{end}}>{{.NameDisplay}} ({{.TypeLabel}})</option>
+          {{end}}
+        </select>
+      </div>
+      <div class="field">
+        <label for="correction_last_facility_id">Последняя площадка</label>
+        <select id="correction_last_facility_id" name="last_facility_id">
+          <option value="">— нет —</option>
+          {{range .Facilities}}
+          <option value="{{.ID}}"{{if eq .ID $.CorrectionForm.LastFacilityID}} selected{{end}}>{{.NameDisplay}} ({{.TypeLabel}})</option>
+          {{end}}
+        </select>
+      </div>
+      <div class="field">
+        <label for="correction_load_status">Гружёность</label>
+        <select id="correction_load_status" name="load_status" required>
+          <option value="unknown"{{if eq .CorrectionForm.LoadStatus "unknown"}} selected{{end}}>Неизвестно</option>
+          <option value="full"{{if eq .CorrectionForm.LoadStatus "full"}} selected{{end}}>Гружёный</option>
+          <option value="empty"{{if eq .CorrectionForm.LoadStatus "empty"}} selected{{end}}>Порожний</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="correction_trip_status">Перевозка</label>
+        <select id="correction_trip_status" name="trip_status" required>
+          <option value="none"{{if eq .CorrectionForm.TripStatus "none"}} selected{{end}}>Нет</option>
+          <option value="active"{{if eq .CorrectionForm.TripStatus "active"}} selected{{end}}>Активна</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="correction_trip_number">Номер перевозки</label>
+        <input id="correction_trip_number" name="trip_number" type="text" value="{{.CorrectionForm.TripNumber}}" autocomplete="off">
+      </div>
+      {{end}}
+      {{if .CanCorrectFinancial}}
+      <div class="field">
+        <label for="correction_tech_condition">Техническое состояние</label>
+        <select id="correction_tech_condition" name="tech_condition" required>
+          <option value="unknown"{{if eq .CorrectionForm.TechCondition "unknown"}} selected{{end}}>Неизвестно</option>
+          <option value="ok"{{if eq .CorrectionForm.TechCondition "ok"}} selected{{end}}>Исправен</option>
+          <option value="damaged"{{if eq .CorrectionForm.TechCondition "damaged"}} selected{{end}}>Повреждён</option>
+          <option value="awaiting_survey"{{if eq .CorrectionForm.TechCondition "awaiting_survey"}} selected{{end}}>Ждёт осмотра</option>
+          <option value="in_repair"{{if eq .CorrectionForm.TechCondition "in_repair"}} selected{{end}}>В ремонте</option>
+        </select>
+      </div>
+      {{end}}
+      <div class="field">
+        <label for="correction_fact_date">Дата факта корректировки</label>
+        <input id="correction_fact_date" name="fact_date" type="date" value="{{.CorrectionForm.FactDate}}">
+        <p class="hint">Если пусто — будет записано текущее время.</p>
+      </div>
+      <div class="field">
+        <label for="correction_reason">Причина корректировки (обязательно)</label>
+        <input id="correction_reason" name="reason" type="text" value="{{.CorrectionForm.Reason}}" required autocomplete="off">
+      </div>
+      <button type="submit" class="primary">Записать корректировку</button>
+    </form>
+  </section>
+  {{end}}
+
+  {{if .Finance.Visible}}
+  <section class="finance-section" aria-labelledby="finance-heading">
+    <h2 id="finance-heading">Финансы</h2>
+    {{if .Finance.HasLease}}
+    <div class="finance-block" data-finance="lease">
+      <h3>Аренда</h3>
+      <dl class="finance-list">
+        <div><dt>Арендатор</dt><dd>{{.Finance.Lessee}}</dd></div>
+        <div><dt>Выдача</dt><dd>{{.Finance.IssuedOn}}</dd></div>
+        <div><dt>Возврат</dt><dd>{{if .Finance.ReturnedOn}}{{.Finance.ReturnedOn}}{{else}}не возвращена{{end}}</dd></div>
+        <div><dt>Ставка в день</dt><dd><data value="{{.Finance.DailyRateMinor}}">{{.Finance.DailyRateText}}</data></dd></div>
+      </dl>
+    </div>
+    {{end}}
+    {{if .Finance.HasAccrual}}
+    <div class="finance-block" data-finance="accrual">
+      <h3>Начисление {{.Finance.AccrualNumber}}</h3>
+      <dl class="finance-list">
+        <div><dt>База</dt><dd><data value="{{.Finance.AccrualBaseMinor}}">{{.Finance.AccrualBaseText}}</data></dd></div>
+        <div><dt>НДС</dt><dd><data value="{{.Finance.AccrualVatMinor}}">{{.Finance.AccrualVatText}}</data></dd></div>
+        <div><dt>Итого</dt><dd><data value="{{.Finance.AccrualTotalMinor}}">{{.Finance.AccrualTotalText}}</data></dd></div>
+      </dl>
+    </div>
+    {{end}}
+    {{if .Finance.HasRepair}}
+    <div class="finance-block" data-finance="repair">
+      <h3>Ремонт</h3>
+      <dl class="finance-list">
+        {{if .Finance.RepairCostKnown}}
+        <div><dt>Стоимость</dt><dd><data value="{{.Finance.RepairCostMinor}}">{{.Finance.RepairCostText}}</data></dd></div>
+        {{else}}
+        <div><dt>Стоимость</dt><dd>Ожидает подтверждения</dd></div>
+        {{end}}
+        {{if .Finance.RepairShareConfirmed}}
+        <div><dt>Доля компании</dt><dd><data value="{{.Finance.RepairShareMinor}}">{{.Finance.RepairShareText}}</data></dd></div>
+        {{end}}
+        <div><dt>Плательщик</dt><dd>{{.Finance.RepairPayer}}</dd></div>
+      </dl>
+    </div>
+    {{end}}
+  </section>
+  {{end}}
+
+  <section class="timeline-section" aria-labelledby="timeline-heading">
+    <h2 id="timeline-heading">История событий</h2>
+    {{if .Timeline}}
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Хронология событий контейнера">
+      <table class="timeline-table">
+        <thead>
+          <tr>
+            <th scope="col">№</th>
+            <th scope="col">Событие</th>
+            <th scope="col">Факт</th>
+            <th scope="col">Внесено</th>
+            <th scope="col">Автор</th>
+            <th scope="col">Источник</th>
+            <th scope="col">Причина</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Timeline}}
+          <tr data-event-id="{{.ID}}" data-append-seq="{{.AppendSeq}}">
+            <th scope="row">#{{.AppendSeq}} <span class="muted">ID {{.ID}}</span></th>
+            <td>
+              <strong>{{.TypeLabel}}</strong> <code>{{.Type}}</code>
+              <span class="muted">{{.PlannedLabel}}</span>
+              {{if .PayloadPretty}}<details><summary>Данные события</summary><pre>{{.PayloadPretty}}</pre></details>{{else if .PayloadHidden}}<span class="muted">Данные события скрыты для вашей роли</span>{{end}}
+            </td>
+            <td><time datetime="{{.FactISO}}">{{.FactDisplay}}</time>{{if .DateOnly}} <span class="muted">(дата)</span>{{end}}</td>
+            <td><time datetime="{{.RecordedISO}}">{{.RecordedShow}}</time></td>
+            <td>{{.Author}}</td>
+            <td>{{.SourceLabel}} <code>{{.Source}}</code>{{if .SourceRef}} <span class="muted">{{.SourceRef}}</span>{{end}}</td>
+            <td>{{if .Reason}}{{.Reason}}{{else}}<span class="muted">—</span>{{end}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <p class="empty-state">Событий пока нет.</p>
+    {{end}}
+  </section>
+</article>
+{{end}}

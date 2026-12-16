@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Импорт событий контейнеров</title>
+<link rel="stylesheet" href="/static/styles.css">
+<script src="/static/htmx.min.js" defer></script>
+</head>
+<body>
+<main class="import-page">
+<h1>Импорт событий контейнеров</h1>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+{{if .Message}}<p class="ok" role="status">{{.Message}}</p>{{end}}
+<p class="hint">Фиксированный шаблон v1, первый лист книги. Колонки по порядку: {{range $i, $h := .Headers}}{{if $i}}, {{end}}<code>{{$h}}</code>{{end}}.</p>
+
+{{if eq .Stage "upload"}}
+<p class="hint">Файл XLSX до {{.MaxBytesMB}} МБ, не более {{.MaxRows}} строк. Допустимы события GATE_IN, GATE_OUT, TRIP_ASSIGNED, TRIP_RELEASED. Дата без времени хранится как календарная дата; время факта - Europe/Kaliningrad.</p>
+<noscript><p class="error" role="alert">Для загрузки файла включите JavaScript: форма использует htmx для передачи CSRF-заголовка. Отправка без него отклоняется.</p></noscript>
+<form method="post" action="/imports/events/preview" enctype="multipart/form-data"
+      hx-post="/imports/events/preview" hx-encoding="multipart/form-data"
+      hx-headers='{"X-CSRF-Token":"{{.CSRFToken}}"}' hx-target="main" hx-select="main" hx-swap="outerHTML">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<p>Источник (producer): <strong>{{.Producer}}</strong></p>
+<p><label for="file">Файл XLSX</label><br><input id="file" name="file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required></p>
+<button type="submit">Проверить файл</button>
+</form>
+{{end}}
+
+{{if eq .Stage "preview"}}
+<h2>Предпросмотр загрузки событий №{{.BatchID}}</h2>
+<p>Файл: <strong>{{.FileName}}</strong>. Источник: <strong>{{.Producer}}</strong>. SHA-256: <code>{{.FileSHA256}}</code></p>
+<form method="post" action="/imports/events/confirm">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<input type="hidden" name="batch_id" value="{{.BatchID}}">
+<div class="scroll">
+<table>
+<thead>
+<tr><th>Выбор</th><th>Строка</th><th>row_id</th><th>Контейнер</th><th>Событие</th><th>План/факт</th><th>Дата факта</th><th>Площадка</th><th>Гружёность</th><th>Рейс</th><th>Причина</th><th>Статус</th><th>Причина строки</th></tr>
+</thead>
+<tbody>
+{{range .Rows}}
+<tr data-status="{{.Status}}">
+<td><input type="checkbox" name="row_ids" value="{{.RowID}}"{{if .Selected}} checked{{end}} aria-label="Выбрать строку {{.RowNo}}"></td>
+<td>{{.RowNo}}</td>
+<td>{{.SourceRowID}}</td>
+<td>{{.ContainerNumberRaw}}{{if .ContainerNumberNormalized}} <span class="hint">({{.ContainerNumberNormalized}})</span>{{end}}</td>
+<td>{{.EventType}}</td>
+<td>{{.PlannedOrActual}}</td>
+<td>{{.FactDate}}</td>
+<td>{{.Facility}}</td>
+<td>{{.LoadStatus}}</td>
+<td>{{.TripNumber}}</td>
+<td>{{.Reason}}</td>
+<td>{{.StatusLabel}}</td>
+<td>{{.ParseReason}}</td>
+</tr>
+{{else}}
+<tr><td colspan="13">Строк для импорта нет.</td></tr>
+{{end}}
+</tbody>
+</table>
+</div>
+<button type="submit">Подтвердить выбранные строки</button>
+</form>
+{{end}}
+
+{{if eq .Stage "confirm"}}
+<h2>Результат подтверждения загрузки событий №{{.BatchID}}</h2>
+<div class="scroll">
+<table>
+<thead><tr><th>ID строки</th><th>Строка</th><th>Статус</th><th>Причина</th><th>Контейнер</th><th>Событие</th><th>Запись конфликта</th><th>Решение</th></tr></thead>
+<tbody>
+{{range .Outcomes}}
+<tr data-status="{{.Status}}">
+<td>{{.RowID}}</td>
+<td>{{.RowNo}}</td>
+<td>{{.StatusLabel}}</td>
+<td>{{.Reason}}</td>
+<td>{{if .ContainerID}}{{.ContainerID}}{{end}}</td>
+<td>{{if .EventID}}{{.EventID}}{{end}}</td>
+<td>{{if .ReviewID}}№{{.ReviewID}}{{end}}</td>
+<td>{{if .ReviewID}}{{.ReviewStatusLabel}}{{end}}</td>
+</tr>
+{{else}}
+<tr><td colspan="8">Строки не выбраны.</td></tr>
+{{end}}
+</tbody>
+</table>
+</div>
+{{range .Outcomes}}{{if .ReviewID}}
+<section class="review" data-review-status="{{.ReviewStatus}}"{{if .ReviewRejectOnly}} data-review-reject-only="true"{{end}}>
+<h3>Разбор конфликта №{{.ReviewID}} (строка {{.RowNo}})</h3>
+<p class="hint">{{.Reason}}</p>
+{{if eq .ReviewStatus "pending"}}
+{{if .ReviewRejectOnly}}
+<p class="hint" role="status">Конфликт external_id между контейнерами можно только отклонить; принятие недоступно.</p>
+{{else}}
+<form method="post" action="/reviews/{{.ReviewID}}/accept">
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+<p><label for="accept-reason-{{.ReviewID}}">Причина принятия</label><br><input id="accept-reason-{{.ReviewID}}" name="reason" type="text" required></p>
+<p><label for="accept-payload-{{.ReviewID}}">Новые значения осей (JSON-объект: target_event_id, location_mode, facility_id, last_facility_id, load_status, trip_status, trip_number)</label><br>
+<textarea id="accept-payload-{{.ReviewID}}" name="correction_payload" rows="5" cols="60" required placeholder='{"target_event_id":1,"location_mode":"at_facility","facility_id":1,"last_facility_id":1,"load_status":"full","trip_status":"none","trip_number":""}'></textarea></p>
+<button type="submit">Принять с исправлением</button>
+</form>
+{{end}}
+<form method="post" action="/reviews/{{.ReviewID}}/reject">
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+<p><label for="reject-reason-{{.ReviewID}}">Причина отклонения</label><br><input id="reject-reason-{{.ReviewID}}" name="reason" type="text" required></p>
+<button type="submit">Отклонить</button>
+</form>
+{{else}}
+<p class="hint" role="status">Решение по записи конфликта: <strong>{{.ReviewStatusLabel}}</strong> (<code>{{.ReviewStatus}}</code>).</p>
+{{end}}
+</section>
+{{end}}{{end}}
+<a href="/imports/events">Загрузить ещё файл событий</a>
+{{end}}
+
+{{if eq .Stage "review"}}
+<p><a href="/imports/events">Вернуться к импорту событий</a></p>
+{{end}}
+</main>
+</body>
+</html>
