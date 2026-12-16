@@ -32,9 +32,6 @@ var (
 	ErrContainerUnavailable = errors.New("leases: container is unavailable for lease")
 	// ErrReturnConflict возвращается при повторном возврате той же аренды с другими данными.
 	ErrReturnConflict = errors.New("leases: return replay data mismatch")
-	// ErrLateReturn возвращается, когда дата возврата конфликтует с более новыми
-	// событиями контейнера (вместо создания неразрешимого operational event_reviews).
-	ErrLateReturn = errors.New("leases: return date conflicts with newer container events")
 )
 
 // CommandCheck выполняет дополнительные проверки (например, прав и версии формы)
@@ -365,10 +362,6 @@ func (s *Store) ReturnWithOptions(ctx context.Context, leaseID int64, returnedOn
 			return fmt.Errorf("%w: unknown facility %d", ErrInvalid, facilityID)
 		}
 
-		if err := checkLateReturnConflict(ctx, tx, containerID, returnedDate, loc); err != nil {
-			return err
-		}
-
 		frozenTerms := domain.Terms{
 			DayRule:    lease.DayRule,
 			Timezone:   lease.Timezone,
@@ -496,9 +489,9 @@ func (s *Store) ListAccruals(ctx context.Context, filter AccrualFilter) ([]Accru
 	var args []any
 	argN := 1
 
-	if num := strings.TrimSpace(filter.ContainerNumber); num != "" {
-		conds = append(conds, fmt.Sprintf("c.container_number = $%d", argN))
-		args = append(args, domain.Normalize(num))
+	if num := domain.NormalizeForSearch(filter.ContainerNumber); num != "" {
+		conds = append(conds, fmt.Sprintf(`c.container_number LIKE $%d ESCAPE '\'`, argN))
+		args = append(args, "%"+escapeLikePattern(num)+"%")
 		argN++
 	}
 	if filter.LeaseID > 0 {
@@ -636,57 +629,10 @@ func checkLeaseIntervals(ctx context.Context, tx *containers.Tx, containerID int
 	return rows.Err()
 }
 
-// checkLateReturnConflict проверяет, не конфликтует ли date-only дата возврата
-// с более новыми событиями по осям location/load/tech. При конфликте возврат
-// отклоняется явной ошибкой ErrLateReturn без создания неразрешимого event_reviews.
-func checkLateReturnConflict(ctx context.Context, tx *containers.Tx, containerID int64, returnedDate time.Time, loc *time.Location) error {
-	var locEventID, loadEventID, techEventID *int64
-	err := tx.QueryRow(ctx, `
-SELECT location_event_id, load_event_id, tech_event_id
-FROM container_state
-WHERE container_id = $1`, containerID).Scan(&locEventID, &loadEventID, &techEventID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("load container_state axis events: %w", err)
-	}
+var likePatternEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
-	var ids []int64
-	for _, p := range []*int64{locEventID, loadEventID, techEventID} {
-		if p != nil && *p > 0 {
-			ids = append(ids, *p)
-		}
-	}
-	if len(ids) == 0 {
-		return nil
-	}
-
-	rows, err := tx.Query(ctx, `SELECT fact_date, date_only FROM container_events WHERE id = ANY($1)`, ids)
-	if err != nil {
-		return fmt.Errorf("query axis events for late return check: %w", err)
-	}
-	defer rows.Close()
-
-	retDayStart := calendarDateInLocation(returnedDate, loc)
-	for rows.Next() {
-		var factDate time.Time
-		var dateOnly bool
-		if err := rows.Scan(&factDate, &dateOnly); err != nil {
-			return fmt.Errorf("scan axis event: %w", err)
-		}
-		if dateOnly {
-			exDate := time.Date(factDate.UTC().Year(), factDate.UTC().Month(), factDate.UTC().Day(), 0, 0, 0, 0, time.UTC)
-			if returnedDate.Before(exDate) {
-				return fmt.Errorf("%w: return date %s precedes existing axis event %s", ErrLateReturn, returnedDate.Format("2006-01-02"), exDate.Format("2006-01-02"))
-			}
-			continue
-		}
-		if !factDate.In(loc).Before(retDayStart) {
-			return fmt.Errorf("%w: return date %s conflicts with datetime axis event %s", ErrLateReturn, returnedDate.Format("2006-01-02"), factDate.In(loc).Format(time.RFC3339))
-		}
-	}
-	return rows.Err()
+func escapeLikePattern(s string) string {
+	return likePatternEscaper.Replace(s)
 }
 
 func loadLeaseForUpdate(ctx context.Context, tx *containers.Tx, leaseID int64) (Lease, error) {
@@ -770,6 +716,11 @@ func loadTimezone(tz string) (*time.Location, error) {
 }
 
 func calendarDate(t time.Time, loc *time.Location) time.Time {
+	// Date-only значения (полночь UTC, например из time.Parse("2006-01-02", ...))
+	// трактуются как уже заданная календарная дата без сдвига через часовой пояс.
+	if t.Location() == time.UTC && t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0 && t.Nanosecond() == 0 {
+		return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	}
 	y, m, d := t.In(loc).Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 }

@@ -150,6 +150,30 @@ func TestContainerCardTemplateRendersLeaseFormsByRole(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("lease manager sees unavailability reason hints on card", func(t *testing.T) {
+		tripData := baseData
+		tripData.CanIssueLease = true
+		tripData.TripAxis = cardAxis{ValueCode: "active", ValueLabel: "Активна", Extra: "Перевозка TRIP-2048"}
+		var buf bytes.Buffer
+		if err := containerCardTemplate.ExecuteTemplate(&buf, "layout", tripData); err != nil {
+			t.Fatalf("render trip card: %v", err)
+		}
+		if !strings.Contains(buf.String(), "активное назначение на перевозку") {
+			t.Errorf("trip card missing lease unavailability hint")
+		}
+
+		dmgData := baseData
+		dmgData.CanIssueLease = true
+		dmgData.TechAxis = cardAxis{ValueCode: "damaged", ValueLabel: "Повреждён"}
+		buf.Reset()
+		if err := containerCardTemplate.ExecuteTemplate(&buf, "layout", dmgData); err != nil {
+			t.Fatalf("render damaged card: %v", err)
+		}
+		if !strings.Contains(buf.String(), "техническое состояние «Повреждён»") {
+			t.Errorf("damaged card missing lease unavailability hint")
+		}
+	})
 }
 
 func TestAccrualsTemplateRendersFilters(t *testing.T) {
@@ -164,10 +188,12 @@ func TestAccrualsTemplateRendersFilters(t *testing.T) {
 			ID:              1,
 			Number:          "A-0001",
 			Kind:            "ORIGINAL",
+			KindLabel:       "Исходное",
 			ContainerNumber: "CSQU3054383",
 			Lessee:          "ООО Демо",
 			DateFrom:        "2026-12-03",
 			DateToExclusive: "2026-12-10",
+			PeriodText:      "2026-12-03 — 2026-12-10 (до возврата)",
 			PaidDays:        5,
 			FreeDaysApplied: 2,
 			RateText:        "1200,00 ₽",
@@ -175,7 +201,9 @@ func TestAccrualsTemplateRendersFilters(t *testing.T) {
 			VatText:         "1320,00 ₽",
 			TotalText:       "7320,00 ₽",
 			DayRule:         "return_day_free",
+			DayRuleLabel:    "День возврата не оплачивается",
 			VatMode:         "vat_on_top",
+			VatModeLabel:    "НДС сверху",
 			TermsVersion:    "demo-return-day-free-v1",
 			IssueEventID:    11,
 			ReturnEventID:   12,
@@ -191,6 +219,10 @@ func TestAccrualsTemplateRendersFilters(t *testing.T) {
 		`value="CSQU3054383"`,
 		`name="kind"`,
 		`A-0001`,
+		`Исходное`,
+		`2026-12-03 — 2026-12-10 (до возврата)`,
+		`День возврата не оплачивается`,
+		`НДС сверху`,
 		`7320,00 ₽`,
 		`#event-11`,
 		`#event-12`,
@@ -580,6 +612,10 @@ func TestLeaseBrowserFlowRBACCSRFAndStaleVersion(t *testing.T) {
 		if !strings.Contains(accBody, want) {
 			t.Errorf("accruals page missing %q: %s", want, accBody)
 		}
+	}
+	partialAccResp, partialAccBody := getWithClient(t, leaseMgr, baseURL+"/accruals?container=csqu+3054")
+	if partialAccResp.StatusCode != http.StatusOK || !strings.Contains(partialAccBody, "CSQU3054383") {
+		t.Fatalf("partial accruals search status=%d missing CSQU3054383", partialAccResp.StatusCode)
 	}
 
 	// Role change in DB mid-session is rejected inside lease command.

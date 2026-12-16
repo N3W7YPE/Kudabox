@@ -2,6 +2,7 @@ package leases
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"kudabox/internal/containers"
 	"kudabox/internal/db"
 	"kudabox/internal/domain"
+	"kudabox/internal/imports"
 )
 
 func openTestPool(t *testing.T) (*pgxpool.Pool, int64, int64, int64) {
@@ -372,26 +374,46 @@ func TestLeaseReturnEventTypeAndListFilters(t *testing.T) {
 	}
 }
 
-func TestLeaseLateReturnRejectedWithoutStuckReview(t *testing.T) {
+func TestCalendarDatePreservesDateOnlyAcrossTimezones(t *testing.T) {
+	dateOnly := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	for _, tz := range []string{"Asia/Kamchatka", "America/New_York", "Europe/Kaliningrad"} {
+		loc, err := time.LoadLocation(tz)
+		if err != nil {
+			t.Fatalf("LoadLocation(%s): %v", tz, err)
+		}
+		got := calendarDate(dateOnly, loc)
+		if got.Format("2006-01-02") != "2026-12-10" {
+			t.Fatalf("calendarDate(dateOnly, %s) = %s, want 2026-12-10", tz, got.Format("2006-01-02"))
+		}
+	}
+}
+
+func TestLeaseLateAndSameDayReturnCreatesResolvablePendingReview(t *testing.T) {
 	pool, containerID, facilityID, authorID := openTestPool(t)
 	ctx := context.Background()
 
 	cStore := containers.NewStore(pool)
 	gw := containers.NewGateway(pool, cStore)
 	lStore := NewStore(pool, gw, cStore, DefaultTerms())
+	evImporter := imports.NewEventsImporter(pool)
 
-	dec3 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
-	dec10 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
-	dec12 := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	var dispatcherID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM users WHERE role = 'dispatcher' LIMIT 1`).Scan(&dispatcherID); err != nil {
+		t.Fatalf("select dispatcher: %v", err)
+	}
+
+	dec3 := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	dec10 := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	dec12 := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
 
 	leaseID, err := lStore.Issue(ctx, containerID, "LateReturn Lessee", dec3, 2, 120000, authorID)
 	if err != nil {
 		t.Fatalf("Issue() error: %v", err)
 	}
 
-	// Record a newer GATE_IN on Dec 12 while lease is active.
-	if err := gw.WithCommand(ctx, containerID, containers.Actor{ID: authorID, Role: "dispatcher"}, func(tx *containers.Tx, _ containers.Container) error {
-		_, _, err := cStore.AppendEvent(ctx, tx, containerID, authorID, "form", "gate-in-dec12", "gate-in-dec12", domain.Event{
+	// Record a newer date-only GATE_IN on Dec 12 while lease is active.
+	if err := gw.WithCommand(ctx, containerID, containers.Actor{ID: dispatcherID, Role: "dispatcher"}, func(tx *containers.Tx, _ containers.Container) error {
+		_, _, err := cStore.AppendEvent(ctx, tx, containerID, dispatcherID, "form", "gate-in-dec12", "gate-in-dec12", domain.Event{
 			Type:     domain.EventGateIn,
 			Planned:  domain.Actual,
 			FactDate: dec12,
@@ -403,10 +425,11 @@ func TestLeaseLateReturnRejectedWithoutStuckReview(t *testing.T) {
 		t.Fatalf("append newer GATE_IN: %v", err)
 	}
 
-	// Attempting to return on Dec 10 (earlier than Dec 12 axis event) must fail with ErrLateReturn,
-	// leaving lease active, creating 0 accruals and 0 stuck event_reviews.
-	if _, err := lStore.Return(ctx, leaseID, dec10, facilityID, "empty", authorID); !errors.Is(err, ErrLateReturn) {
-		t.Fatalf("Return(late) error = %v, want ErrLateReturn", err)
+	// 1. Late return on Dec 10 creates a pending event_reviews row without closing lease or creating accrual.
+	_, err = lStore.Return(ctx, leaseID, dec10, facilityID, "empty", authorID)
+	var conflict containers.ConflictError
+	if !errors.As(err, &conflict) || conflict.ReviewID <= 0 || conflict.ReviewStatus != "pending" {
+		t.Fatalf("Return(late) error = %v, want ConflictError{pending}", err)
 	}
 
 	var status string
@@ -416,14 +439,205 @@ func TestLeaseLateReturnRejectedWithoutStuckReview(t *testing.T) {
 	if status != "active" {
 		t.Fatalf("lease status = %q, want active", status)
 	}
-	var reviewCount, accrualCount int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM event_reviews`).Scan(&reviewCount); err != nil {
-		t.Fatalf("count event_reviews: %v", err)
-	}
+	var accrualCount int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM accruals`).Scan(&accrualCount); err != nil {
 		t.Fatalf("count accruals: %v", err)
 	}
-	if reviewCount != 0 || accrualCount != 0 {
-		t.Fatalf("reviewCount=%d accrualCount=%d, want 0/0", reviewCount, accrualCount)
+	if accrualCount != 0 {
+		t.Fatalf("accrualCount = %d, want 0", accrualCount)
+	}
+
+	// Dispatcher cannot accept raw financial LEASE_RETURNED fact, but CAN reject the pending review.
+	if err := evImporter.AcceptReview(ctx, conflict.ReviewID, dispatcherID, "dispatcher", "try accept", []byte(`{"target_event_id":1}`)); !errors.Is(err, imports.ErrForbidden) {
+		t.Fatalf("AcceptReview(LEASE_RETURNED) error = %v, want imports.ErrForbidden", err)
+	}
+	if err := evImporter.RejectReview(ctx, conflict.ReviewID, dispatcherID, "dispatcher", "doubtful return date rejected"); err != nil {
+		t.Fatalf("RejectReview(LEASE_RETURNED) unexpected error: %v", err)
+	}
+	var reviewStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM event_reviews WHERE id = $1`, conflict.ReviewID).Scan(&reviewStatus); err != nil {
+		t.Fatalf("query review status: %v", err)
+	}
+	if reviewStatus != "rejected" {
+		t.Fatalf("review status = %q, want rejected", reviewStatus)
+	}
+
+	// 2. Same-day date-only return on Dec 12 also goes to pending review (matches T5 conservative append).
+	_, err = lStore.ReturnWithOptions(ctx, leaseID, dec12, facilityID, "empty", authorID, CommandOptions{FormToken: "same-day-dec12"})
+	var sameDayConflict containers.ConflictError
+	if !errors.As(err, &sameDayConflict) || sameDayConflict.ReviewID <= 0 || sameDayConflict.ReviewStatus != "pending" {
+		t.Fatalf("Return(same-day date-only conflict) error = %v, want ConflictError{pending}", err)
+	}
+	if err := evImporter.RejectReview(ctx, sameDayConflict.ReviewID, dispatcherID, "dispatcher", "same-day ambiguous return rejected"); err != nil {
+		t.Fatalf("RejectReview(same-day LEASE_RETURNED) unexpected error: %v", err)
+	}
+}
+
+func TestLeaseReturnBeforeIssuePrecedesLateReturnCheck(t *testing.T) {
+	pool, containerID, facilityID, authorID := openTestPool(t)
+	ctx := context.Background()
+
+	cStore := containers.NewStore(pool)
+	gw := containers.NewGateway(pool, cStore)
+	lStore := NewStore(pool, gw, cStore, DefaultTerms())
+
+	invPayload, err := json.Marshal(domain.InventoryConfirmedPayload{
+		LocationMode:   "at_facility",
+		FacilityID:     &facilityID,
+		LastFacilityID: &facilityID,
+		LoadStatus:     "empty",
+		TripStatus:     "none",
+		TechCondition:  "ok",
+	})
+	if err != nil {
+		t.Fatalf("marshal inventory payload: %v", err)
+	}
+	invAt := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	if err := gw.WithCommand(ctx, containerID, containers.Actor{ID: authorID, Role: "dispatcher"}, func(tx *containers.Tx, _ containers.Container) error {
+		_, _, err := cStore.AppendEvent(ctx, tx, containerID, authorID, "inventory", "inv-dec1", "inv-dec1", domain.Event{
+			Type:     domain.EventInventoryConfirmed,
+			Planned:  domain.Actual,
+			FactDate: invAt,
+			Reason:   "Initial inventory before lease",
+			Payload:  invPayload,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("append initial inventory: %v", err)
+	}
+
+	dec3 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	leaseID, err := lStore.Issue(ctx, containerID, "PeriodCheck Lessee", dec3, 0, 120000, authorID)
+	if err != nil {
+		t.Fatalf("Issue() error: %v", err)
+	}
+
+	// Returning on 2026-12-01 (same day as datetime inventory event, but before issued_on=2026-12-03)
+	// must report ErrBadPeriod (400), not ErrLateReturn (409).
+	dec1 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	if _, err := lStore.Return(ctx, leaseID, dec1, facilityID, "empty", authorID); !errors.Is(err, domain.ErrBadPeriod) {
+		t.Fatalf("Return(before issue with same-day inventory) error = %v, want ErrBadPeriod", err)
+	}
+}
+
+func TestLeaseSameDayDateOnlyAndTimezoneLateReturnCreatesResolvablePendingReview(t *testing.T) {
+	pool, containerID, facilityID, authorID := openTestPool(t)
+	ctx := context.Background()
+
+	cStore := containers.NewStore(pool)
+	gw := containers.NewGateway(pool, cStore)
+	lStore := NewStore(pool, gw, cStore, DefaultTerms())
+	evImporter := imports.NewEventsImporter(pool)
+
+	var dispatcherID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM users WHERE role = 'dispatcher' LIMIT 1`).Scan(&dispatcherID); err != nil {
+		t.Fatalf("select dispatcher: %v", err)
+	}
+
+	dec3 := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	dec10 := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+
+	leaseID, err := lStore.Issue(ctx, containerID, "SameDay DateOnly Lessee", dec3, 0, 120000, authorID)
+	if err != nil {
+		t.Fatalf("Issue(1) error: %v", err)
+	}
+
+	// Same-day date-only GATE_IN on 2026-12-10 conflicts with date-only LEASE_RETURNED on 2026-12-10
+	// in containers.Store.AppendEvent; Return must create a pending review (resolvable via RejectReview).
+	if err := gw.WithCommand(ctx, containerID, containers.Actor{ID: dispatcherID, Role: "dispatcher"}, func(tx *containers.Tx, _ containers.Container) error {
+		_, _, err := cStore.AppendEvent(ctx, tx, containerID, dispatcherID, "form", "gate-in-dec10-dateonly", "gate-in-dec10-dateonly", domain.Event{
+			Type:     domain.EventGateIn,
+			Planned:  domain.Actual,
+			FactDate: time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
+			DateOnly: true,
+			Payload:  []byte(`{"facility_id":1,"load_status":"empty"}`),
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("append same-day date-only GATE_IN: %v", err)
+	}
+
+	_, err = lStore.Return(ctx, leaseID, dec10, facilityID, "empty", authorID)
+	var conflict1 containers.ConflictError
+	if !errors.As(err, &conflict1) || conflict1.ReviewID <= 0 || conflict1.ReviewStatus != "pending" {
+		t.Fatalf("Return(same-day date-only) error = %v, want ConflictError{pending}", err)
+	}
+	if err := evImporter.RejectReview(ctx, conflict1.ReviewID, dispatcherID, "dispatcher", "same-day ambiguous return rejected"); err != nil {
+		t.Fatalf("RejectReview(same-day) error: %v", err)
+	}
+
+	// Non-Kaliningrad lease timezone still uses T5 conservative append in Europe/Kaliningrad:
+	// 2026-12-09 22:30 UTC is 2026-12-10 00:30 +02:00.
+	var container2ID int64
+	if err := pool.QueryRow(ctx, `
+INSERT INTO containers (container_number, size_type_code, owner_code)
+VALUES ('CSQU3050080', '45G1', 'CSQU')
+RETURNING id`).Scan(&container2ID); err != nil {
+		t.Fatalf("insert second container: %v", err)
+	}
+	utcTerms := DefaultTerms()
+	utcTerms.Timezone = "UTC"
+	utcStore := NewStore(pool, gw, cStore, utcTerms)
+	lease2ID, err := utcStore.Issue(ctx, container2ID, "UTC Timezone Lessee", dec3, 0, 120000, authorID)
+	if err != nil {
+		t.Fatalf("Issue(2) error: %v", err)
+	}
+	if err := gw.WithCommand(ctx, container2ID, containers.Actor{ID: dispatcherID, Role: "dispatcher"}, func(tx *containers.Tx, _ containers.Container) error {
+		_, _, err := cStore.AppendEvent(ctx, tx, container2ID, dispatcherID, "form", "gate-in-dec09-2230utc", "gate-in-dec09-2230utc", domain.Event{
+			Type:     domain.EventGateIn,
+			Planned:  domain.Actual,
+			FactDate: time.Date(2026, 12, 9, 22, 30, 0, 0, time.UTC),
+			DateOnly: false,
+			Payload:  []byte(`{"facility_id":1,"load_status":"empty"}`),
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("append UTC boundary datetime GATE_IN: %v", err)
+	}
+
+	_, err = utcStore.Return(ctx, lease2ID, dec10, facilityID, "empty", authorID)
+	var conflict2 containers.ConflictError
+	if !errors.As(err, &conflict2) || conflict2.ReviewID <= 0 || conflict2.ReviewStatus != "pending" {
+		t.Fatalf("Return(UTC lease on Kaliningrad boundary) error = %v, want ConflictError{pending}", err)
+	}
+	if err := evImporter.RejectReview(ctx, conflict2.ReviewID, dispatcherID, "dispatcher", "boundary ambiguous return rejected"); err != nil {
+		t.Fatalf("RejectReview(UTC boundary) error: %v", err)
+	}
+}
+
+func TestLeaseVATIncludedAccrualAndPartialContainerSearch(t *testing.T) {
+	pool, containerID, facilityID, authorID := openTestPool(t)
+	ctx := context.Background()
+
+	cStore := containers.NewStore(pool)
+	gw := containers.NewGateway(pool, cStore)
+	terms := DefaultTerms()
+	terms.TaxMode = domain.TaxModeVATIncluded
+	terms.Version = "demo-vat-included-v1"
+	lStore := NewStore(pool, gw, cStore, terms)
+
+	dec3 := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	dec10 := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
+
+	leaseID, err := lStore.Issue(ctx, containerID, "VAT Included Lessee", dec3, 2, 120000, authorID)
+	if err != nil {
+		t.Fatalf("Issue() error: %v", err)
+	}
+	res, err := lStore.Return(ctx, leaseID, dec10, facilityID, "empty", authorID)
+	if err != nil {
+		t.Fatalf("Return() error: %v", err)
+	}
+
+	acc, err := lStore.GetAccrual(ctx, res.AccrualID)
+	if err != nil {
+		t.Fatalf("GetAccrual() error: %v", err)
+	}
+	if acc.BaseMinor != 491803 || acc.VatMinor != 108197 || acc.TotalMinor != 600000 {
+		t.Fatalf("vat_included accrual = %d/%d/%d, want 491803/108197/600000", acc.BaseMinor, acc.VatMinor, acc.TotalMinor)
+	}
+
+	partial, err := lStore.ListAccruals(ctx, AccrualFilter{ContainerNumber: "csqu 3054"})
+	if err != nil || len(partial) != 1 || partial[0].ID != res.AccrualID {
+		t.Fatalf("ListAccruals(partial) = (%+v, %v), want 1 matching accrual", partial, err)
 	}
 }

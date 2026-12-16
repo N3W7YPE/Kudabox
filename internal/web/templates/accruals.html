@@ -20,8 +20,8 @@
     <label for="accrual_kind">Тип начисления</label>
     <select id="accrual_kind" name="kind">
       <option value="">Все типы</option>
-      <option value="ORIGINAL"{{if eq .FilterKind "ORIGINAL"}} selected{{end}}>ORIGINAL</option>
-      <option value="ADJUSTMENT"{{if eq .FilterKind "ADJUSTMENT"}} selected{{end}}>ADJUSTMENT</option>
+      <option value="ORIGINAL"{{if eq .FilterKind "ORIGINAL"}} selected{{end}}>Исходное</option>
+      <option value="ADJUSTMENT"{{if eq .FilterKind "ADJUSTMENT"}} selected{{end}}>Корректировка</option>
     </select>
   </div>
   <div class="filter-actions">
@@ -55,17 +55,17 @@
     <tbody>
       {{range .Accruals}}
       <tr>
-        <td>{{.Number}} <small>({{.Kind}})</small></td>
+        <td>{{.Number}} <small>({{.KindLabel}})</small></td>
         <td><a href="/containers/{{.ContainerNumber}}">{{.ContainerNumber}}</a></td>
         <td>{{.Lessee}}</td>
-        <td>{{.DateFrom}} — {{.DateToExclusive}}</td>
+        <td>{{.PeriodText}}</td>
         <td>{{.PaidDays}} / {{.FreeDaysApplied}}</td>
         <td>{{.RateText}}</td>
         <td>{{.BaseText}}</td>
         <td>{{.VatText}}</td>
         <td><strong>{{.TotalText}}</strong></td>
         <td>{{if .IssueEventID}}<a href="/containers/{{.ContainerNumber}}#event-{{.IssueEventID}}">Выдача №{{.IssueEventID}}</a>{{end}}{{if and .IssueEventID .ReturnEventID}} · {{end}}{{if .ReturnEventID}}<a href="/containers/{{.ContainerNumber}}#event-{{.ReturnEventID}}">Возврат №{{.ReturnEventID}}</a>{{end}}</td>
-        <td>{{.DayRule}}, {{.VatMode}} ({{.TermsVersion}})</td>
+        <td>{{.DayRuleLabel}}, {{.VatModeLabel}} ({{.TermsVersion}})</td>
       </tr>
       {{end}}
     </tbody>

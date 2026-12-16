@@ -358,6 +358,10 @@
     {{with index .FormErrors "lease-issue"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
     {{if .ActiveLease}}
     <p class="hint">Контейнер уже в активной аренде (выдача от {{.ActiveLease.IssuedOn}}). Повторная выдача до возврата будет отклонена.</p>
+    {{else if eq .TripAxis.ValueCode "active"}}
+    <p class="hint">Выдача в аренду недоступна: у контейнера активное назначение на перевозку{{if .TripAxis.Extra}} ({{.TripAxis.Extra}}){{end}}.</p>
+    {{else if or (eq .TechAxis.ValueCode "damaged") (eq .TechAxis.ValueCode "in_repair") (eq .TechAxis.ValueCode "awaiting_survey")}}
+    <p class="hint">Выдача в аренду недоступна: техническое состояние «{{.TechAxis.ValueLabel}}».</p>
     {{end}}
     <form method="post" action="/containers/{{.Number}}/lease/issue" class="event-form">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">

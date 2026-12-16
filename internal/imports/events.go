@@ -1167,7 +1167,11 @@ func operationalReviewCandidateType(eventType string) bool {
 	}
 }
 
-func lockOperationalReview(ctx context.Context, tx *containers.Tx, reviewID, containerID int64) (status string, existingEventID int64, err error) {
+func rejectableReviewCandidateType(eventType string) bool {
+	return operationalReviewCandidateType(eventType) || domain.EventType(eventType) == domain.EventLeaseReturned
+}
+
+func lockOperationalReview(ctx context.Context, tx *containers.Tx, reviewID, containerID int64, accept bool) (status string, existingEventID int64, err error) {
 	var candidateType string
 	err = tx.QueryRow(ctx, `
 SELECT COALESCE(candidate_payload->>'event_type', ''), status,
@@ -1181,8 +1185,12 @@ FROM event_reviews WHERE id = $1 AND container_id = $2 FOR UPDATE`, reviewID, co
 	if err != nil {
 		return "", 0, fmt.Errorf("load review %d candidate: %w", reviewID, err)
 	}
-	if !operationalReviewCandidateType(candidateType) {
-		return "", 0, fmt.Errorf("%w: review %d candidate event_type %q is not an operational event", ErrForbidden, reviewID, candidateType)
+	if accept {
+		if !operationalReviewCandidateType(candidateType) {
+			return "", 0, fmt.Errorf("%w: review %d candidate event_type %q is not an operational event", ErrForbidden, reviewID, candidateType)
+		}
+	} else if !rejectableReviewCandidateType(candidateType) {
+		return "", 0, fmt.Errorf("%w: review %d candidate event_type %q cannot be rejected operationally", ErrForbidden, reviewID, candidateType)
 	}
 	return status, existingEventID, nil
 }
@@ -1312,14 +1320,18 @@ func (im *EventsImporter) decideReview(ctx context.Context, reviewID, reviewerID
 	if err != nil {
 		return fmt.Errorf("load review %d: %w", reviewID, err)
 	}
-	if !operationalReviewCandidateType(candidateType) {
-		return fmt.Errorf("%w: review %d candidate event_type %q is not an operational event", ErrForbidden, reviewID, candidateType)
+	if accept {
+		if !operationalReviewCandidateType(candidateType) {
+			return fmt.Errorf("%w: review %d candidate event_type %q is not an operational event", ErrForbidden, reviewID, candidateType)
+		}
+	} else if !rejectableReviewCandidateType(candidateType) {
+		return fmt.Errorf("%w: review %d candidate event_type %q cannot be rejected operationally", ErrForbidden, reviewID, candidateType)
 	}
 	err = im.gateway.WithCommand(ctx, containerID, containers.Actor{ID: reviewerID, Role: "dispatcher"}, func(tx *containers.Tx, locked containers.Container) error {
 		if err := requireActiveDispatcher(ctx, tx, reviewerID); err != nil {
 			return err
 		}
-		status, existingEventID, err := lockOperationalReview(ctx, tx, reviewID, containerID)
+		status, existingEventID, err := lockOperationalReview(ctx, tx, reviewID, containerID, accept)
 		if err != nil {
 			return err
 		}

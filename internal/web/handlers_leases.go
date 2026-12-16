@@ -61,10 +61,12 @@ type accrualRowView struct {
 	ID              int64
 	Number          string
 	Kind            string
+	KindLabel       string
 	ContainerNumber string
 	Lessee          string
 	DateFrom        string
 	DateToExclusive string
+	PeriodText      string
 	PaidDays        int
 	FreeDaysApplied int
 	RateText        string
@@ -72,7 +74,9 @@ type accrualRowView struct {
 	VatText         string
 	TotalText       string
 	DayRule         string
+	DayRuleLabel    string
 	VatMode         string
+	VatModeLabel    string
 	TermsVersion    string
 	IssueEventID    int64
 	ReturnEventID   int64
@@ -334,10 +338,12 @@ func (h *leaseHandlers) handleListAccruals(w http.ResponseWriter, r *http.Reques
 			ID:              a.ID,
 			Number:          a.Number,
 			Kind:            a.Kind,
+			KindLabel:       accrualKindLabel(a.Kind),
 			ContainerNumber: a.ContainerNumber,
 			Lessee:          a.Lessee,
 			DateFrom:        a.DateFrom.Format("2006-01-02"),
 			DateToExclusive: a.DateToExclusive.Format("2006-01-02"),
+			PeriodText:      formatAccrualPeriod(a.DateFrom, a.DateToExclusive, a.PeriodDays, a.DayRule),
 			PaidDays:        a.PaidDays,
 			FreeDaysApplied: a.FreeDaysApplied,
 			RateText:        formatMinorRUB(a.RateMinor),
@@ -345,7 +351,9 @@ func (h *leaseHandlers) handleListAccruals(w http.ResponseWriter, r *http.Reques
 			VatText:         formatMinorRUB(a.VatMinor),
 			TotalText:       formatMinorRUB(a.TotalMinor),
 			DayRule:         string(a.DayRule),
+			DayRuleLabel:    dayRuleLabel(a.DayRule),
 			VatMode:         string(a.VatMode),
+			VatModeLabel:    vatModeLabel(a.VatMode),
 			TermsVersion:    a.TermsVersion,
 			IssueEventID:    issueID,
 			ReturnEventID:   returnID,
@@ -393,8 +401,6 @@ func (h *leaseHandlers) respondLeaseCommandError(w http.ResponseWriter, r *http.
 		h.renderLeaseFormError(w, r, number, role, forms, formKey, http.StatusConflict, "Контейнер недоступен для выдачи в аренду (активное назначение, ремонт или ожидание осмотра)")
 	case errors.Is(err, leases.ErrReturnConflict):
 		h.renderLeaseFormError(w, r, number, role, forms, formKey, http.StatusConflict, "Аренда уже закрыта с другими параметрами возврата")
-	case errors.Is(err, leases.ErrLateReturn):
-		h.renderLeaseFormError(w, r, number, role, forms, formKey, http.StatusConflict, "Дата возврата конфликтует с более новыми событиями контейнера; проверьте историю")
 	case errors.Is(err, containers.ErrConflict):
 		h.renderLeaseFormError(w, r, number, role, forms, formKey, http.StatusConflict, "Событие отправлено на сверку и не изменило состояние аренды")
 	case errors.Is(err, containers.ErrDuplicate):
@@ -413,7 +419,55 @@ func parseISODate(raw string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, err
 	}
-	return time.Date(d.Year(), d.Month(), d.Day(), 12, 0, 0, 0, time.UTC), nil
+	return time.Date(d.Year(), d.Month(), d.Day(), 0, 0, 0, 0, time.UTC), nil
+}
+
+func accrualKindLabel(kind string) string {
+	switch kind {
+	case "ORIGINAL":
+		return "Исходное"
+	case "ADJUSTMENT":
+		return "Корректировка"
+	default:
+		return kind
+	}
+}
+
+func dayRuleLabel(rule domain.DayRule) string {
+	switch rule {
+	case domain.DayRuleReturnDayFree:
+		return "День возврата не оплачивается"
+	case domain.DayRuleBothEdgeDays:
+		return "Оба граничных дня"
+	default:
+		return string(rule)
+	}
+}
+
+func vatModeLabel(mode domain.TaxMode) string {
+	switch mode {
+	case domain.TaxModeVATOnTop:
+		return "НДС сверху"
+	case domain.TaxModeVATIncluded:
+		return "НДС включён"
+	default:
+		return string(mode)
+	}
+}
+
+func formatAccrualPeriod(dateFrom, dateToExclusive time.Time, periodDays int, rule domain.DayRule) string {
+	from := dateFrom.Format("2006-01-02")
+	if periodDays == 0 {
+		return fmt.Sprintf("%s (0 дн.)", from)
+	}
+	if rule == domain.DayRuleBothEdgeDays {
+		lastInc := dateToExclusive.AddDate(0, 0, -1).Format("2006-01-02")
+		if lastInc == from {
+			return fmt.Sprintf("%s (1 дн., вкл.)", from)
+		}
+		return fmt.Sprintf("%s — %s (вкл.)", from, lastInc)
+	}
+	return fmt.Sprintf("%s — %s (до возврата)", from, dateToExclusive.Format("2006-01-02"))
 }
 
 func formatMinorRUB(minor int64) string {
