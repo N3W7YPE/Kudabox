@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"kudabox/internal/config"
+	"kudabox/internal/containers"
 	"kudabox/internal/db"
 	"kudabox/internal/web"
 )
@@ -29,12 +30,15 @@ func main() {
 }
 
 func webDeps(cfg config.Config, pool *pgxpool.Pool) web.Deps {
+	store := containers.NewStore(pool)
 	return web.Deps{
 		ListenAddr: cfg.ListenAddr,
 		CheckReady: func(checkCtx context.Context) error {
 			return db.Ready(checkCtx, pool)
 		},
 		DB:       pool,
+		Store:    store,
+		Gateway:  containers.NewGateway(pool, store),
 		PhotoDir: cfg.PhotoDir,
 	}
 }
