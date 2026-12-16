@@ -8,6 +8,22 @@ import (
 	"testing"
 )
 
+func TestServerTimeoutsConfigured(t *testing.T) {
+	srv := New(Deps{})
+	if srv.ReadTimeout <= 0 {
+		t.Errorf("ReadTimeout = %v, want > 0", srv.ReadTimeout)
+	}
+	if srv.ReadHeaderTimeout <= 0 {
+		t.Errorf("ReadHeaderTimeout = %v, want > 0", srv.ReadHeaderTimeout)
+	}
+	if srv.WriteTimeout <= 0 {
+		t.Errorf("WriteTimeout = %v, want > 0", srv.WriteTimeout)
+	}
+	if srv.IdleTimeout <= 0 {
+		t.Errorf("IdleTimeout = %v, want > 0", srv.IdleTimeout)
+	}
+}
+
 func TestHealthzAlwaysOK(t *testing.T) {
 	srv := New(Deps{})
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
