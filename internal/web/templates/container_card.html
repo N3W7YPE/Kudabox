@@ -10,9 +10,14 @@
       {{if .SizeTypeCode}}<p class="muted">Тип: {{.SizeTypeCode}}</p>{{end}}
       <p class="muted">Роль: {{.RoleLabel}}</p>
     </div>
-    <p class="availability-badge" data-availability-reason="{{.AvailabilityReason}}">
-      Доступность: {{.AvailabilityLabel}}{{if .AvailabilityReason}} <code>{{.AvailabilityReason}}</code>{{end}}
-    </p>
+    <div class="card-header-side">
+      <p class="availability-badge" data-availability-reason="{{.AvailabilityReason}}">
+        Доступность: {{.AvailabilityLabel}}{{if .AvailabilityReason}} <code>{{.AvailabilityReason}}</code>{{end}}
+      </p>
+      {{if .CanStartSurvey}}
+      <p class="card-action"><a class="button-link primary" data-action="survey" href="/containers/{{.Number}}/survey">Оформить осмотр</a></p>
+      {{end}}
+    </div>
   </header>
 
   {{if .PendingReviews}}

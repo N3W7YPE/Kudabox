@@ -1,0 +1,90 @@
+{{define "content"}}
+<article class="survey-page" data-survey-container="{{.Number}}">
+  <header class="page-header">
+    <div>
+      <p class="breadcrumb"><a href="/containers/{{.Number}}">← К карточке {{.Number}}</a></p>
+      <h1>Оформить осмотр</h1>
+      <p class="muted">Контейнер: <strong>{{.Number}}</strong></p>
+      <p class="muted">Роль: {{.RoleLabel}}</p>
+    </div>
+  </header>
+
+  <section class="event-form-section survey-summary" aria-labelledby="survey-return-heading">
+    <h2 id="survey-return-heading">Подтверждённый возврат</h2>
+    {{if .ReturnEventID}}
+    <p>Возврат из аренды №<strong>{{.ReturnEventID}}</strong>{{if .ReturnEventDisplay}} · <time>{{.ReturnEventDisplay}}</time>{{end}}</p>
+    {{else}}
+    <p class="form-error">Подтверждённый возврат не найден.</p>
+    {{end}}
+    <p class="hint">Можно приложить одно фото в формате JPEG или PNG размером до {{.PhotoMaxMB}} МБ. На телефоне можно выбрать фото из галереи или сделать снимок камерой.</p>
+    {{if .Error}}<p class="form-error" role="alert">{{.Error}}</p>{{end}}
+  </section>
+
+  <section class="event-form-section" aria-labelledby="survey-form-heading">
+    <h2 id="survey-form-heading">Данные осмотра</h2>
+    <form
+      method="post"
+      action="/containers/{{.Number}}/survey"
+      enctype="multipart/form-data"
+      class="event-form survey-form"
+      data-survey-form
+      hx-post="/containers/{{.Number}}/survey"
+      hx-encoding="multipart/form-data"
+      hx-headers='{"X-CSRF-Token":"{{.CSRFToken}}"}'
+      hx-target="body"
+      hx-swap="innerHTML"
+      hx-disabled-elt="find button[type='submit']"
+    >
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="operation_version" value="{{.OperationVersion}}">
+      <input type="hidden" name="form_token" value="{{.FormToken}}">
+      <input type="hidden" name="return_event_id" value="{{.ReturnEventID}}">
+
+      <div class="field">
+        <label for="survey_verdict">Вердикт осмотра</label>
+        <select id="survey_verdict" name="verdict" required>
+          <option value="">— выберите —</option>
+          <option value="wear"{{if eq .Form.Verdict "wear"}} selected{{end}}>Нормальный износ (исправен)</option>
+          <option value="damage"{{if eq .Form.Verdict "damage"}} selected{{end}}>Повреждение</option>
+          <option value="bad_repair"{{if eq .Form.Verdict "bad_repair"}} selected{{end}}>Некачественный ремонт</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="survey_damage_type">Тип повреждения (SCF/IICL, если есть)</label>
+        <input id="survey_damage_type" name="damage_type" type="text" value="{{.Form.DamageType}}" maxlength="256" autocomplete="off">
+      </div>
+
+      <div class="field">
+        <label for="survey_cedex_code">Код CEDEX (если есть)</label>
+        <input id="survey_cedex_code" name="cedex_code" type="text" value="{{.Form.CedexCode}}" maxlength="256" autocomplete="off">
+      </div>
+
+      <div class="field field-wide">
+        <label for="survey_description">Описание</label>
+        <textarea id="survey_description" name="description" rows="4" maxlength="4000" placeholder="Что обнаружено при осмотре">{{.Form.Description}}</textarea>
+      </div>
+
+      <div class="field field-wide photo-field">
+        <label for="survey_photo">Фото осмотра (JPEG или PNG, до {{.PhotoMaxMB}} МБ)</label>
+        <input id="survey_photo" name="photo" type="file" accept="image/jpeg,image/png" required aria-describedby="survey_photo_help survey_photo_status">
+        <p id="survey_photo_help" class="hint">Основной способ — выбрать файл из галереи. Камера ниже — дополнительная возможность на телефоне.</p>
+
+        <label for="survey_photo_camera">Снять камерой (необязательно)</label>
+        <input id="survey_photo_camera" type="file" accept="image/jpeg,image/png" capture="environment" aria-label="Снять фото камерой">
+
+        <div id="survey_photo_preview_wrap" class="photo-preview" hidden>
+          <img id="survey_photo_preview" alt="Предпросмотр выбранного фото">
+          <button type="button" id="survey_photo_retake" class="secondary">Выбрать другое фото</button>
+        </div>
+        <p id="survey_photo_status" class="hint" role="status" aria-live="polite"></p>
+      </div>
+
+      <div class="survey-actions field-wide">
+        <button type="submit" class="primary">Сохранить осмотр</button>
+      </div>
+    </form>
+    <p class="hint">Если связь оборвалась после отправки, повторите отправку этой же формы: осмотр не создастся дважды. Проверка фото выполняется на сервере.</p>
+  </section>
+</article>
+{{end}}

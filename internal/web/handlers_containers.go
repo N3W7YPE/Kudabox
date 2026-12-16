@@ -25,7 +25,7 @@ import (
 //go:embed templates/layout.html templates/containers.html templates/container_card.html
 var containerTemplateFiles embed.FS
 
-//go:embed static/htmx.min.js static/styles.css
+//go:embed static/htmx.min.js static/styles.css static/survey.js
 var staticFiles embed.FS
 
 var (
@@ -385,6 +385,7 @@ type containerCardPage struct {
 	CanCorrectFinancial   bool
 	CanIssueLease         bool
 	CanReturnLease        bool
+	CanStartSurvey        bool
 	CanReadAccrual        bool
 	CanReviewConflict     bool
 	ActiveLease           *activeLeaseView
@@ -876,6 +877,16 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 	if err != nil {
 		return containerCardPage{}, false, err
 	}
+	surveyReturnConfirmed := false
+	if techCondition == "awaiting_survey" && techEventID != nil {
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM container_events
+				WHERE id = $1 AND container_id = $2 AND event_type = 'LEASE_RETURNED'
+			)`, *techEventID, containerID).Scan(&surveyReturnConfirmed); err != nil {
+			return containerCardPage{}, false, fmt.Errorf("check survey return event: %w", err)
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return containerCardPage{}, false, fmt.Errorf("commit card snapshot: %w", err)
 	}
@@ -992,6 +1003,7 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 		CanCorrectFinancial:   Can(role, ActionCorrectFinancial),
 		CanIssueLease:         Can(role, ActionIssueLease),
 		CanReturnLease:        Can(role, ActionReturnLease),
+		CanStartSurvey:        Can(role, ActionCompleteSurvey) && Can(role, ActionUploadPhoto) && surveyReturnConfirmed,
 		CanReadAccrual:        Can(role, ActionReadAccrual) && FieldVisible(role, FieldMoney),
 		CanReviewConflict:     Can(role, ActionReviewOperationalConflict),
 		ActiveLease:           activeLease,
