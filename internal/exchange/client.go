@@ -57,10 +57,18 @@ var (
 	ErrPayloadMismatch = errors.New("idempotency key payload mismatch")
 	// ErrNeedsReconciliation означает неоднозначность обмена и требует ручной сверки без авто-повтора.
 	ErrNeedsReconciliation = errors.New("exchange needs reconciliation")
-	// ErrNotFound означает, что документ не найден при сверке.
-	ErrNotFound = errors.New("invoice not found")
+	// ErrNotFound означает отсутствие локального начисления или записи обмена.
+	ErrNotFound = errors.New("exchange record or accrual not found")
+	// ErrRemoteNotFound означает, что документ не найден в 1С при сверке (missing).
+	ErrRemoteNotFound = errors.New("remote invoice not found in 1c")
+	// ErrZeroAccrual возвращается при попытке передать в 1С нулевое начисление (total_minor == 0).
+	ErrZeroAccrual = errors.New("zero total accrual cannot be sent to 1c")
 	// ErrBusinessRejected означает бизнес-отказ со стороны 1С.
 	ErrBusinessRejected = errors.New("invoice business rejected")
+	// ErrInProgress означает, что отправка по данному начислению уже выполняется.
+	ErrInProgress = errors.New("exchange request already in progress")
+	// ErrAlreadySent означает, что начисление уже принято транспортом или имеет известный документ.
+	ErrAlreadySent = errors.New("exchange already accepted or completed")
 )
 
 // Config содержит настройки режима обмена с 1С.
@@ -159,6 +167,7 @@ type Record struct {
 	FirstObservedAt            *time.Time
 	CurrentInvoiceNumber       string
 	CurrentRefKey              string
+	OperationVersion           int64
 	History                    []HistoryEntry
 }
 
@@ -223,8 +232,8 @@ func ApplyObservation(rec Record, obs Observation) Record {
 	}
 
 	if obs.DocumentState != "" && obs.DocumentState != out.DocumentState {
-		// Stale unknown/pending response must not overwrite known terminal document status.
-		if !isTerminalDocument(out.DocumentState) || isTerminalDocument(obs.DocumentState) {
+		// Stale unknown/pending response must not overwrite missing or terminal document status.
+		if documentRank(obs.DocumentState) >= documentRank(out.DocumentState) {
 			if out.DocumentState != "" {
 				out.History = append(out.History, HistoryEntry{
 					ObservedAt: now,
@@ -279,8 +288,19 @@ func ApplyObservation(rec Record, obs Observation) Record {
 	return out
 }
 
-func isTerminalDocument(s DocumentState) bool {
-	return s == DocumentIssued || s == DocumentRejected
+func documentRank(s DocumentState) int {
+	switch s {
+	case "", DocumentUnknown:
+		return 0
+	case DocumentPending:
+		return 1
+	case DocumentMissing:
+		return 2
+	case DocumentIssued, DocumentRejected:
+		return 3
+	default:
+		return 0
+	}
 }
 
 // MockClient взаимодействует с локальной постоянной заглушкой 1С по HTTP.
@@ -366,7 +386,9 @@ func (c *MockClient) Send(ctx context.Context, idemKey, corrID string, payload A
 
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusAccepted:
-		if obs.TransportState == "" {
+		if obs.DocumentState == DocumentIssued || obs.DocumentState == DocumentRejected {
+			obs.TransportState = TransportDocumentKnown
+		} else if obs.TransportState == "" {
 			obs.TransportState = TransportAcceptedByTransport
 		}
 		return obs, nil
@@ -406,11 +428,12 @@ func (c *MockClient) RefreshStatus(ctx context.Context, externalID string) (Obse
 
 	if resp.StatusCode == http.StatusNotFound {
 		return Observation{
-			ObservedAt:    time.Now().UTC(),
-			Source:        "mock1c",
-			DocumentState: DocumentMissing,
-			MachineCode:   "not_found",
-		}, ErrNotFound
+			ObservedAt:     time.Now().UTC(),
+			Source:         "mock1c",
+			TransportState: TransportNeedsReconciliation,
+			DocumentState:  DocumentMissing,
+			MachineCode:    "not_found",
+		}, ErrRemoteNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
 		return Observation{

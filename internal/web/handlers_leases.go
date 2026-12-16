@@ -76,6 +76,9 @@ type accrualRowView struct {
 	BaseText             string
 	VatText              string
 	TotalText            string
+	TotalMinor           int64
+	CanSendExchange      bool
+	OperationVersion     int64
 	DayRule              string
 	DayRuleLabel         string
 	VatMode              string
@@ -98,6 +101,7 @@ type accrualsPageData struct {
 	IntegrationMode string
 	CanExchange     bool
 	CSRFToken       string
+	FormToken       string
 	FilterContainer string
 	FilterKind      string
 	HasFilters      bool
@@ -316,7 +320,10 @@ func (h *leaseHandlers) handleListAccruals(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "сервис начислений недоступен", http.StatusServiceUnavailable)
 		return
 	}
+	h.renderAccrualsPage(w, r, role, http.StatusOK, "")
+}
 
+func (h *leaseHandlers) renderAccrualsPage(w http.ResponseWriter, r *http.Request, role string, status int, errorMsg string) {
 	rawContainer := strings.TrimSpace(r.URL.Query().Get("container"))
 	rawKind := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("kind")))
 	if rawKind != "" && rawKind != "ORIGINAL" && rawKind != "ADJUSTMENT" {
@@ -350,6 +357,11 @@ func (h *leaseHandlers) handleListAccruals(w http.ResponseWriter, r *http.Reques
 	}
 
 	csrfToken, _ := CSRFToken(r)
+	formToken, err := randomToken()
+	if err != nil {
+		http.Error(w, "ошибка генерации токена формы", http.StatusInternalServerError)
+		return
+	}
 	canExchange := Can(role, ActionSendExchange)
 	modeLabel := ""
 	if h.exchange != nil {
@@ -381,6 +393,8 @@ func (h *leaseHandlers) handleListAccruals(w http.ResponseWriter, r *http.Reques
 			BaseText:        formatMinorRUB(a.BaseMinor),
 			VatText:         formatMinorRUB(a.VatMinor),
 			TotalText:       formatMinorRUB(a.TotalMinor),
+			TotalMinor:      a.TotalMinor,
+			CanSendExchange: a.TotalMinor != 0,
 			DayRule:         string(a.DayRule),
 			DayRuleLabel:    dayRuleLabel(a.DayRule),
 			VatMode:         string(a.VatMode),
@@ -397,6 +411,7 @@ func (h *leaseHandlers) handleListAccruals(w http.ResponseWriter, r *http.Reques
 			row.DocumentStatusLabel = documentStatusRussian(ex.DocumentState)
 			row.FirstInvoiceNumber = ex.FirstObservedInvoiceNumber
 			row.CurrentInvoiceNumber = ex.CurrentInvoiceNumber
+			row.OperationVersion = ex.OperationVersion
 		}
 		rows = append(rows, row)
 	}
@@ -408,17 +423,19 @@ func (h *leaseHandlers) handleListAccruals(w http.ResponseWriter, r *http.Reques
 		IntegrationMode: modeLabel,
 		CanExchange:     canExchange,
 		CSRFToken:       csrfToken,
+		FormToken:       formToken,
 		FilterContainer: rawContainer,
 		FilterKind:      rawKind,
 		HasFilters:      rawContainer != "" || rawKind != "" || filter.LeaseID > 0,
 		Accruals:        rows,
+		Error:           errorMsg,
 	}); err != nil {
 		http.Error(w, "ошибка шаблона начислений", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 	_, _ = buf.WriteTo(w)
 }
 

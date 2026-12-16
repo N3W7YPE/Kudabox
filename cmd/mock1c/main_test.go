@@ -192,3 +192,50 @@ func TestMock1CLostResponseAndNumberChangeHistory(t *testing.T) {
 		t.Fatalf("unexpected history: %+v", mutated.History)
 	}
 }
+
+func TestMock1CInFlightReplayAndNotFoundMissing(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	srv := httptest.NewServer(NewHandler(store))
+	defer srv.Close()
+
+	// Missing invoice -> 404 not_found + documentStatus=missing.
+	getMissing, err := http.Get(srv.URL + "/invoices/by-accrual/does-not-exist")
+	if err != nil {
+		t.Fatalf("GET missing: %v", err)
+	}
+	var missBody errorResponse
+	if err := json.NewDecoder(getMissing.Body).Decode(&missBody); err != nil {
+		t.Fatalf("decode missing body: %v", err)
+	}
+	_ = getMissing.Body.Close()
+	if getMissing.StatusCode != http.StatusNotFound || missBody.Code != "not_found" || missBody.DocumentStatus != "missing" {
+		t.Fatalf("missing response = HTTP %d %+v, want 404 not_found/missing", getMissing.StatusCode, missBody)
+	}
+
+	// In-flight request -> 202 request_in_progress, and replay returns 202 request_in_progress.
+	req := sampleAccrualRequest("accrual-inflight-1")
+	resp1 := postAccrual(t, srv.URL, req, "accrual-inflight-1", "corr-if-1", map[string]string{
+		"X-Mock-In-Flight": "true",
+	})
+	var body1 AccrualResponse
+	if err := json.NewDecoder(resp1.Body).Decode(&body1); err != nil {
+		t.Fatalf("decode inflight 1: %v", err)
+	}
+	_ = resp1.Body.Close()
+	if resp1.StatusCode != http.StatusAccepted || body1.Code != "request_in_progress" || body1.TransportStatus != "request_in_progress" {
+		t.Fatalf("inflight 1 = HTTP %d %+v, want 202 request_in_progress", resp1.StatusCode, body1)
+	}
+
+	resp2 := postAccrual(t, srv.URL, req, "accrual-inflight-1", "corr-if-2", nil)
+	var body2 AccrualResponse
+	if err := json.NewDecoder(resp2.Body).Decode(&body2); err != nil {
+		t.Fatalf("decode inflight replay: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusAccepted || !body2.Replay || body2.Code != "request_in_progress" {
+		t.Fatalf("inflight replay = HTTP %d %+v, want 202 replay request_in_progress", resp2.StatusCode, body2)
+	}
+}

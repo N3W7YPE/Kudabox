@@ -56,6 +56,14 @@ type odataCollection struct {
 	Value []ODataDocument `json:"value"`
 }
 
+// ExternalField возвращает настроенное имя поля внешнего ID в OData.
+func (a *LiveAdapter) ExternalField() string {
+	if a == nil {
+		return ""
+	}
+	return strings.TrimSpace(a.cfg.ExternalField)
+}
+
 // PreflightByExternalID ищет существующий документ 1С по внешнему ID перед созданием.
 // Если поле внешнего ID не настроено или найдено более одного документа, возвращает ErrNeedsReconciliation.
 func (a *LiveAdapter) PreflightByExternalID(ctx context.Context, externalID string) (*ODataDocument, error) {
@@ -195,10 +203,11 @@ func (a *LiveAdapter) ReadByRefKey(ctx context.Context, refKey string) (ODataDoc
 
 	if resp.StatusCode == http.StatusNotFound {
 		return ODataDocument{}, Observation{
-			ObservedAt:    time.Now().UTC(),
-			Source:        "live-1c",
-			DocumentState: DocumentMissing,
-		}, ErrNotFound
+			ObservedAt:     time.Now().UTC(),
+			Source:         "live-1c",
+			TransportState: TransportNeedsReconciliation,
+			DocumentState:  DocumentMissing,
+		}, ErrRemoteNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
 		return ODataDocument{}, Observation{

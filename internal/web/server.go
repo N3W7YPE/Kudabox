@@ -108,7 +108,7 @@ func routesMux(deps Deps) *http.ServeMux {
 	mux.Handle("POST /leases/{id}/return", RequireRole(ActionReturnLease)(http.HandlerFunc(leaseHandler.handleReturnLease)))
 	mux.Handle("GET /accruals", RequireRole(ActionReadAccrual)(http.HandlerFunc(leaseHandler.handleListAccruals)))
 
-	exchangeHandler := newExchangeHandlers(deps)
+	exchangeHandler := newExchangeHandlers(deps, leaseHandler)
 	mux.Handle("POST /accruals/{id}/exchange/send", RequireRole(ActionSendExchange)(http.HandlerFunc(exchangeHandler.handleSendExchange)))
 	mux.Handle("POST /accruals/{id}/exchange/refresh", RequireRole(ActionRefreshExchange)(http.HandlerFunc(exchangeHandler.handleRefreshExchange)))
 

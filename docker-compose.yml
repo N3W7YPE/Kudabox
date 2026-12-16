@@ -25,12 +25,20 @@ services:
       MOCK1C_DATA_DIR: /app/data/mock1c
     volumes:
       - mockdata:/app/data/mock1c
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8081/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
     restart: unless-stopped
 
   app:
     build: .
     depends_on:
       postgres:
+        condition: service_healthy
+      mock-1c:
         condition: service_healthy
     environment:
       # Compose default host is postgres; localhost applies only to a host process outside Compose.

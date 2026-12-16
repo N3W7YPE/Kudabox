@@ -88,13 +88,21 @@
         </td>
         {{if $.CanExchange}}
         <td>
+          {{if .CanSendExchange}}
           <form method="post" action="/accruals/{{.ID}}/exchange/send" style="display:inline">
             <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+            <input type="hidden" name="operation_version" value="{{.OperationVersion}}">
+            <input type="hidden" name="form_token" value="{{$.FormToken}}">
             <button type="submit">Передать в 1С</button>
           </form>
+          {{else}}
+          <span class="muted">Нулевое начисление (в 1С не передаётся)</span>
+          {{end}}
           {{if .HasExchange}}
           <form method="post" action="/accruals/{{.ID}}/exchange/refresh" style="display:inline">
             <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+            <input type="hidden" name="operation_version" value="{{.OperationVersion}}">
+            <input type="hidden" name="form_token" value="{{$.FormToken}}">
             <button type="submit">Обновить статус</button>
           </form>
           {{end}}

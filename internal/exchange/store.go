@@ -61,9 +61,24 @@ func (s *Service) Mode() Mode {
 	return s.mode
 }
 
-// Send инициирует или повторяет передачу начисления в 1С.
+// CommandCheck выполняет дополнительные проверки (прав, активности пользователя и версии формы)
+// внутри транзакции под блокировкой строки accruals.
+type CommandCheck func(ctx context.Context, tx pgx.Tx, currentVersion int64) error
+
+// CommandOptions задает дополнительные проверки для команд обмена с 1С.
+type CommandOptions struct {
+	FormToken   string
+	BeforeCheck CommandCheck
+}
+
+// Send инирует или повторяет передачу начисления в 1С.
 // Вся работа с БД выполняется короткими транзакциями до и после HTTP-вызова.
 func (s *Service) Send(ctx context.Context, accrualID int64) (Record, error) {
+	return s.SendWithOptions(ctx, accrualID, CommandOptions{})
+}
+
+// SendWithOptions инициирует передачу начисления в 1С с проверкой прав и версии формы под блокировкой.
+func (s *Service) SendWithOptions(ctx context.Context, accrualID int64, opts CommandOptions) (Record, error) {
 	if s == nil || s.pool == nil {
 		return Record{}, fmt.Errorf("%w: exchange service is not initialized", ErrInvalidConfig)
 	}
@@ -71,7 +86,7 @@ func (s *Service) Send(ctx context.Context, accrualID int64) (Record, error) {
 		return Record{}, fmt.Errorf("%w: accrualID must be positive", ErrNotFound)
 	}
 
-	rec, payload, err := s.claimOrLoadForSend(ctx, accrualID)
+	rec, payload, err := s.claimOrLoadForSend(ctx, accrualID, opts)
 	if err != nil {
 		return Record{}, err
 	}
@@ -104,6 +119,16 @@ func (s *Service) Send(ctx context.Context, accrualID int64) (Record, error) {
 }
 
 func (s *Service) sendLive(ctx context.Context, rec Record, payload AccrualPayload) (Observation, error) {
+	field := s.liveClient.ExternalField()
+	if field == "" {
+		return Observation{
+			ObservedAt:     time.Now().UTC(),
+			Source:         "live-1c",
+			TransportState: TransportNeedsReconciliation,
+			DocumentState:  DocumentUnknown,
+		}, fmt.Errorf("%w: unique external ID field is not configured for live OData", ErrNeedsReconciliation)
+	}
+
 	existing, err := s.liveClient.PreflightByExternalID(ctx, rec.ExternalID)
 	if err != nil {
 		return Observation{
@@ -119,10 +144,10 @@ func (s *Service) sendLive(ctx context.Context, rec Record, payload AccrualPaylo
 	}
 
 	body := map[string]any{
-		"KudaboxExternalId": payload.ExternalID,
-		"ContainerNumber":   payload.ContainerNumber,
-		"TotalMinor":        payload.TotalMinor,
-		"Currency":          payload.Currency,
+		field:             payload.ExternalID,
+		"ContainerNumber": payload.ContainerNumber,
+		"TotalMinor":      payload.TotalMinor,
+		"Currency":        payload.Currency,
 	}
 	doc, createObs, err := s.liveClient.CreateDraft(ctx, body)
 	if err != nil {
@@ -143,10 +168,18 @@ func (s *Service) sendLive(ctx context.Context, rec Record, payload AccrualPaylo
 
 // RefreshStatus запрашивает текущее состояние счета в 1С без повторного создания.
 func (s *Service) RefreshStatus(ctx context.Context, accrualID int64) (Record, error) {
+	return s.RefreshStatusWithOptions(ctx, accrualID, CommandOptions{})
+}
+
+// RefreshStatusWithOptions сверяет состояние счета в 1С с проверкой прав и версии формы под блокировкой.
+func (s *Service) RefreshStatusWithOptions(ctx context.Context, accrualID int64, opts CommandOptions) (Record, error) {
 	if s == nil || s.pool == nil {
 		return Record{}, fmt.Errorf("%w: exchange service is not initialized", ErrInvalidConfig)
 	}
-	rec, err := s.GetByAccrualID(ctx, accrualID)
+	if accrualID <= 0 {
+		return Record{}, fmt.Errorf("%w: accrualID must be positive", ErrNotFound)
+	}
+	rec, err := s.loadForRefresh(ctx, accrualID, opts)
 	if err != nil {
 		return Record{}, err
 	}
@@ -176,11 +209,12 @@ func (s *Service) RefreshStatus(ctx context.Context, accrualID int64) (Record, e
 				refreshErr = err
 			} else if doc == nil {
 				obs = Observation{
-					ObservedAt:    time.Now().UTC(),
-					Source:        "live-1c",
-					DocumentState: DocumentMissing,
+					ObservedAt:     time.Now().UTC(),
+					Source:         "live-1c",
+					TransportState: TransportNeedsReconciliation,
+					DocumentState:  DocumentMissing,
 				}
-				refreshErr = ErrNotFound
+				refreshErr = ErrRemoteNotFound
 			} else {
 				_, obs, refreshErr = s.liveClient.ReadByRefKey(ctx, doc.RefKey)
 			}
@@ -222,7 +256,8 @@ SELECT
     accrual_id, external_id, mode, correlation_id, request_hash,
     transport_state, document_state,
     COALESCE(first_invoice_number, ''), COALESCE(first_ref_key, ''), first_observed_at,
-    COALESCE(current_invoice_number, ''), COALESCE(current_ref_key, '')
+    COALESCE(current_invoice_number, ''), COALESCE(current_ref_key, ''),
+    (SELECT count(*) FROM exchange_record_history h WHERE h.exchange_record_id = exchange_records.id) AS operation_version
 FROM exchange_records
 WHERE accrual_id = ANY($1)`, accrualIDs)
 	if err != nil {
@@ -240,20 +275,93 @@ WHERE accrual_id = ANY($1)`, accrualIDs)
 	return res, rows.Err()
 }
 
-func (s *Service) claimOrLoadForSend(ctx context.Context, accrualID int64) (Record, AccrualPayload, error) {
+func currentExchangeVersionTx(ctx context.Context, tx pgx.Tx, accrualID int64) (int64, error) {
+	var version int64
+	if err := tx.QueryRow(ctx, `
+SELECT COALESCE((
+    SELECT count(*)
+    FROM exchange_record_history h
+    JOIN exchange_records r ON r.id = h.exchange_record_id
+    WHERE r.accrual_id = $1
+), 0)`, accrualID).Scan(&version); err != nil {
+		return 0, fmt.Errorf("load exchange operation version %d: %w", accrualID, err)
+	}
+	return version, nil
+}
+
+func (s *Service) loadForRefresh(ctx context.Context, accrualID int64, opts CommandOptions) (Record, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Record{}, fmt.Errorf("begin exchange refresh tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+
+	var lockedID int64
+	if err := tx.QueryRow(ctx, `SELECT id FROM accruals WHERE id = $1 FOR UPDATE`, accrualID).Scan(&lockedID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Record{}, fmt.Errorf("%w: accrual %d", ErrNotFound, accrualID)
+		}
+		return Record{}, fmt.Errorf("lock accrual %d: %w", accrualID, err)
+	}
+
+	if opts.BeforeCheck != nil {
+		version, err := currentExchangeVersionTx(ctx, tx, accrualID)
+		if err != nil {
+			return Record{}, err
+		}
+		if err := opts.BeforeCheck(ctx, tx, version); err != nil {
+			return Record{}, err
+		}
+	}
+
+	rec, err := scanExchangeRecord(tx.QueryRow(ctx, selectExchangeByAccrualSQL, accrualID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Record{}, fmt.Errorf("%w: exchange record for accrual %d", ErrNotFound, accrualID)
+	}
+	if err != nil {
+		return Record{}, fmt.Errorf("load exchange record %d: %w", accrualID, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Record{}, fmt.Errorf("commit exchange refresh tx: %w", err)
+	}
+	return rec, nil
+}
+
+func (s *Service) claimOrLoadForSend(ctx context.Context, accrualID int64, opts CommandOptions) (Record, AccrualPayload, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Record{}, AccrualPayload{}, fmt.Errorf("begin exchange claim tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 
+	var lockedTotalMinor int64
+	if err := tx.QueryRow(ctx, `SELECT total_minor FROM accruals WHERE id = $1 FOR UPDATE`, accrualID).Scan(&lockedTotalMinor); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Record{}, AccrualPayload{}, fmt.Errorf("%w: accrual %d", ErrNotFound, accrualID)
+		}
+		return Record{}, AccrualPayload{}, fmt.Errorf("lock accrual %d: %w", accrualID, err)
+	}
+	if opts.BeforeCheck != nil {
+		version, err := currentExchangeVersionTx(ctx, tx, accrualID)
+		if err != nil {
+			return Record{}, AccrualPayload{}, err
+		}
+		if err := opts.BeforeCheck(ctx, tx, version); err != nil {
+			return Record{}, AccrualPayload{}, err
+		}
+	}
+	if lockedTotalMinor == 0 {
+		return Record{}, AccrualPayload{}, fmt.Errorf("%w: accrual %d has zero total_minor", ErrZeroAccrual, accrualID)
+	}
+
 	// If an exchange record already exists, reuse its frozen payload and identity.
 	var rawPayload []byte
+	var existingID int64
 	var existing Record
 	var modeStr, tsStr, dsStr string
 	err = tx.QueryRow(ctx, `
 SELECT
-    accrual_id, external_id, mode, correlation_id, request_hash,
+    id, accrual_id, external_id, mode, correlation_id, request_hash,
     transport_state, document_state,
     COALESCE(first_invoice_number, ''), COALESCE(first_ref_key, ''), first_observed_at,
     COALESCE(current_invoice_number, ''), COALESCE(current_ref_key, ''),
@@ -261,7 +369,7 @@ SELECT
 FROM exchange_records
 WHERE accrual_id = $1
 FOR UPDATE`, accrualID).Scan(
-		&existing.AccrualID, &existing.ExternalID, &modeStr, &existing.CorrelationID, &existing.PayloadHash,
+		&existingID, &existing.AccrualID, &existing.ExternalID, &modeStr, &existing.CorrelationID, &existing.PayloadHash,
 		&tsStr, &dsStr,
 		&existing.FirstObservedInvoiceNumber, &existing.FirstObservedRefKey, &existing.FirstObservedAt,
 		&existing.CurrentInvoiceNumber, &existing.CurrentRefKey,
@@ -274,6 +382,39 @@ FOR UPDATE`, accrualID).Scan(
 		var payload AccrualPayload
 		if err := json.Unmarshal(rawPayload, &payload); err != nil {
 			return Record{}, AccrualPayload{}, fmt.Errorf("decode frozen request_payload: %w", err)
+		}
+		if payload.TotalMinor == 0 {
+			return Record{}, AccrualPayload{}, fmt.Errorf("%w: accrual %d has zero total_minor", ErrZeroAccrual, accrualID)
+		}
+		switch existing.TransportState {
+		case TransportRequestInProgress:
+			return existing, AccrualPayload{}, fmt.Errorf("%w: accrual %d", ErrInProgress, accrualID)
+		case TransportNeedsReconciliation:
+			return existing, AccrualPayload{}, fmt.Errorf("%w: accrual %d requires reconciliation before retry", ErrNeedsReconciliation, accrualID)
+		case TransportAcceptedByTransport, TransportDocumentKnown:
+			return existing, AccrualPayload{}, fmt.Errorf("%w: accrual %d", ErrAlreadySent, accrualID)
+		}
+		claimTS := TransportRequestInProgress
+		if _, err := tx.Exec(ctx, `
+UPDATE exchange_records
+SET transport_state = $1, updated_at = now()
+WHERE id = $2`, string(claimTS), existingID); err != nil {
+			return Record{}, AccrualPayload{}, fmt.Errorf("claim existing exchange_records: %w", err)
+		}
+		existing.TransportState = claimTS
+		if _, err := tx.Exec(ctx, `
+INSERT INTO exchange_record_history (
+    exchange_record_id, transport_state, document_state,
+    invoice_number, ref_key, correlation_id
+) VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), $6)`,
+			existingID,
+			string(claimTS),
+			string(existing.DocumentState),
+			existing.CurrentInvoiceNumber,
+			existing.CurrentRefKey,
+			existing.CorrelationID,
+		); err != nil {
+			return Record{}, AccrualPayload{}, fmt.Errorf("append exchange claim history: %w", err)
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return Record{}, AccrualPayload{}, fmt.Errorf("commit exchange reuse tx: %w", err)
@@ -470,7 +611,8 @@ SELECT
     accrual_id, external_id, mode, correlation_id, request_hash,
     transport_state, document_state,
     COALESCE(first_invoice_number, ''), COALESCE(first_ref_key, ''), first_observed_at,
-    COALESCE(current_invoice_number, ''), COALESCE(current_ref_key, '')
+    COALESCE(current_invoice_number, ''), COALESCE(current_ref_key, ''),
+    (SELECT count(*) FROM exchange_record_history h WHERE h.exchange_record_id = exchange_records.id) AS operation_version
 FROM exchange_records
 WHERE accrual_id = $1`
 
@@ -486,6 +628,7 @@ func scanExchangeRecord(s exchangeScanner) (Record, error) {
 		&tsStr, &dsStr,
 		&rec.FirstObservedInvoiceNumber, &rec.FirstObservedRefKey, &rec.FirstObservedAt,
 		&rec.CurrentInvoiceNumber, &rec.CurrentRefKey,
+		&rec.OperationVersion,
 	)
 	if err != nil {
 		return Record{}, err

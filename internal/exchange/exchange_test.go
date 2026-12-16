@@ -505,3 +505,158 @@ func TestExchangeLostResponseReconcilesViaRefreshWithoutDuplicate(t *testing.T) 
 		t.Fatalf("mock invoiceCount after RefreshStatus = %d, want 1 (no duplicate invoice)", mock.invoiceCount())
 	}
 }
+
+func TestExchangeZeroAccrualRejectedAndRemoteMissingDistinctFromLocalNotFound(t *testing.T) {
+	pool, facilityID, authorID := openTestPool(t)
+	ctx := context.Background()
+
+	// Seed a zero-total accrual (same-day return with return_day_free -> 0 days, 0 total_minor).
+	var zeroContainerID int64
+	if err := pool.QueryRow(ctx, `
+INSERT INTO containers (container_number, size_type_code, owner_code)
+VALUES ('TEMU1234560', '45G1', 'TEMU')
+RETURNING id`).Scan(&zeroContainerID); err != nil {
+		t.Fatalf("insert container: %v", err)
+	}
+	cStore := containers.NewStore(pool)
+	gw := containers.NewGateway(pool, cStore)
+	lStore := leases.NewStore(pool, gw, cStore, leases.DefaultTerms())
+	issued := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	returned := time.Date(2026, 12, 3, 15, 0, 0, 0, time.UTC)
+	leaseID, err := lStore.Issue(ctx, zeroContainerID, "OOO Zero", issued, 0, 120000, authorID)
+	if err != nil {
+		t.Fatalf("Issue: %v", err)
+	}
+	retRes, err := lStore.Return(ctx, leaseID, returned, facilityID, "empty", authorID)
+	if err != nil {
+		t.Fatalf("Return: %v", err)
+	}
+
+	nonZeroID := seedTestAccrual(t, pool, facilityID, authorID, "CSQU3054383")
+
+	dataDir := t.TempDir()
+	mock := newPersistentMock(t, dataDir)
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	svc, err := NewService(pool, Config{Mode: ModeMock, MockURL: srv.URL})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// Zero-total accrual must be rejected with ErrZeroAccrual without calling 1C.
+	if _, err := svc.Send(ctx, retRes.AccrualID); !errors.Is(err, ErrZeroAccrual) {
+		t.Fatalf("Send(zero accrual) = %v, want ErrZeroAccrual", err)
+	}
+	if mock.postCalls.Load() != 0 {
+		t.Fatalf("zero accrual triggered %d HTTP calls, want 0", mock.postCalls.Load())
+	}
+
+	// Missing local exchange record -> ErrNotFound (and NOT ErrRemoteNotFound).
+	if _, err := svc.RefreshStatus(ctx, nonZeroID); !errors.Is(err, ErrNotFound) || errors.Is(err, ErrRemoteNotFound) {
+		t.Fatalf("RefreshStatus(missing local record) = %v, want ErrNotFound", err)
+	}
+
+	// Create local exchange record via fail-before-persist, then refresh -> ErrRemoteNotFound and DocumentMissing.
+	// Simulate local record when remote mock has empty directory.
+	if _, err := svc.Send(ctx, nonZeroID); err != nil {
+		t.Fatalf("Send(nonZeroID): %v", err)
+	}
+	emptyDir := t.TempDir()
+	emptyMock := newPersistentMock(t, emptyDir)
+	emptySrv := httptest.NewServer(emptyMock.handler())
+	defer emptySrv.Close()
+	svcEmpty, err := NewService(pool, Config{Mode: ModeMock, MockURL: emptySrv.URL})
+	if err != nil {
+		t.Fatalf("NewService(empty): %v", err)
+	}
+	refreshed, err := svcEmpty.RefreshStatus(ctx, nonZeroID)
+	if !errors.Is(err, ErrRemoteNotFound) || errors.Is(err, ErrNotFound) {
+		t.Fatalf("RefreshStatus(remote 404) = %v, want ErrRemoteNotFound", err)
+	}
+	if refreshed.DocumentState != DocumentMissing {
+		t.Fatalf("DocumentState after remote 404 = %q, want missing", refreshed.DocumentState)
+	}
+}
+
+func TestExchangeConcurrentSendClaimsOnceAndHoldsReconciliation(t *testing.T) {
+	pool, facilityID, authorID := openTestPool(t)
+	accrualID := seedTestAccrual(t, pool, facilityID, authorID, "CSQU3054383")
+	ctx := context.Background()
+
+	var httpCalls int
+	gate := make(chan struct{})
+	started := make(chan struct{}, 2)
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		httpCalls++
+		mu.Unlock()
+		started <- struct{}{}
+		<-gate
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"mode":                       "mock",
+			"externalId":                 "accrual-1",
+			"transportStatus":            "accepted_by_transport",
+			"documentStatus":             "issued",
+			"firstObservedInvoiceNumber": "DEMO-0001",
+			"firstObservedRefKey":        "mock-invoice-0001",
+			"currentInvoiceNumber":       "DEMO-0001",
+			"currentRefKey":              "mock-invoice-0001",
+		})
+	}))
+	defer srv.Close()
+
+	svc, err := NewService(pool, Config{Mode: ModeMock, MockURL: srv.URL})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := svc.Send(ctx, accrualID)
+		errCh <- err
+	}()
+
+	// Wait until first Send has claimed request_in_progress and entered HTTP.
+	<-started
+
+	// Second concurrent Send while first is in-flight must get ErrInProgress without hitting HTTP.
+	if _, err := svc.Send(ctx, accrualID); !errors.Is(err, ErrInProgress) {
+		close(gate)
+		t.Fatalf("concurrent Send error = %v, want ErrInProgress", err)
+	}
+
+	close(gate)
+	if err := <-errCh; err != nil {
+		t.Fatalf("first Send error: %v", err)
+	}
+
+	mu.Lock()
+	callsAfterConcurrent := httpCalls
+	mu.Unlock()
+	if callsAfterConcurrent != 1 {
+		t.Fatalf("HTTP calls = %d, want 1", callsAfterConcurrent)
+	}
+
+	// Repeating Send on accepted/known record must return ErrAlreadySent without calling HTTP.
+	if _, err := svc.Send(ctx, accrualID); !errors.Is(err, ErrAlreadySent) {
+		t.Fatalf("repeat Send on accepted record error = %v, want ErrAlreadySent", err)
+	}
+
+	// Force needs_reconciliation and verify Send holds without automatic HTTP retry.
+	if _, err := pool.Exec(ctx, `UPDATE exchange_records SET transport_state = 'needs_reconciliation' WHERE accrual_id = $1`, accrualID); err != nil {
+		t.Fatalf("force needs_reconciliation: %v", err)
+	}
+	if _, err := svc.Send(ctx, accrualID); !errors.Is(err, ErrNeedsReconciliation) {
+		t.Fatalf("Send on needs_reconciliation error = %v, want ErrNeedsReconciliation", err)
+	}
+	mu.Lock()
+	callsAfterHold := httpCalls
+	mu.Unlock()
+	if callsAfterHold != 1 {
+		t.Fatalf("HTTP calls after hold = %d, want 1", callsAfterHold)
+	}
+}

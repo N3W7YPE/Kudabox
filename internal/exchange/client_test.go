@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -145,6 +146,48 @@ func TestApplyObservationMonotonicAndPreservesFirstObserved(t *testing.T) {
 	}
 }
 
+func TestApplyObservationMissingNotRegressedByStalePending(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)
+	rec := Record{
+		AccrualID:      2,
+		ExternalID:     "accrual-2",
+		Mode:           ModeMock,
+		TransportState: TransportAcceptedByTransport,
+		DocumentState:  DocumentMissing,
+	}
+
+	// Stale pending/unknown responses must NOT overwrite missing.
+	rec = ApplyObservation(rec, Observation{
+		ObservedAt:    t0,
+		Source:        "stale-poll",
+		DocumentState: DocumentPending,
+	})
+	if rec.DocumentState != DocumentMissing {
+		t.Fatalf("stale pending overwrote missing: %q", rec.DocumentState)
+	}
+	rec = ApplyObservation(rec, Observation{
+		ObservedAt:    t0.Add(time.Minute),
+		Source:        "stale-poll",
+		DocumentState: DocumentUnknown,
+	})
+	if rec.DocumentState != DocumentMissing {
+		t.Fatalf("stale unknown overwrote missing: %q", rec.DocumentState)
+	}
+
+	// Authoritative issued response CAN supersede missing.
+	rec = ApplyObservation(rec, Observation{
+		ObservedAt:     t0.Add(2 * time.Minute),
+		Source:         "mock1c",
+		TransportState: TransportDocumentKnown,
+		DocumentState:  DocumentIssued,
+		InvoiceNumber:  "DEMO-0009",
+		RefKey:         "mock-invoice-0009",
+	})
+	if rec.DocumentState != DocumentIssued || rec.FirstObservedInvoiceNumber != "DEMO-0009" {
+		t.Fatalf("issued did not supersede missing: %+v", rec)
+	}
+}
+
 func TestLiveAdapterNeverFallsBackAndRequiresReadBackForIssued(t *testing.T) {
 	var posted bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -279,5 +322,108 @@ func TestLiveAdapterPreflightAmbiguityHolds(t *testing.T) {
 
 	if _, err := adapter.PreflightByExternalID(context.Background(), "accrual-dup"); !errors.Is(err, ErrNeedsReconciliation) {
 		t.Fatalf("PreflightByExternalID ambiguous error = %v, want ErrNeedsReconciliation", err)
+	}
+}
+
+func TestMockAndLiveRemoteNotFoundUseErrRemoteNotFound(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"code":"not_found","documentStatus":"missing","error":"missing"}`))
+	}))
+	defer srv.Close()
+
+	mc, err := NewMockClient(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatalf("NewMockClient: %v", err)
+	}
+	obs, err := mc.RefreshStatus(context.Background(), "accrual-404")
+	if !errors.Is(err, ErrRemoteNotFound) || errors.Is(err, ErrNotFound) {
+		t.Fatalf("MockClient.RefreshStatus(404) err = %v, want ErrRemoteNotFound (and not ErrNotFound)", err)
+	}
+	if obs.DocumentState != DocumentMissing {
+		t.Fatalf("MockClient.RefreshStatus(404) DocumentState = %q, want missing", obs.DocumentState)
+	}
+
+	la, err := NewLiveAdapter(Config{
+		Mode:          ModeLive,
+		LiveBaseURL:   srv.URL,
+		LiveUsername:  "u",
+		LivePassword:  "p",
+		LiveEntitySet: "Document_Invoice",
+		ExternalField: "CustomExtField",
+	}, srv.Client())
+	if err != nil {
+		t.Fatalf("NewLiveAdapter: %v", err)
+	}
+	_, liveObs, err := la.ReadByRefKey(context.Background(), "ref-missing")
+	if !errors.Is(err, ErrRemoteNotFound) || errors.Is(err, ErrNotFound) {
+		t.Fatalf("LiveAdapter.ReadByRefKey(404) err = %v, want ErrRemoteNotFound (and not ErrNotFound)", err)
+	}
+	if liveObs.DocumentState != DocumentMissing {
+		t.Fatalf("LiveAdapter.ReadByRefKey(404) DocumentState = %q, want missing", liveObs.DocumentState)
+	}
+}
+
+func TestSendLiveUsesConfiguredExternalFieldInPreflightAndCreateBody(t *testing.T) {
+	var (
+		gotFilter   string
+		gotPostBody map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/Document_Invoice":
+			gotFilter = r.URL.Query().Get("$filter")
+			_ = json.NewEncoder(w).Encode(map[string]any{"value": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/Document_Invoice":
+			_ = json.NewDecoder(r.Body).Decode(&gotPostBody)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(ODataDocument{RefKey: "11111111-2222-3333-4444-555555555555"})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/Post()"):
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "guid'"):
+			_ = json.NewEncoder(w).Encode(ODataDocument{
+				RefKey: "11111111-2222-3333-4444-555555555555",
+				Number: "0000-000007",
+				Posted: true,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	la, err := NewLiveAdapter(Config{
+		Mode:          ModeLive,
+		LiveBaseURL:   srv.URL,
+		LiveUsername:  "u",
+		LivePassword:  "p",
+		LiveEntitySet: "Document_Invoice",
+		ExternalField: "KudaboxCustomExtKey",
+	}, srv.Client())
+	if err != nil {
+		t.Fatalf("NewLiveAdapter: %v", err)
+	}
+	svc := &Service{mode: ModeLive, liveClient: la}
+	obs, err := svc.sendLive(context.Background(), Record{ExternalID: "accrual-77"}, AccrualPayload{
+		ExternalID:      "accrual-77",
+		ContainerNumber: "CSQU3054383",
+		TotalMinor:      732000,
+		Currency:        "RUB",
+	})
+	if err != nil {
+		t.Fatalf("sendLive() unexpected error: %v", err)
+	}
+	if !strings.Contains(gotFilter, "KudaboxCustomExtKey eq 'accrual-77'") {
+		t.Fatalf("preflight $filter = %q, want configured ExternalField", gotFilter)
+	}
+	if gotPostBody["KudaboxCustomExtKey"] != "accrual-77" {
+		t.Fatalf("CreateDraft body = %+v, want KudaboxCustomExtKey=accrual-77", gotPostBody)
+	}
+	if _, legacy := gotPostBody["KudaboxExternalId"]; legacy {
+		t.Fatalf("CreateDraft body unexpectedly contained hardcoded KudaboxExternalId: %+v", gotPostBody)
+	}
+	if obs.DocumentState != DocumentIssued || obs.InvoiceNumber != "0000-000007" {
+		t.Fatalf("unexpected sendLive obs: %+v", obs)
 	}
 }

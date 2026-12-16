@@ -20,9 +20,10 @@ const (
 
 // Legacy1C хранит параметры подключения к 1С:Фреш в режиме live.
 type Legacy1C struct {
-	URL      string `yaml:"url"`
-	User     string `yaml:"user"`
-	Password string `yaml:"password"`
+	URL           string `yaml:"url"`
+	User          string `yaml:"user"`
+	Password      string `yaml:"password"`
+	ExternalField string `yaml:"external_field"`
 }
 
 // Config хранит параметры запуска сервиса.
@@ -62,6 +63,7 @@ func applyEnvOverrides(cfg *Config) {
 	override(&cfg.Legacy1C.URL, "LEGACY_1C_URL")
 	override(&cfg.Legacy1C.User, "LEGACY_1C_USER")
 	override(&cfg.Legacy1C.Password, "LEGACY_1C_PASSWORD")
+	override(&cfg.Legacy1C.ExternalField, "LEGACY_1C_EXTERNAL_FIELD")
 }
 
 func override(dst *string, key string) {
