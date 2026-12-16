@@ -31,7 +31,7 @@ const testDemoPassword = "test-demo-password-42"
 
 var loginCSRFPattern = regexp.MustCompile(`name="csrf_token"[^>]*value="([^"]+)"`)
 
-func startWebTestDB(t *testing.T) *pgxpool.Pool {
+func startWebTestDBWithSeedPasswords(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	ctx := context.Background()
 
@@ -66,6 +66,12 @@ func startWebTestDB(t *testing.T) *pgxpool.Pool {
 	if err := db.Migrate(pool); err != nil {
 		t.Fatalf("Migrate() error = %v", err)
 	}
+	return pool
+}
+
+func startWebTestDB(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	pool := startWebTestDBWithSeedPasswords(t)
 	setTestPasswords(t, pool)
 	return pool
 }
