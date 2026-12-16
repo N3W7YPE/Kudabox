@@ -204,3 +204,226 @@ func TestDefaultTermsValidation(t *testing.T) {
 		t.Fatalf("unexpected VAT defaults: %+v", terms)
 	}
 }
+
+func TestNormalizeTermsDefaultsPreservesExplicitZeroVAT(t *testing.T) {
+	terms := normalizeTermsDefaults(domain.Terms{
+		DayRule:    domain.DayRuleReturnDayFree,
+		TaxMode:    domain.TaxModeVATOnTop,
+		VatRateBps: 0,
+	})
+	if terms.VatRateBps != 0 {
+		t.Fatalf("VatRateBps = %d, want 0 (explicit 0%% VAT must not be overwritten)", terms.VatRateBps)
+	}
+}
+
+func TestLeaseSameDayBothRules(t *testing.T) {
+	pool, containerID, facilityID, authorID := openTestPool(t)
+	ctx := context.Background()
+
+	cStore := containers.NewStore(pool)
+	gw := containers.NewGateway(pool, cStore)
+	dec3 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+	// 1. return_day_free: same-day -> 0 days, 0 minor.
+	lStore := NewStore(pool, gw, cStore, DefaultTerms())
+	lease1, err := lStore.Issue(ctx, containerID, "SameDay Free", dec3, 0, 120000, authorID)
+	if err != nil {
+		t.Fatalf("Issue(return_day_free) error: %v", err)
+	}
+	res1, err := lStore.Return(ctx, lease1, dec3, facilityID, "empty", authorID)
+	if err != nil {
+		t.Fatalf("Return(return_day_free same-day) error: %v", err)
+	}
+	acc1, err := lStore.GetAccrual(ctx, res1.AccrualID)
+	if err != nil {
+		t.Fatalf("GetAccrual(1) error: %v", err)
+	}
+	if acc1.PeriodDays != 0 || acc1.PaidDays != 0 || acc1.TotalMinor != 0 {
+		t.Fatalf("return_day_free same-day accrual = %+v, want 0/0/0", acc1)
+	}
+
+	// Clear awaiting_survey via INVENTORY_CONFIRMED so container can be leased again.
+	if _, err := pool.Exec(ctx, `UPDATE container_state SET tech_condition = 'ok' WHERE container_id = $1`, containerID); err != nil {
+		t.Fatalf("reset tech_condition: %v", err)
+	}
+
+	// 2. both_edge_days on another date: same-day -> 1 day, 120000 base / 26400 vat / 146400 total.
+	lStore.SetTerms(domain.Terms{
+		DayRule:    domain.DayRuleBothEdgeDays,
+		Timezone:   domain.DefaultOperatorTimezone,
+		TaxMode:    domain.TaxModeVATOnTop,
+		VatRateBps: 2200,
+		Rounding:   domain.RoundingTotal,
+		Version:    "both-edge-v1",
+	})
+	dec5 := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	lease2, err := lStore.Issue(ctx, containerID, "SameDay BothEdge", dec5, 0, 120000, authorID)
+	if err != nil {
+		t.Fatalf("Issue(both_edge_days) error: %v", err)
+	}
+	res2, err := lStore.Return(ctx, lease2, dec5, facilityID, "empty", authorID)
+	if err != nil {
+		t.Fatalf("Return(both_edge_days same-day) error: %v", err)
+	}
+	acc2, err := lStore.GetAccrual(ctx, res2.AccrualID)
+	if err != nil {
+		t.Fatalf("GetAccrual(2) error: %v", err)
+	}
+	if acc2.PeriodDays != 1 || acc2.PaidDays != 1 || acc2.BaseMinor != 120000 || acc2.VatMinor != 26400 || acc2.TotalMinor != 146400 {
+		t.Fatalf("both_edge_days same-day accrual = %+v, want 1/1/120000/26400/146400", acc2)
+	}
+}
+
+func TestLeaseOverlapBackdatedAndAdjacency(t *testing.T) {
+	pool, containerID, facilityID, authorID := openTestPool(t)
+	ctx := context.Background()
+
+	cStore := containers.NewStore(pool)
+	gw := containers.NewGateway(pool, cStore)
+	lStore := NewStore(pool, gw, cStore, DefaultTerms())
+
+	dec3 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	dec10 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	dec5 := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	lease1, err := lStore.Issue(ctx, containerID, "First Lessee", dec3, 2, 120000, authorID)
+	if err != nil {
+		t.Fatalf("Issue(1) error: %v", err)
+	}
+	if _, err := lStore.Return(ctx, lease1, dec10, facilityID, "empty", authorID); err != nil {
+		t.Fatalf("Return(1) error: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE container_state SET tech_condition = 'ok' WHERE container_id = $1`, containerID); err != nil {
+		t.Fatalf("reset tech_condition: %v", err)
+	}
+
+	// Backdated overlap inside closed lease [Dec 3, Dec 10) must fail with ErrLeaseOverlap.
+	if _, err := lStore.Issue(ctx, containerID, "Backdated Lessee", dec5, 0, 120000, authorID); !errors.Is(err, ErrLeaseOverlap) {
+		t.Fatalf("Issue(backdated overlap) error = %v, want ErrLeaseOverlap", err)
+	}
+
+	// Adjacency on Dec 10 after ordered return under return_day_free is allowed (even when new lease uses both_edge_days, matching DB trigger).
+	lStore.SetTerms(domain.Terms{
+		DayRule:    domain.DayRuleBothEdgeDays,
+		Timezone:   domain.DefaultOperatorTimezone,
+		TaxMode:    domain.TaxModeVATOnTop,
+		VatRateBps: 2200,
+		Rounding:   domain.RoundingTotal,
+		Version:    "both-edge-v1",
+	})
+	lease2, err := lStore.Issue(ctx, containerID, "Adjacent Lessee", dec10, 0, 120000, authorID)
+	if err != nil {
+		t.Fatalf("Issue(adjacent Dec 10) unexpected error: %v", err)
+	}
+	dec15 := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+	if _, err := lStore.Return(ctx, lease2, dec15, facilityID, "empty", authorID); err != nil {
+		t.Fatalf("Return(2) error: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE container_state SET tech_condition = 'ok' WHERE container_id = $1`, containerID); err != nil {
+		t.Fatalf("reset tech_condition: %v", err)
+	}
+
+	// Adjacency on Dec 15 after both_edge_days lease [Dec 10, Dec 15] must fail with ErrLeaseOverlap.
+	if _, err := lStore.Issue(ctx, containerID, "Touching BothEdge", dec15, 0, 120000, authorID); !errors.Is(err, ErrLeaseOverlap) {
+		t.Fatalf("Issue(touching both_edge_days) error = %v, want ErrLeaseOverlap", err)
+	}
+}
+
+func TestLeaseReturnEventTypeAndListFilters(t *testing.T) {
+	pool, containerID, facilityID, authorID := openTestPool(t)
+	ctx := context.Background()
+
+	cStore := containers.NewStore(pool)
+	gw := containers.NewGateway(pool, cStore)
+	lStore := NewStore(pool, gw, cStore, DefaultTerms())
+
+	dec3 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	dec10 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	leaseID, err := lStore.Issue(ctx, containerID, "Filter Lessee", dec3, 2, 120000, authorID)
+	if err != nil {
+		t.Fatalf("Issue() error: %v", err)
+	}
+	res, err := lStore.Return(ctx, leaseID, dec10, facilityID, "empty", authorID)
+	if err != nil {
+		t.Fatalf("Return() error: %v", err)
+	}
+
+	// Verify ReturnEventID points specifically to a LEASE_RETURNED event in container_events.
+	var eventType string
+	if err := pool.QueryRow(ctx, `SELECT event_type FROM container_events WHERE id = $1`, res.ReturnEventID).Scan(&eventType); err != nil {
+		t.Fatalf("query container_events: %v", err)
+	}
+	if eventType != string(domain.EventLeaseReturned) {
+		t.Fatalf("event_type = %q, want %q", eventType, domain.EventLeaseReturned)
+	}
+
+	byContainer, err := lStore.ListAccruals(ctx, AccrualFilter{ContainerNumber: "csqu 3054383"})
+	if err != nil || len(byContainer) != 1 || byContainer[0].ID != res.AccrualID {
+		t.Fatalf("ListAccruals(container) = (%+v, %v), want 1 matching accrual", byContainer, err)
+	}
+	byLease, err := lStore.ListAccruals(ctx, AccrualFilter{LeaseID: leaseID, Kind: "ORIGINAL"})
+	if err != nil || len(byLease) != 1 || byLease[0].ID != res.AccrualID {
+		t.Fatalf("ListAccruals(lease+kind) = (%+v, %v), want 1 matching accrual", byLease, err)
+	}
+	empty, err := lStore.ListAccruals(ctx, AccrualFilter{Kind: "ADJUSTMENT"})
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("ListAccruals(ADJUSTMENT) = (%+v, %v), want empty", empty, err)
+	}
+}
+
+func TestLeaseLateReturnRejectedWithoutStuckReview(t *testing.T) {
+	pool, containerID, facilityID, authorID := openTestPool(t)
+	ctx := context.Background()
+
+	cStore := containers.NewStore(pool)
+	gw := containers.NewGateway(pool, cStore)
+	lStore := NewStore(pool, gw, cStore, DefaultTerms())
+
+	dec3 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	dec10 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	dec12 := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+
+	leaseID, err := lStore.Issue(ctx, containerID, "LateReturn Lessee", dec3, 2, 120000, authorID)
+	if err != nil {
+		t.Fatalf("Issue() error: %v", err)
+	}
+
+	// Record a newer GATE_IN on Dec 12 while lease is active.
+	if err := gw.WithCommand(ctx, containerID, containers.Actor{ID: authorID, Role: "dispatcher"}, func(tx *containers.Tx, _ containers.Container) error {
+		_, _, err := cStore.AppendEvent(ctx, tx, containerID, authorID, "form", "gate-in-dec12", "gate-in-dec12", domain.Event{
+			Type:     domain.EventGateIn,
+			Planned:  domain.Actual,
+			FactDate: dec12,
+			DateOnly: true,
+			Payload:  []byte(`{"facility_id":1,"load_status":"empty"}`),
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("append newer GATE_IN: %v", err)
+	}
+
+	// Attempting to return on Dec 10 (earlier than Dec 12 axis event) must fail with ErrLateReturn,
+	// leaving lease active, creating 0 accruals and 0 stuck event_reviews.
+	if _, err := lStore.Return(ctx, leaseID, dec10, facilityID, "empty", authorID); !errors.Is(err, ErrLateReturn) {
+		t.Fatalf("Return(late) error = %v, want ErrLateReturn", err)
+	}
+
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM leases WHERE id = $1`, leaseID).Scan(&status); err != nil {
+		t.Fatalf("query lease status: %v", err)
+	}
+	if status != "active" {
+		t.Fatalf("lease status = %q, want active", status)
+	}
+	var reviewCount, accrualCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM event_reviews`).Scan(&reviewCount); err != nil {
+		t.Fatalf("count event_reviews: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM accruals`).Scan(&accrualCount); err != nil {
+		t.Fatalf("count accruals: %v", err)
+	}
+	if reviewCount != 0 || accrualCount != 0 {
+		t.Fatalf("reviewCount=%d accrualCount=%d, want 0/0", reviewCount, accrualCount)
+	}
+}

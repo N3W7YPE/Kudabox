@@ -32,7 +32,24 @@ var (
 	ErrContainerUnavailable = errors.New("leases: container is unavailable for lease")
 	// ErrReturnConflict возвращается при повторном возврате той же аренды с другими данными.
 	ErrReturnConflict = errors.New("leases: return replay data mismatch")
+	// ErrLateReturn возвращается, когда дата возврата конфликтует с более новыми
+	// событиями контейнера (вместо создания неразрешимого operational event_reviews).
+	ErrLateReturn = errors.New("leases: return date conflicts with newer container events")
 )
+
+// CommandCheck выполняет дополнительные проверки (например, прав и версии формы)
+// внутри транзакции под блокировкой строки containers.
+type CommandCheck func(ctx context.Context, tx *containers.Tx, locked containers.Container) error
+
+// CommandOptions задает дополнительные проверки и токен веб-формы
+// внутри транзакции Gateway.WithCommand.
+type CommandOptions struct {
+	// FormToken фиксирует внешний ключ события из веб-формы (опционально).
+	FormToken string
+	// BeforeWrite выполняется под блокировкой строки containers до записи
+	// события и доменных строк.
+	BeforeWrite CommandCheck
+}
 
 // ReturnResult содержит идентификаторы подтвержденного события возврата и
 // созданного исходного начисления (контракт связки T10/T11).
@@ -166,9 +183,9 @@ func normalizeTermsDefaults(t domain.Terms) domain.Terms {
 	}
 	if t.TaxMode == "" {
 		t.TaxMode = def.TaxMode
-	}
-	if t.VatRateBps == 0 && t.Version == "" {
-		t.VatRateBps = def.VatRateBps
+		if t.VatRateBps == 0 {
+			t.VatRateBps = def.VatRateBps
+		}
 	}
 	if t.Rounding == "" {
 		t.Rounding = def.Rounding
@@ -183,6 +200,11 @@ func normalizeTermsDefaults(t domain.Terms) domain.Terms {
 // проверяет доступность контейнера, отсутствие активной аренды и пересечений
 // интервалов, фиксирует снапшот Terms и записывает событие LEASE_ISSUED.
 func (s *Store) Issue(ctx context.Context, containerID int64, lessee string, issuedOn time.Time, freeDays int, rateMinor int64, authorID int64) (int64, error) {
+	return s.IssueWithOptions(ctx, containerID, lessee, issuedOn, freeDays, rateMinor, authorID, CommandOptions{})
+}
+
+// IssueWithOptions выполняет выдачу в аренду с дополнительными проверками и токеном формы под блокировкой контейнера.
+func (s *Store) IssueWithOptions(ctx context.Context, containerID int64, lessee string, issuedOn time.Time, freeDays int, rateMinor int64, authorID int64, opts CommandOptions) (int64, error) {
 	if s == nil || s.pool == nil || s.gateway == nil || s.containerStore == nil {
 		return 0, fmt.Errorf("%w: lease store is not initialized", ErrInvalid)
 	}
@@ -202,7 +224,12 @@ func (s *Store) Issue(ctx context.Context, containerID int64, lessee string, iss
 	issuedDate := calendarDate(issuedOn, loc)
 
 	var leaseID int64
-	err = s.gateway.WithCommand(ctx, containerID, containers.Actor{ID: authorID, Role: "lease_manager"}, func(tx *containers.Tx, _ containers.Container) error {
+	err = s.gateway.WithCommand(ctx, containerID, containers.Actor{ID: authorID, Role: "lease_manager"}, func(tx *containers.Tx, locked containers.Container) error {
+		if opts.BeforeWrite != nil {
+			if err := opts.BeforeWrite(ctx, tx, locked); err != nil {
+				return err
+			}
+		}
 		if err := checkContainerEligibleForLease(ctx, tx, containerID); err != nil {
 			return err
 		}
@@ -226,11 +253,18 @@ func (s *Store) Issue(ctx context.Context, containerID int64, lessee string, iss
 			return fmt.Errorf("marshal LEASE_ISSUED payload: %w", err)
 		}
 
+		sourceRef := fmt.Sprintf("lease-issue:%d", leaseID)
+		externalID := fmt.Sprintf("lease-issue-%d", leaseID)
+		if tok := strings.TrimSpace(opts.FormToken); tok != "" {
+			sourceRef = "lease-issue:" + tok
+			externalID = "form-lease-issue-" + tok
+		}
+
 		eventID, _, err := s.containerStore.AppendEvent(
 			ctx, tx, containerID, authorID,
 			"form",
-			fmt.Sprintf("lease-issue:%d", leaseID),
-			fmt.Sprintf("lease-issue-%d", leaseID),
+			sourceRef,
+			externalID,
 			domain.Event{
 				Type:     domain.EventLeaseIssued,
 				Planned:  domain.Actual,
@@ -269,6 +303,11 @@ INSERT INTO leases (
 // Точный повтор возвращает те же ReturnEventID и AccrualID; измененные данные
 // для уже закрытой аренды возвращают ErrReturnConflict.
 func (s *Store) Return(ctx context.Context, leaseID int64, returnedOn time.Time, facilityID int64, loadStatus string, authorID int64) (ReturnResult, error) {
+	return s.ReturnWithOptions(ctx, leaseID, returnedOn, facilityID, loadStatus, authorID, CommandOptions{})
+}
+
+// ReturnWithOptions оформляет возврат из аренды с дополнительными проверками и токеном формы под блокировкой контейнера.
+func (s *Store) ReturnWithOptions(ctx context.Context, leaseID int64, returnedOn time.Time, facilityID int64, loadStatus string, authorID int64, opts CommandOptions) (ReturnResult, error) {
 	if s == nil || s.pool == nil || s.gateway == nil || s.containerStore == nil {
 		return ReturnResult{}, fmt.Errorf("%w: lease store is not initialized", ErrInvalid)
 	}
@@ -289,10 +328,18 @@ func (s *Store) Return(ctx context.Context, leaseID int64, returnedOn time.Time,
 	}
 
 	var result ReturnResult
-	err := s.gateway.WithCommand(ctx, containerID, containers.Actor{ID: authorID, Role: "terminal_worker"}, func(tx *containers.Tx, _ containers.Container) error {
+	err := s.gateway.WithCommand(ctx, containerID, containers.Actor{ID: authorID, Role: "terminal_worker"}, func(tx *containers.Tx, locked containers.Container) error {
+		if opts.BeforeWrite != nil {
+			if err := opts.BeforeWrite(ctx, tx, locked); err != nil {
+				return err
+			}
+		}
 		lease, err := loadLeaseForUpdate(ctx, tx, leaseID)
 		if err != nil {
 			return err
+		}
+		if lease.ContainerID != locked.ID {
+			return fmt.Errorf("%w: lease %d belongs to container %d, not %d", ErrInvalid, lease.ID, lease.ContainerID, locked.ID)
 		}
 
 		loc, err := loadTimezone(lease.Timezone)
@@ -308,6 +355,18 @@ func (s *Store) Return(ctx context.Context, leaseID int64, returnedOn time.Time,
 			}
 			result = replayRes
 			return nil
+		}
+
+		var facilityExists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM facilities WHERE id = $1)`, facilityID).Scan(&facilityExists); err != nil {
+			return fmt.Errorf("validate facility %d: %w", facilityID, err)
+		}
+		if !facilityExists {
+			return fmt.Errorf("%w: unknown facility %d", ErrInvalid, facilityID)
+		}
+
+		if err := checkLateReturnConflict(ctx, tx, containerID, returnedDate, loc); err != nil {
+			return err
 		}
 
 		frozenTerms := domain.Terms{
@@ -336,11 +395,18 @@ func (s *Store) Return(ctx context.Context, leaseID int64, returnedOn time.Time,
 			return fmt.Errorf("marshal LEASE_RETURNED payload: %w", err)
 		}
 
+		sourceRef := fmt.Sprintf("lease-return:%d", lease.ID)
+		externalID := fmt.Sprintf("lease-return-%d", lease.ID)
+		if tok := strings.TrimSpace(opts.FormToken); tok != "" {
+			sourceRef = "lease-return:" + tok
+			externalID = "form-lease-return-" + tok
+		}
+
 		returnEventID, _, err := s.containerStore.AppendEvent(
 			ctx, tx, containerID, authorID,
 			"form",
-			fmt.Sprintf("lease-return:%d", lease.ID),
-			fmt.Sprintf("lease-return-%d", lease.ID),
+			sourceRef,
+			externalID,
 			domain.Event{
 				Type:     domain.EventLeaseReturned,
 				Planned:  domain.Actual,
@@ -543,7 +609,7 @@ func checkContainerEligibleForLease(ctx context.Context, tx *containers.Tx, cont
 	return nil
 }
 
-func checkLeaseIntervals(ctx context.Context, tx *containers.Tx, containerID int64, issuedDate time.Time, newRule domain.DayRule) error {
+func checkLeaseIntervals(ctx context.Context, tx *containers.Tx, containerID int64, issuedDate time.Time, _ domain.DayRule) error {
 	rows, err := tx.Query(ctx, `SELECT issued_on, returned_on, day_rule FROM leases WHERE container_id = $1`, containerID)
 	if err != nil {
 		return fmt.Errorf("query existing leases: %w", err)
@@ -561,15 +627,63 @@ func checkLeaseIntervals(ctx context.Context, tx *containers.Tx, containerID int
 		if exReturned != nil {
 			exEnd = *exReturned
 		}
-		rule := domain.DayRule(exRule)
-		if rule == domain.DayRuleBothEdgeDays || newRule == domain.DayRuleBothEdgeDays {
-			if domain.IntervalsOverlap(exIssued, exEnd, issuedDate, time.Time{}, domain.DayRuleBothEdgeDays) {
-				return ErrLeaseOverlap
+		// Соответствует DB trigger/EXCLUDE (0001_schema.sql): границы каждого
+		// существующего интервала определяются его собственным day_rule.
+		if domain.IntervalsOverlap(exIssued, exEnd, issuedDate, time.Time{}, domain.DayRule(exRule)) {
+			return ErrLeaseOverlap
+		}
+	}
+	return rows.Err()
+}
+
+// checkLateReturnConflict проверяет, не конфликтует ли date-only дата возврата
+// с более новыми событиями по осям location/load/tech. При конфликте возврат
+// отклоняется явной ошибкой ErrLateReturn без создания неразрешимого event_reviews.
+func checkLateReturnConflict(ctx context.Context, tx *containers.Tx, containerID int64, returnedDate time.Time, loc *time.Location) error {
+	var locEventID, loadEventID, techEventID *int64
+	err := tx.QueryRow(ctx, `
+SELECT location_event_id, load_event_id, tech_event_id
+FROM container_state
+WHERE container_id = $1`, containerID).Scan(&locEventID, &loadEventID, &techEventID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load container_state axis events: %w", err)
+	}
+
+	var ids []int64
+	for _, p := range []*int64{locEventID, loadEventID, techEventID} {
+		if p != nil && *p > 0 {
+			ids = append(ids, *p)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+
+	rows, err := tx.Query(ctx, `SELECT fact_date, date_only FROM container_events WHERE id = ANY($1)`, ids)
+	if err != nil {
+		return fmt.Errorf("query axis events for late return check: %w", err)
+	}
+	defer rows.Close()
+
+	retDayStart := calendarDateInLocation(returnedDate, loc)
+	for rows.Next() {
+		var factDate time.Time
+		var dateOnly bool
+		if err := rows.Scan(&factDate, &dateOnly); err != nil {
+			return fmt.Errorf("scan axis event: %w", err)
+		}
+		if dateOnly {
+			exDate := time.Date(factDate.UTC().Year(), factDate.UTC().Month(), factDate.UTC().Day(), 0, 0, 0, 0, time.UTC)
+			if returnedDate.Before(exDate) {
+				return fmt.Errorf("%w: return date %s precedes existing axis event %s", ErrLateReturn, returnedDate.Format("2006-01-02"), exDate.Format("2006-01-02"))
 			}
 			continue
 		}
-		if domain.IntervalsOverlap(exIssued, exEnd, issuedDate, time.Time{}, domain.DayRuleReturnDayFree) {
-			return ErrLeaseOverlap
+		if !factDate.In(loc).Before(retDayStart) {
+			return fmt.Errorf("%w: return date %s conflicts with datetime axis event %s", ErrLateReturn, returnedDate.Format("2006-01-02"), factDate.In(loc).Format(time.RFC3339))
 		}
 	}
 	return rows.Err()
