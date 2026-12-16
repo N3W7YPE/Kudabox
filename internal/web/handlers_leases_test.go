@@ -560,7 +560,11 @@ func TestLeaseBrowserFlowRBACCSRFAndStaleVersion(t *testing.T) {
 	if !strings.Contains(afterReturnCard, `data-availability-reason="awaiting_survey"`) {
 		t.Fatalf("card after return missing awaiting_survey")
 	}
-	v3 := parseOperationVersion(t, afterReturnCard)
+	var v3Int int64
+	if err := pool.QueryRow(ctx, `SELECT version FROM container_state WHERE container_id = $1`, containerID).Scan(&v3Int); err != nil {
+		t.Fatalf("load container_state version after return: %v", err)
+	}
+	v3 := strconv.FormatInt(v3Int, 10)
 
 	// Modified replay with current version -> 409; exact replay with current version -> 303.
 	resp = postForm(t, terminal, baseURL+returnPath, url.Values{
