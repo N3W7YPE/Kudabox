@@ -476,3 +476,100 @@ func TestRepairCompletionValidationReplayAndShareConfirmation(t *testing.T) {
 		t.Fatalf("confirmed zero share = share %v confirmed_at %v, want 0 confirmed", job.CompanyShareMinor, job.ShareConfirmedAt)
 	}
 }
+
+func createDateOnlyDamagedFixtureContainer(t *testing.T, env *inspectionEnv, number string) int64 {
+	t.Helper()
+	ctx := context.Background()
+	var containerID int64
+	if err := env.pool.QueryRow(ctx, `
+		INSERT INTO containers (container_number, size_type_code) VALUES ($1, '42G1') RETURNING id`, number).Scan(&containerID); err != nil {
+		t.Fatalf("insert container %s: %v", number, err)
+	}
+	northID := lookupRepairFacility(t, env.pool, "terminal-severny")
+	dispatcherID := lookupRepairUserID(t, env.pool, "dispatcher")
+	loc := time.FixedZone("Europe/Kaliningrad", 2*60*60)
+	nowLocal := time.Now().In(loc)
+	fact := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, time.UTC)
+	payload, err := json.Marshal(domain.InventoryConfirmedPayload{
+		LocationMode:   "at_facility",
+		FacilityID:     &northID,
+		LastFacilityID: &northID,
+		LoadStatus:     "empty",
+		TripStatus:     "none",
+		TechCondition:  "damaged",
+	})
+	if err != nil {
+		t.Fatalf("marshal date-only inventory payload: %v", err)
+	}
+	err = env.gateway.WithCommand(ctx, containerID, containers.Actor{ID: dispatcherID, Role: "dispatcher"}, func(tx *containers.Tx, locked containers.Container) error {
+		_, _, appendErr := env.containerSt.AppendEvent(ctx, tx, locked.ID, dispatcherID, "inventory", "date-only-"+number, "date-only-"+number, domain.Event{
+			Type:     domain.EventInventoryConfirmed,
+			Planned:  domain.Actual,
+			FactDate: fact,
+			DateOnly: true,
+			Reason:   "Date-only damaged today",
+			Payload:  payload,
+		})
+		return appendErr
+	})
+	if err != nil {
+		t.Fatalf("append date-only damaged event: %v", err)
+	}
+	return containerID
+}
+
+func countPendingRepairReviews(t *testing.T, pool *pgxpool.Pool, containerID int64) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM event_reviews WHERE container_id = $1 AND status = 'pending'`, containerID).Scan(&n); err != nil {
+		t.Fatalf("count pending repair reviews: %v", err)
+	}
+	return n
+}
+
+func TestRepairDispatchDateOnlyTodayCurrentTimeSkipsLateCheck(t *testing.T) {
+	env := openInspectionTestEnv(t)
+	ctx := context.Background()
+	contractorID := lookupRepairFacility(t, env.pool, "contractor-severny")
+
+	// Explicit historical/ambiguous dispatch still uses conservative late check
+	// and becomes a pending review with no active job.
+	explicitContainerID := createDateOnlyDamagedFixtureContainer(t, env, "CSQU3054383")
+	loc := time.FixedZone("Europe/Kaliningrad", 2*60*60)
+	nowLocal := time.Now().In(loc)
+	ambiguousAt := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 12, 0, 0, 0, loc).UTC()
+	if _, err := env.inspectionSt.DispatchRepair(ctx, explicitContainerID, contractorID, ambiguousAt, env.terminalID, "date-only-explicit-ambiguous"); !errors.Is(err, containers.ErrConflict) {
+		t.Fatalf("explicit ambiguous date-only DispatchRepair() error = %v, want containers.ErrConflict", err)
+	}
+	if got := countRepairJobs(t, env.pool, explicitContainerID); got != 0 {
+		t.Fatalf("repair jobs after explicit ambiguous dispatch = %d, want 0", got)
+	}
+	if got := countPendingRepairReviews(t, env.pool, explicitContainerID); got != 1 {
+		t.Fatalf("pending reviews after explicit ambiguous dispatch = %d, want 1", got)
+	}
+
+	// Blank/server-current dispatch is a current command: it skips the
+	// historical late check and succeeds the same day as date-only damaged.
+	currentContainerID := createDateOnlyDamagedFixtureContainer(t, env, "CSQU3050080")
+	eventsBefore := countTableRows(t, env.pool, "container_events")
+	jobID, err := env.inspectionSt.DispatchRepair(ctx, currentContainerID, contractorID, time.Time{}, env.terminalID, "date-only-current-blank")
+	if err != nil {
+		t.Fatalf("current-time DispatchRepair() on date-only damaged today error = %v", err)
+	}
+	if jobID <= 0 {
+		t.Fatalf("current-time DispatchRepair() job id = %d, want positive", jobID)
+	}
+	if got := countRepairJobs(t, env.pool, currentContainerID); got != 1 {
+		t.Fatalf("repair jobs after current-time dispatch = %d, want 1", got)
+	}
+	if got := countPendingRepairReviews(t, env.pool, currentContainerID); got != 0 {
+		t.Fatalf("pending reviews after current-time dispatch = %d, want 0", got)
+	}
+	if got := countTableRows(t, env.pool, "container_events"); got != eventsBefore+1 {
+		t.Fatalf("events after current-time dispatch = %d, want %d", got, eventsBefore+1)
+	}
+	tech, _, _, _, _ := readProjectionRepair(t, env.pool, currentContainerID)
+	if tech != "in_repair" {
+		t.Fatalf("tech condition after current-time dispatch = %q, want in_repair", tech)
+	}
+}

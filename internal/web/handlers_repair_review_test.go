@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -11,6 +12,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"kudabox/internal/containers"
+	"kudabox/internal/domain"
 )
 
 func insertPendingRepairReviewFixture(t *testing.T, pool *pgxpool.Pool, containerID int64, eventType, externalID string) int64 {
@@ -33,7 +37,7 @@ func TestRepairPendingReviewsRejectOnlyAndRecovery(t *testing.T) {
 	baseURL := startContainerTestServer(t, pool)
 	ctx := context.Background()
 
-	// Future damaged fact makes a normal current-time dispatch a late/T5 conflict.
+	// Future damaged fact makes an explicit current-time dispatch a late/T5 conflict.
 	containerID, _ := createInventoryFixtureContainer(t, env, "CSQU3054383", "at_facility", &env.northID, "empty", "none", "", "damaged", time.Now().UTC().Add(48*time.Hour))
 	eventsBeforeDispatch := countContainerEvents(t, pool, containerID)
 
@@ -47,9 +51,11 @@ func TestRepairPendingReviewsRejectOnlyAndRecovery(t *testing.T) {
 	_, cardBody := getWithClient(t, terminal, baseURL+"/containers/CSQU3054383")
 	version := parseOperationVersion(t, cardBody)
 	token := hiddenInputValue(t, cardBody, "form_token")
+	conflictDispatchAt := time.Now().In(operatorTimeLocation()).Format("2006-01-02T15:04")
 	resp, dispatchBody := postFormRead(t, terminal, baseURL+"/containers/CSQU3054383/repair/dispatch", url.Values{
 		"csrf_token":             {terminalCSRF},
 		"contractor_facility_id": {strconv.FormatInt(env.contractorID, 10)},
+		"dispatched_at":          {conflictDispatchAt},
 		"operation_version":      {version},
 		"form_token":             {token},
 	})
@@ -250,5 +256,302 @@ func TestRepairPendingReviewsRejectOnlyAndRecovery(t *testing.T) {
 	}
 	if got := countRepairJobsForContainer(t, pool, completedContainerID); got != 0 {
 		t.Fatalf("repair jobs after REPAIR_COMPLETED reject = %d, want 0", got)
+	}
+}
+
+func createDateOnlyInventoryFixtureContainer(t *testing.T, env *containerFixtureEnv, number string) int64 {
+	t.Helper()
+	containerID := createFixtureContainer(t, env.pool, number, "42G1")
+	loc := time.FixedZone("Europe/Kaliningrad", 2*60*60)
+	nowLocal := time.Now().In(loc)
+	fact := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, time.UTC)
+	appendFixtureEvent(t, env, containerID, env.dispatcherID, "inventory", "seed-date-only-"+number, "seed-date-only-"+number, domain.Event{
+		Type:     domain.EventInventoryConfirmed,
+		Planned:  domain.Actual,
+		FactDate: fact,
+		DateOnly: true,
+		Reason:   "Сверка на дату",
+		Payload: mustJSON(t, domain.InventoryConfirmedPayload{
+			LocationMode:   "at_facility",
+			FacilityID:     &env.northID,
+			LastFacilityID: &env.northID,
+			LoadStatus:     "empty",
+			TripStatus:     "none",
+			TechCondition:  "damaged",
+		}),
+	})
+	return containerID
+}
+
+func TestRepairDispatchDateOnlyTodayExplicitConflictThenCurrentRetry(t *testing.T) {
+	pool := startWebTestDB(t)
+	env := newWebFixtureEnv(t, pool)
+	baseURL := startContainerTestServer(t, pool)
+	ctx := context.Background()
+
+	containerID := createDateOnlyInventoryFixtureContainer(t, env, "CSQU3054383")
+	terminal := newBrowser()
+	loginClient(t, terminal, baseURL, "terminal", testDemoPassword)
+	terminalCSRF := sessionCSRFForUser(t, pool, "terminal")
+	dispatcher := newBrowser()
+	loginClient(t, dispatcher, baseURL, "dispatcher", testDemoPassword)
+	dispatcherCSRF := sessionCSRFForUser(t, pool, "dispatcher")
+
+	loc := time.FixedZone("Europe/Kaliningrad", 2*60*60)
+	nowLocal := time.Now().In(loc)
+	explicitSameDay := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 12, 0, 0, 0, loc).Format("2006-01-02T15:04")
+
+	_, cardBody := getWithClient(t, terminal, baseURL+"/containers/CSQU3054383")
+	version := parseOperationVersion(t, cardBody)
+	token := hiddenInputValue(t, cardBody, "form_token")
+	resp, conflictBody := postFormRead(t, terminal, baseURL+"/containers/CSQU3054383/repair/dispatch", url.Values{
+		"csrf_token":             {terminalCSRF},
+		"contractor_facility_id": {strconv.FormatInt(env.contractorID, 10)},
+		"dispatched_at":          {explicitSameDay},
+		"operation_version":      {version},
+		"form_token":             {token},
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("explicit same-day dispatch status = %d, want 409; body=%s", resp.StatusCode, conflictBody)
+	}
+	var reviewID int64
+	var reviewType, reviewStatus string
+	if err := pool.QueryRow(ctx, `
+		SELECT id, COALESCE(candidate_payload->>'event_type', ''), status
+		FROM event_reviews
+		WHERE container_id = $1 AND status = 'pending'
+		ORDER BY id DESC LIMIT 1`, containerID).Scan(&reviewID, &reviewType, &reviewStatus); err != nil {
+		t.Fatalf("load explicit ambiguous pending review: %v", err)
+	}
+	if reviewType != "REPAIR_DISPATCHED" || reviewStatus != "pending" {
+		t.Fatalf("explicit ambiguous review = type %q status %q, want REPAIR_DISPATCHED/pending", reviewType, reviewStatus)
+	}
+	if got := countRepairJobsForContainer(t, pool, containerID); got != 0 {
+		t.Fatalf("repair jobs after explicit ambiguous dispatch = %d, want 0", got)
+	}
+	var effectiveReason string
+	if err := pool.QueryRow(ctx, `SELECT availability_reason FROM container_availability WHERE container_id = $1`, containerID).Scan(&effectiveReason); err != nil {
+		t.Fatalf("read effective availability after explicit ambiguous dispatch: %v", err)
+	}
+	if effectiveReason != "needs_review" {
+		t.Fatalf("effective availability after explicit ambiguous dispatch = %q, want needs_review", effectiveReason)
+	}
+
+	// Explicit ambiguous dispatch stays reject-only on the card.
+	_, dispatcherCard := getWithClient(t, dispatcher, baseURL+"/containers/CSQU3054383")
+	for _, want := range []string{
+		`data-review-event-type="REPAIR_DISPATCHED"`,
+		`data-review-reject-only="true"`,
+		fmt.Sprintf(`action="/reviews/%d/reject"`, reviewID),
+	} {
+		if !strings.Contains(dispatcherCard, want) {
+			t.Errorf("explicit ambiguous dispatcher card missing %q", want)
+		}
+	}
+	if strings.Contains(dispatcherCard, fmt.Sprintf(`action="/reviews/%d/accept"`, reviewID)) {
+		t.Errorf("explicit ambiguous dispatcher card unexpectedly renders accept form")
+	}
+	resp = postForm(t, dispatcher, baseURL+fmt.Sprintf("/reviews/%d/reject", reviewID), url.Values{
+		"csrf_token": {dispatcherCSRF},
+		"reason":     {"Отклоняю явную дату в тот же день"},
+		"return_to":  {"/containers/CSQU3054383"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("explicit ambiguous review reject status = %d, want 303", resp.StatusCode)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM event_reviews WHERE id = $1`, reviewID).Scan(&reviewStatus); err != nil {
+		t.Fatalf("reload rejected explicit ambiguous review: %v", err)
+	}
+	if reviewStatus != "rejected" {
+		t.Fatalf("explicit ambiguous review status = %q, want rejected", reviewStatus)
+	}
+	if err := pool.QueryRow(ctx, `SELECT availability_reason FROM container_availability WHERE container_id = $1`, containerID).Scan(&effectiveReason); err != nil {
+		t.Fatalf("read effective availability after reject: %v", err)
+	}
+	if effectiveReason == "needs_review" {
+		t.Fatalf("availability still needs_review after rejecting explicit ambiguous dispatch")
+	}
+
+	// Blank/server-current dispatch on the same date-only damaged container
+	// succeeds as a current command without another pending review.
+	_, retryCard := getWithClient(t, terminal, baseURL+"/containers/CSQU3054383")
+	retryVersion := parseOperationVersion(t, retryCard)
+	resp, retryBody := postFormRead(t, terminal, baseURL+"/containers/CSQU3054383/repair/dispatch", url.Values{
+		"csrf_token":             {terminalCSRF},
+		"contractor_facility_id": {strconv.FormatInt(env.contractorID, 10)},
+		"operation_version":      {retryVersion},
+		"form_token":             {"date-only-current-retry-token"},
+	})
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/containers/CSQU3054383" {
+		t.Fatalf("blank current dispatch retry on date-only damaged = %d Location=%q; body=%s", resp.StatusCode, resp.Header.Get("Location"), retryBody)
+	}
+	if got := countRepairJobsForContainer(t, pool, containerID); got != 1 {
+		t.Fatalf("repair jobs after blank current retry = %d, want 1", got)
+	}
+	var techCondition string
+	if err := pool.QueryRow(ctx, `SELECT tech_condition FROM container_state WHERE container_id = $1`, containerID).Scan(&techCondition); err != nil {
+		t.Fatalf("read tech condition after blank current retry: %v", err)
+	}
+	if techCondition != "in_repair" {
+		t.Fatalf("tech condition after blank current retry = %q, want in_repair", techCondition)
+	}
+	var pendingCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM event_reviews WHERE container_id = $1 AND status = 'pending'`, containerID).Scan(&pendingCount); err != nil {
+		t.Fatalf("count pending reviews after blank current retry: %v", err)
+	}
+	if pendingCount != 0 {
+		t.Fatalf("pending reviews after blank current retry = %d, want 0", pendingCount)
+	}
+	var dispatchEvents int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM container_events WHERE container_id = $1 AND event_type = 'REPAIR_DISPATCHED'`, containerID).Scan(&dispatchEvents); err != nil {
+		t.Fatalf("count REPAIR_DISPATCHED events after retry: %v", err)
+	}
+	if dispatchEvents != 1 {
+		t.Fatalf("REPAIR_DISPATCHED events after retry = %d, want 1", dispatchEvents)
+	}
+}
+
+func TestRepairCompletionConflictMessageAndState(t *testing.T) {
+	pool := startWebTestDB(t)
+	env := newWebFixtureEnv(t, pool)
+	baseURL := startContainerTestServer(t, pool)
+	ctx := context.Background()
+
+	containerID, _ := createInventoryFixtureContainer(t, env, "CSQU3054383", "at_facility", &env.northID, "empty", "none", "", "damaged", time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
+	terminal := newBrowser()
+	loginClient(t, terminal, baseURL, "terminal", testDemoPassword)
+	terminalCSRF := sessionCSRFForUser(t, pool, "terminal")
+
+	_, cardBody := getWithClient(t, terminal, baseURL+"/containers/CSQU3054383")
+	version := parseOperationVersion(t, cardBody)
+	token := hiddenInputValue(t, cardBody, "form_token")
+	resp := postForm(t, terminal, baseURL+"/containers/CSQU3054383/repair/dispatch", url.Values{
+		"csrf_token":             {terminalCSRF},
+		"contractor_facility_id": {strconv.FormatInt(env.contractorID, 10)},
+		"dispatched_at":          {"2026-12-11T09:00"},
+		"operation_version":      {version},
+		"form_token":             {token},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("setup dispatch status = %d, want 303", resp.StatusCode)
+	}
+	var jobID, dispatchEventID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM repair_jobs WHERE container_id = $1 AND completed_at IS NULL`, containerID).Scan(&jobID); err != nil {
+		t.Fatalf("load job for completion conflict: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT id FROM container_events
+		WHERE container_id = $1 AND event_type = 'REPAIR_DISPATCHED'
+		ORDER BY id DESC LIMIT 1`, containerID).Scan(&dispatchEventID); err != nil {
+		t.Fatalf("load dispatch event for correction fixture: %v", err)
+	}
+
+	// Append two confirmed later corrections so the active repair's tech
+	// provenance is newer than the attempted completion time; this yields a
+	// realistic conservative late fact conflict on REPAIR_COMPLETED.
+	appendCorrection := func(fact time.Time, techCondition, externalID string) {
+		t.Helper()
+		payload, err := json.Marshal(domain.CorrectionPayload{
+			TargetEventID:  dispatchEventID,
+			LocationMode:   "at_facility",
+			FacilityID:     &env.northID,
+			LastFacilityID: &env.northID,
+			LoadStatus:     "empty",
+			TripStatus:     "none",
+			TripNumber:     "",
+			TechCondition:  techCondition,
+		})
+		if err != nil {
+			t.Fatalf("marshal correction fixture payload: %v", err)
+		}
+		err = env.gateway.WithCommand(ctx, containerID, containers.Actor{ID: env.dispatcherID, Role: RoleDispatcher}, func(tx *containers.Tx, locked containers.Container) error {
+			_, _, appendErr := env.store.AppendEvent(ctx, tx, locked.ID, env.dispatcherID, "form", externalID, externalID, domain.Event{
+				Type:     domain.EventCorrection,
+				Planned:  domain.Actual,
+				FactDate: fact,
+				Reason:   "Подтверждённая корректировка перед завершением ремонта",
+				Payload:  payload,
+			})
+			return appendErr
+		})
+		if err != nil {
+			t.Fatalf("append correction fixture %s: %v", externalID, err)
+		}
+	}
+	appendCorrection(time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC), "damaged", "fixture-repair-completion-correction-1")
+	appendCorrection(time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC), "in_repair", "fixture-repair-completion-correction-2")
+
+	var techCondition string
+	if err := pool.QueryRow(ctx, `SELECT tech_condition FROM container_state WHERE container_id = $1`, containerID).Scan(&techCondition); err != nil {
+		t.Fatalf("read tech condition before completion conflict: %v", err)
+	}
+	if techCondition != "in_repair" {
+		t.Fatalf("tech condition before completion conflict = %q, want in_repair", techCondition)
+	}
+	eventsBeforeConflict := countContainerEvents(t, pool, containerID)
+
+	_, completionCard := getWithClient(t, terminal, baseURL+"/containers/CSQU3054383")
+	completionVersion := parseOperationVersion(t, completionCard)
+	resp, conflictBody := postFormRead(t, terminal, baseURL+"/repair/"+strconv.FormatInt(jobID, 10)+"/complete", url.Values{
+		"csrf_token":          {terminalCSRF},
+		"operation_version":   {completionVersion},
+		"form_token":          {"completion-late-conflict-token"},
+		"result_condition":    {"ok"},
+		"completed_at":        {"2026-12-11T12:00"},
+		"cost_minor":          {"600000"},
+		"payer":               {"ООО Компания"},
+		"company_share_minor": {""},
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("late completion status = %d, want 409; body=%s", resp.StatusCode, conflictBody)
+	}
+	for _, want := range []string{
+		"Завершение ремонта передано на сверку",
+		"не завершена",
+		"до решения по сверке",
+	} {
+		if !strings.Contains(conflictBody, want) {
+			t.Errorf("completion conflict body missing %q: %s", want, conflictBody)
+		}
+	}
+	if strings.Contains(conflictBody, "активная заявка в ремонт не создана") {
+		t.Errorf("completion conflict body used misleading dispatch message: %s", conflictBody)
+	}
+
+	var pendingType, pendingStatus string
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(candidate_payload->>'event_type', ''), status
+		FROM event_reviews
+		WHERE container_id = $1 AND status = 'pending'
+		ORDER BY id DESC LIMIT 1`, containerID).Scan(&pendingType, &pendingStatus); err != nil {
+		t.Fatalf("load completion conflict pending review: %v", err)
+	}
+	if pendingType != "REPAIR_COMPLETED" || pendingStatus != "pending" {
+		t.Fatalf("completion conflict review = type %q status %q, want REPAIR_COMPLETED/pending", pendingType, pendingStatus)
+	}
+	var completedAt *time.Time
+	if err := pool.QueryRow(ctx, `SELECT completed_at FROM repair_jobs WHERE id = $1`, jobID).Scan(&completedAt); err != nil {
+		t.Fatalf("load job after completion conflict: %v", err)
+	}
+	if completedAt != nil {
+		t.Fatalf("job completed_at after completion conflict = %v, want NULL (changes rolled back)", completedAt)
+	}
+	if err := pool.QueryRow(ctx, `SELECT tech_condition FROM container_state WHERE container_id = $1`, containerID).Scan(&techCondition); err != nil {
+		t.Fatalf("read tech condition after completion conflict: %v", err)
+	}
+	if techCondition != "in_repair" {
+		t.Fatalf("tech condition after completion conflict = %q, want in_repair", techCondition)
+	}
+	if got := countContainerEvents(t, pool, containerID); got != eventsBeforeConflict {
+		t.Fatalf("events after completion conflict = %d, want %d", got, eventsBeforeConflict)
+	}
+	var effectiveReason string
+	if err := pool.QueryRow(ctx, `SELECT availability_reason FROM container_availability WHERE container_id = $1`, containerID).Scan(&effectiveReason); err != nil {
+		t.Fatalf("read effective availability after completion conflict: %v", err)
+	}
+	if effectiveReason != "needs_review" {
+		t.Fatalf("effective availability after completion conflict = %q, want needs_review", effectiveReason)
 	}
 }

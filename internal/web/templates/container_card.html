@@ -513,7 +513,7 @@
       <div class="field">
         <label for="repair_dispatched_at">Дата и время передачи</label>
         <input id="repair_dispatched_at" name="dispatched_at" type="datetime-local" value="{{.RepairDispatchForm.DispatchedAt}}">
-        <p class="hint">Если пусто — будет записано текущее время.</p>
+        <p class="hint">Если пусто — будет записано текущее серверное время как время текущей команды. Явно указанное время проверяется на поздний или неоднозначный факт и при необходимости отправляется на сверку.</p>
       </div>
       <button type="submit" class="primary">Передать в ремонт</button>
     </form>
@@ -574,6 +574,8 @@
       {{if $.Finance.Visible}}
         {{if .CostKnown}}
         <p>Стоимость: <data value="{{.CostMinor}}">{{.CostText}}</data>{{if .Payer}} · Плательщик: {{.Payer}}{{end}}</p>
+        {{else if .Completed}}
+        <p>Стоимость не указана{{if .Payer}} · Плательщик: {{.Payer}}{{end}}</p>
         {{end}}
         {{if .ShareConfirmed}}
         <p>Доля компании подтверждена: <data value="{{.ShareMinor}}">{{.ShareText}}</data></p>

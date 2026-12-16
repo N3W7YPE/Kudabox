@@ -187,7 +187,14 @@ func (s *Store) DispatchRepairWithOptions(ctx context.Context, containerID, cont
 		if err != nil {
 			return fmt.Errorf("marshal REPAIR_DISPATCHED payload: %w", err)
 		}
-		if _, _, err := s.containerStore.AppendEvent(
+		appendEvent := s.containerStore.AppendEvent
+		if !providedAt {
+			// Server-current dispatch is a current command (same-day date-only
+			// damaged precondition is valid); explicit/historical times keep
+			// conservative late/ambiguous review behavior.
+			appendEvent = s.containerStore.AppendCurrentEvent
+		}
+		if _, _, err := appendEvent(
 			ctx, tx, containerID, authorID, "form", sourceRef, externalID,
 			domain.Event{
 				Type:     domain.EventRepairDispatched,

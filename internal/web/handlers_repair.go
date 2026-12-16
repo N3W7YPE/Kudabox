@@ -381,8 +381,14 @@ func (h *repairHandlers) respondRepairCommandError(w http.ResponseWriter, r *htt
 	case errors.Is(err, containers.ErrNotFound), errors.Is(err, inspections.ErrNotFound):
 		http.NotFound(w, r)
 	case errors.Is(err, containers.ErrConflict):
-		h.renderRepairFormError(w, r, number, role, forms, formKey, http.StatusConflict,
-			"Запись передана на сверку: активная заявка в ремонт не создана, состояние контейнера не изменено")
+		message := "Запись передана на сверку: активная заявка в ремонт не создана, состояние контейнера не изменено"
+		switch formKey {
+		case "repair-complete":
+			message = "Завершение ремонта передано на сверку: активная заявка не завершена и не изменена, состояние контейнера не применено до решения по сверке"
+		case "repair-confirm-share":
+			message = "Подтверждение доли компании передано на сверку: изменения плательщика и доли не применены до решения по сверке"
+		}
+		h.renderRepairFormError(w, r, number, role, forms, formKey, http.StatusConflict, message)
 	case errors.Is(err, containers.ErrDuplicate):
 		h.renderRepairFormError(w, r, number, role, forms, formKey, http.StatusConflict, "Такая запись уже существует")
 	case errors.Is(err, inspections.ErrRepairConflict):

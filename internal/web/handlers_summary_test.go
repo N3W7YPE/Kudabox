@@ -296,6 +296,8 @@ func TestRepairWorkflowHTTPAndSummaryExpenseConfirmation(t *testing.T) {
 		`name="operation_version"`,
 		`name="form_token"`,
 		"Передача в ремонт",
+		"текущее серверное время",
+		"поздний или неоднозначный факт",
 	} {
 		if !strings.Contains(cardBody, want) {
 			t.Errorf("terminal damaged card missing %q", want)
@@ -755,6 +757,7 @@ func TestRepairWorkflowHTTPAndSummaryExpenseConfirmation(t *testing.T) {
 	resp = postForm(t, terminal, baseURL+"/containers/TGHU1234567/repair/dispatch", url.Values{
 		"csrf_token":             {terminalConflictCSRF},
 		"contractor_facility_id": {strconv.FormatInt(env.contractorID, 10)},
+		"dispatched_at":          {time.Now().In(operatorTimeLocation()).Format("2006-01-02T15:04")},
 		"operation_version":      {conflictVersion},
 		"form_token":             {"conflict-dispatch-token"},
 	})
