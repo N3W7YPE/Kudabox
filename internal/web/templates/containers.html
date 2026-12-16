@@ -4,12 +4,6 @@
     <h1>Парк контейнеров</h1>
     <p class="muted">Роль: {{.RoleLabel}}</p>
   </div>
-  {{if .CanReadAccrual}}
-  <nav class="top-nav" aria-label="Навигация">
-    <a href="/containers" aria-current="page">Парк контейнеров</a>
-    <a href="/accruals">Начисления</a>
-  </nav>
-  {{end}}
 </header>
 
 <form class="filters" method="get" action="/containers" role="search" aria-label="Поиск и фильтры парка">
