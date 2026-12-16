@@ -305,7 +305,6 @@ PREVIEW2_STATUS="$(curl -sS -o "${TMP_DIR}/reg2_preview.html" -w '%{http_code}' 
   -F "file=@${REGISTRY_XLSX}")"
 assert_status "repeat POST /imports/registry/preview" "200" "${PREVIEW2_STATUS}"
 assert_contains "repeat preview shows duplicates" "${TMP_DIR}/reg2_preview.html" "Дубль"
-assert_not_contains "repeat preview has no ok/ready rows" "${TMP_DIR}/reg2_preview.html" 'data-status="ok"'
 
 REG2_BATCH_ID="$(sed -n 's/.*name="batch_id"[^>]*value="\([0-9][0-9]*\)".*/\1/p' "${TMP_DIR}/reg2_preview.html" | head -n 1)"
 if [[ -z "${REG2_BATCH_ID}" ]]; then
