@@ -11,11 +11,16 @@
 | `docs/research/market-addendum.md` | Конкуренты: RBS TOPS, Navis, GoFreight, LogPark, Krak Stack и др. |
 | `docs/research/tech-stack-go.md` | Сравнение технических решений для Go (основание ADR-0002) |
 | `docs/research/ux-user-evidence.md` | Свидетельства пользователей и UX-матрица |
+| `docs/research/ui-ux-visual-benchmark.md` | Визуальный и UX-бенчмарк, антислоп-чеклист, WPA (черновик для обсуждения) |
+| `docs/research/ui-ux-audit-and-directions.md` | Аудит текущего UI/UX, три направления редизайна, контракты и handoff (черновик для обсуждения) |
+| `docs/research/ai-market-landscape.md` | ИИ в контейнерной логистике, российском B2B и 1С; Bitrix24 CoPilot/Марта, спрос, 152-ФЗ (черновик для обсуждения) |
+| `docs/research/ai-opportunities-kudabox.md` | Карта ИИ-возможностей Kudabox: боли ролей, 10 кандидатов, guardrails, шорт-лист (черновик для обсуждения) |
 | `docs/research/1c-fresh-and-accounting.md` | 1С:Фреш, OData, заглушка (с примерами), договорные правила аренды |
 | `docs/research/operator-open-questions.md` | Открытые вопросы к оператору и порядок сверки (пробный запуск) |
 | `docs/decisions/ADR-0001…0004` | Концепция, стек, журнал+проекция, настраиваемые правила |
 | `docs/product/concept.md` | Утверждённая концепция (гибрид A + очередь исключений) |
 | `docs/product/mvp-scope.md` | Границы объёма: 5 ярусов, срок ~3 дня |
+| `docs/product/ui-ux-ai-nomination-brief.md` | Сводка UI/UX + ИИ + попадание под номинации; открытые решения для команды (черновик для обсуждения) |
 | `docs/domain/domain-model.md` | Сущности, типы событий, инварианты, процессы, матрица переходов |
 | `docs/architecture/architecture.md` | Архитектура, структура репозитория, механизмы |
 | `docs/development/roadmap.md` | Дорожная карта на 3 дня |
