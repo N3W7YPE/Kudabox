@@ -557,10 +557,18 @@ RETURNING id`).Scan(&zeroContainerID); err != nil {
 		t.Fatalf("RefreshStatus(missing local record) = %v, want ErrNotFound", err)
 	}
 
-	// Create local exchange record via fail-before-persist, then refresh -> ErrRemoteNotFound and DocumentMissing.
-	// Simulate local record when remote mock has empty directory.
-	if _, err := svc.Send(ctx, nonZeroID); err != nil {
-		t.Fatalf("Send(nonZeroID): %v", err)
+	// Create local exchange record via lost/failed HTTP (document_state remains unknown),
+	// then refresh against empty mock -> ErrRemoteNotFound and DocumentMissing.
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer failSrv.Close()
+	svcFail, err := NewService(pool, Config{Mode: ModeMock, MockURL: failSrv.URL})
+	if err != nil {
+		t.Fatalf("NewService(fail): %v", err)
+	}
+	if _, err := svcFail.Send(ctx, nonZeroID); !errors.Is(err, ErrNeedsReconciliation) {
+		t.Fatalf("Send(nonZeroID to failing mock) = %v, want ErrNeedsReconciliation", err)
 	}
 	emptyDir := t.TempDir()
 	emptyMock := newPersistentMock(t, emptyDir)
