@@ -16,6 +16,7 @@ var configEnvKeys = []string{
 	"LEGACY_1C_URL",
 	"LEGACY_1C_USER",
 	"LEGACY_1C_PASSWORD",
+	"LEGACY_1C_EXTERNAL_FIELD",
 }
 
 const validConfigYAML = `database_url: postgres://kudabox:kudabox@localhost:5432/kudabox?sslmode=disable
@@ -162,6 +163,7 @@ func TestLoadLiveValid(t *testing.T) {
 	t.Setenv("LEGACY_1C_URL", "https://1c.example.invalid/odata/standard.odata")
 	t.Setenv("LEGACY_1C_USER", "demo-service-user")
 	t.Setenv("LEGACY_1C_PASSWORD", "synthetic-demo-password")
+	t.Setenv("LEGACY_1C_EXTERNAL_FIELD", "CustomExternalKey")
 	t.Setenv("MOCK1C_URL", "")
 
 	path := writeConfig(t, validConfigYAML)
@@ -174,6 +176,9 @@ func TestLoadLiveValid(t *testing.T) {
 	}
 	if cfg.Legacy1C.URL == "" || cfg.Legacy1C.User == "" || cfg.Legacy1C.Password == "" {
 		t.Errorf("Legacy1C = %+v, want all fields populated", cfg.Legacy1C)
+	}
+	if cfg.Legacy1C.ExternalField != "CustomExternalKey" {
+		t.Errorf("Legacy1C.ExternalField = %q, want CustomExternalKey", cfg.Legacy1C.ExternalField)
 	}
 }
 

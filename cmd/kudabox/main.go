@@ -18,6 +18,8 @@ import (
 	"kudabox/internal/config"
 	"kudabox/internal/containers"
 	"kudabox/internal/db"
+	"kudabox/internal/exchange"
+	"kudabox/internal/leases"
 	"kudabox/internal/web"
 )
 
@@ -29,8 +31,21 @@ func main() {
 	}
 }
 
-func webDeps(cfg config.Config, pool *pgxpool.Pool) web.Deps {
+func webDeps(cfg config.Config, pool *pgxpool.Pool) (web.Deps, error) {
 	store := containers.NewStore(pool)
+	gw := containers.NewGateway(pool, store)
+	exSvc, err := exchange.NewService(pool, exchange.Config{
+		Mode:          exchange.Mode(cfg.IntegrationMode),
+		MockURL:       cfg.Mock1CURL,
+		LiveBaseURL:   cfg.Legacy1C.URL,
+		LiveUsername:  cfg.Legacy1C.User,
+		LivePassword:  cfg.Legacy1C.Password,
+		LiveEntitySet: "Document_СчетНаОплатуПокупателю",
+		ExternalField: cfg.Legacy1C.ExternalField,
+	})
+	if err != nil {
+		return web.Deps{}, fmt.Errorf("init exchange service: %w", err)
+	}
 	return web.Deps{
 		ListenAddr: cfg.ListenAddr,
 		CheckReady: func(checkCtx context.Context) error {
@@ -38,9 +53,11 @@ func webDeps(cfg config.Config, pool *pgxpool.Pool) web.Deps {
 		},
 		DB:       pool,
 		Store:    store,
-		Gateway:  containers.NewGateway(pool, store),
+		Gateway:  gw,
+		Leases:   leases.NewStore(pool, gw, store, leases.DefaultTerms()),
+		Exchange: exSvc,
 		PhotoDir: cfg.PhotoDir,
-	}
+	}, nil
 }
 
 func run() error {
@@ -71,7 +88,11 @@ func run() error {
 		return fmt.Errorf("migrate database: %w", err)
 	}
 
-	srv := web.New(webDeps(cfg, pool))
+	deps, err := webDeps(cfg, pool)
+	if err != nil {
+		return err
+	}
+	srv := web.New(deps)
 
 	errCh := make(chan error, 1)
 	go func() {

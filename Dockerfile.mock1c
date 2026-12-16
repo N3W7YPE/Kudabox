@@ -1,0 +1,12 @@
+FROM golang:1.27.5-alpine AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY cmd/mock1c ./cmd/mock1c
+RUN CGO_ENABLED=0 GOOS=linux go build -o /out/mock1c ./cmd/mock1c
+
+FROM alpine:3.21
+WORKDIR /app
+COPY --from=builder /out/mock1c /app/mock1c
+RUN mkdir -p /app/data/mock1c
+EXPOSE 8081
+ENTRYPOINT ["/app/mock1c"]

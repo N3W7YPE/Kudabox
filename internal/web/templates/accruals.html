@@ -2,7 +2,14 @@
 <section class="page-header">
   <div>
     <h1>Начисления по аренде</h1>
-    <p class="subtitle">Исходные и корректирующие начисления в копейках с фиксацией условий аренды.</p>
+    <p class="subtitle">
+      Исходные и корректирующие начисления в копейках с фиксацией условий аренды.
+      {{if eq .IntegrationMode "mock"}}
+      <span class="badge badge-mock" data-integration-mode="mock">Режим 1С: mock (демо-заглушка)</span>
+      {{else if eq .IntegrationMode "live"}}
+      <span class="badge badge-live" data-integration-mode="live">Режим 1С: live</span>
+      {{end}}
+    </p>
     {{if .RoleLabel}}<p class="muted">Роль: {{.RoleLabel}}</p>{{end}}
   </div>
   <nav class="top-nav" aria-label="Навигация">
@@ -50,6 +57,8 @@
         <th>Итого</th>
         <th>События</th>
         <th>Правила</th>
+        <th>Обмен с 1С</th>
+        {{if .CanExchange}}<th>Действия 1С</th>{{end}}
       </tr>
     </thead>
     <tbody>
@@ -66,6 +75,39 @@
         <td><strong>{{.TotalText}}</strong></td>
         <td>{{if .IssueEventID}}<a href="/containers/{{.ContainerNumber}}#event-{{.IssueEventID}}">Выдача №{{.IssueEventID}}</a>{{end}}{{if and .IssueEventID .ReturnEventID}} · {{end}}{{if .ReturnEventID}}<a href="/containers/{{.ContainerNumber}}#event-{{.ReturnEventID}}">Возврат №{{.ReturnEventID}}</a>{{end}}</td>
         <td>{{.DayRuleLabel}}, {{.VatModeLabel}} ({{.TermsVersion}})</td>
+        <td>
+          {{if .HasExchange}}
+            <div><strong>{{.DocumentStatusLabel}}</strong> ({{.TransportStatusLabel}})</div>
+            <div><small>Режим: {{.ExchangeMode}} · Корр. ID: <code>{{.CorrelationID}}</code></small></div>
+            {{if .FirstInvoiceNumber}}
+              <div><small>Счёт: {{.CurrentInvoiceNumber}}{{if ne .FirstInvoiceNumber .CurrentInvoiceNumber}} (первый: {{.FirstInvoiceNumber}}){{end}}</small></div>
+            {{end}}
+          {{else}}
+            <small>Не отправлялось</small>
+          {{end}}
+        </td>
+        {{if $.CanExchange}}
+        <td>
+          {{if .CanSendExchange}}
+          <form method="post" action="/accruals/{{.ID}}/exchange/send" style="display:inline">
+            <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+            <input type="hidden" name="operation_version" value="{{.OperationVersion}}">
+            <input type="hidden" name="form_token" value="{{$.FormToken}}">
+            <button type="submit">Передать в 1С</button>
+          </form>
+          {{else}}
+          <span class="muted">Нулевое начисление (в 1С не передаётся)</span>
+          {{end}}
+          {{if .HasExchange}}
+          <form method="post" action="/accruals/{{.ID}}/exchange/refresh" style="display:inline">
+            <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+            <input type="hidden" name="operation_version" value="{{.OperationVersion}}">
+            <input type="hidden" name="form_token" value="{{$.FormToken}}">
+            <button type="submit">Обновить статус</button>
+          </form>
+          {{end}}
+        </td>
+        {{end}}
       </tr>
       {{end}}
     </tbody>

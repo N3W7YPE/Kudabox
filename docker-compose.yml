@@ -16,10 +16,29 @@ services:
       start_period: 5s
     restart: unless-stopped
 
+  mock-1c:
+    build:
+      context: .
+      dockerfile: Dockerfile.mock1c
+    environment:
+      MOCK1C_LISTEN_ADDR: ":8081"
+      MOCK1C_DATA_DIR: /app/data/mock1c
+    volumes:
+      - mockdata:/app/data/mock1c
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8081/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
   app:
     build: .
     depends_on:
       postgres:
+        condition: service_healthy
+      mock-1c:
         condition: service_healthy
     environment:
       # Compose default host is postgres; localhost applies only to a host process outside Compose.
@@ -27,10 +46,11 @@ services:
       LISTEN_ADDR: ${LISTEN_ADDR:-:8080}
       PHOTO_DIR: ${PHOTO_DIR:-./data/photos}
       INTEGRATION_MODE: ${INTEGRATION_MODE:-mock}
-      MOCK1C_URL: ${MOCK1C_URL:-http://mock-1c.invalid:8080}
+      MOCK1C_URL: ${MOCK1C_URL:-http://mock-1c:8081}
       LEGACY_1C_URL: ${LEGACY_1C_URL:-}
       LEGACY_1C_USER: ${LEGACY_1C_USER:-}
       LEGACY_1C_PASSWORD: ${LEGACY_1C_PASSWORD:-}
+      LEGACY_1C_EXTERNAL_FIELD: ${LEGACY_1C_EXTERNAL_FIELD:-}
     ports:
       - "127.0.0.1:${APP_PORT:-8080}:8080"
     volumes:
@@ -40,3 +60,4 @@ services:
 volumes:
   pgdata:
   photos:
+  mockdata:

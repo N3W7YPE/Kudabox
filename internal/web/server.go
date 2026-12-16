@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"kudabox/internal/containers"
+	"kudabox/internal/exchange"
 	"kudabox/internal/imports"
 	"kudabox/internal/leases"
 )
@@ -35,6 +36,8 @@ type Deps struct {
 	Gateway *containers.Gateway
 	// Leases задаёт хранилище аренды и начислений.
 	Leases *leases.Store
+	// Exchange задаёт сервис обмена с 1С (mock или live).
+	Exchange *exchange.Service
 	// PhotoDir задаёт закрытый каталог фото (вне web-root).
 	PhotoDir string
 	// SessionTTL задаёт срок жизни сессии; 0 означает 12 часов.
@@ -104,6 +107,10 @@ func routesMux(deps Deps) *http.ServeMux {
 	mux.Handle("POST /containers/{number}/lease/issue", RequireRole(ActionIssueLease)(http.HandlerFunc(leaseHandler.handleIssueLease)))
 	mux.Handle("POST /leases/{id}/return", RequireRole(ActionReturnLease)(http.HandlerFunc(leaseHandler.handleReturnLease)))
 	mux.Handle("GET /accruals", RequireRole(ActionReadAccrual)(http.HandlerFunc(leaseHandler.handleListAccruals)))
+
+	exchangeHandler := newExchangeHandlers(deps, leaseHandler)
+	mux.Handle("POST /accruals/{id}/exchange/send", RequireRole(ActionSendExchange)(http.HandlerFunc(exchangeHandler.handleSendExchange)))
+	mux.Handle("POST /accruals/{id}/exchange/refresh", RequireRole(ActionRefreshExchange)(http.HandlerFunc(exchangeHandler.handleRefreshExchange)))
 
 	mux.Handle("GET /static/", staticFileServer())
 	return mux
