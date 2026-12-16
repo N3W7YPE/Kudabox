@@ -1280,6 +1280,113 @@ func parseAxisFormState(r *http.Request, includeTech bool) (inventoryFormState, 
 	return state, nil
 }
 
+type currentOperationalAxes struct {
+	LocationMode   string
+	FacilityID     *int64
+	LastFacilityID *int64
+	LoadStatus     string
+	TripStatus     string
+	TripNumber     string
+}
+
+func loadCurrentOperationalAxes(ctx context.Context, tx *containers.Tx, containerID int64) (currentOperationalAxes, error) {
+	state := currentOperationalAxes{
+		LocationMode: "unknown",
+		LoadStatus:   "unknown",
+		TripStatus:   "none",
+	}
+	err := tx.QueryRow(ctx, `
+		SELECT COALESCE(location_mode, 'unknown'), facility_id, last_facility_id,
+		       COALESCE(load_status, 'unknown'), COALESCE(trip_status, 'none'), COALESCE(trip_number, '')
+		FROM container_state WHERE container_id = $1`, containerID).Scan(
+		&state.LocationMode, &state.FacilityID, &state.LastFacilityID,
+		&state.LoadStatus, &state.TripStatus, &state.TripNumber,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return state, nil
+	}
+	if err != nil {
+		return currentOperationalAxes{}, fmt.Errorf("load current operational axes: %w", err)
+	}
+	if state.LocationMode == "" {
+		state.LocationMode = "unknown"
+	}
+	if state.LoadStatus == "" {
+		state.LoadStatus = "unknown"
+	}
+	if state.TripStatus == "" {
+		state.TripStatus = "none"
+	}
+	return state, nil
+}
+
+func optionalIDText(id *int64) string {
+	if id == nil || *id <= 0 {
+		return ""
+	}
+	return strconv.FormatInt(*id, 10)
+}
+
+func rejectAccountantOperationalChanges(r *http.Request, current currentOperationalAxes) error {
+	forbidden := func(field string) error {
+		return fmt.Errorf("%w: accountant cannot change operational axis %s", ErrForbidden, field)
+	}
+	postedValue := func(field string) (string, bool) {
+		values, present := r.PostForm[field]
+		if !present || len(values) == 0 {
+			return "", present
+		}
+		return strings.TrimSpace(values[len(values)-1]), true
+	}
+	for _, check := range []struct {
+		field   string
+		current string
+		lower   bool
+	}{
+		{field: "location_mode", current: current.LocationMode, lower: true},
+		{field: "load_status", current: current.LoadStatus, lower: true},
+		{field: "trip_status", current: current.TripStatus, lower: true},
+		{field: "trip_number", current: strings.TrimSpace(current.TripNumber)},
+	} {
+		posted, present := postedValue(check.field)
+		if !present {
+			continue
+		}
+		expected := strings.TrimSpace(check.current)
+		if check.lower {
+			posted = strings.ToLower(posted)
+			expected = strings.ToLower(expected)
+		}
+		if posted != expected {
+			return forbidden(check.field)
+		}
+	}
+	for _, check := range []struct {
+		field   string
+		current *int64
+	}{
+		{field: "facility_id", current: current.FacilityID},
+		{field: "last_facility_id", current: current.LastFacilityID},
+	} {
+		posted, present := postedValue(check.field)
+		if !present {
+			continue
+		}
+		expected := optionalIDText(check.current)
+		if posted == "" {
+			if expected != "" {
+				return forbidden(check.field)
+			}
+			continue
+		}
+		id, err := strconv.ParseInt(posted, 10, 64)
+		if err != nil || id <= 0 || strconv.FormatInt(id, 10) != expected {
+			return forbidden(check.field)
+		}
+	}
+	return nil
+}
+
 func (h *containerHandlers) respondContainerCommandError(w http.ResponseWriter, r *http.Request, number, role, formKey string, forms cardFormSubmission, err error) {
 	switch {
 	case errors.Is(err, ErrStaleOperation), errors.Is(err, ErrInvalidOperationToken),
@@ -1701,8 +1808,6 @@ func (h *containerHandlers) handleCorrection(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	sourceRef, externalID := formEventIdentity("correction", operationToken)
-	facilityID := int64PtrFromForm(form.FacilityID)
-	lastFacilityID := int64PtrFromForm(form.LastFacilityID)
 	err = h.gateway.WithCommand(ctx, containerID, containers.Actor{ID: actorID, Role: role}, func(tx *containers.Tx, locked containers.Container) error {
 		var currentRole string
 		if err := tx.QueryRow(ctx, `SELECT role FROM users WHERE id = $1 AND is_active = TRUE`, actorID).Scan(&currentRole); err != nil {
@@ -1741,25 +1846,46 @@ func (h *containerHandlers) handleCorrection(w http.ResponseWriter, r *http.Requ
 		if err := ValidateOperationToken(token, currentVersion); err != nil {
 			return err
 		}
-		if err := validateFacilitiesExist(ctx, tx, facilityID, lastFacilityID); err != nil {
-			return err
-		}
+		payloadLocationMode := form.LocationMode
+		payloadFacilityID := int64PtrFromForm(form.FacilityID)
+		payloadLastFacilityID := int64PtrFromForm(form.LastFacilityID)
+		payloadLoadStatus := form.LoadStatus
+		payloadTripStatus := form.TripStatus
+		payloadTripNumber := form.TripNumber
 		techCondition := form.TechCondition
-		if currentRole == RoleDispatcher {
+		switch currentRole {
+		case RoleAccountant:
+			currentAxes, err := loadCurrentOperationalAxes(ctx, tx, locked.ID)
+			if err != nil {
+				return err
+			}
+			if err := rejectAccountantOperationalChanges(r, currentAxes); err != nil {
+				return err
+			}
+			payloadLocationMode = currentAxes.LocationMode
+			payloadFacilityID = currentAxes.FacilityID
+			payloadLastFacilityID = currentAxes.LastFacilityID
+			payloadLoadStatus = currentAxes.LoadStatus
+			payloadTripStatus = currentAxes.TripStatus
+			payloadTripNumber = currentAxes.TripNumber
+		case RoleDispatcher:
 			if err := tx.QueryRow(ctx, `
 				SELECT COALESCE((SELECT tech_condition FROM container_state WHERE container_id = $1), 'unknown')`,
 				locked.ID).Scan(&techCondition); err != nil {
 				return fmt.Errorf("load current tech condition: %w", err)
 			}
 		}
+		if err := validateFacilitiesExist(ctx, tx, payloadFacilityID, payloadLastFacilityID); err != nil {
+			return err
+		}
 		payload, err := json.Marshal(domain.CorrectionPayload{
 			TargetEventID:  targetEventID,
-			LocationMode:   form.LocationMode,
-			FacilityID:     facilityID,
-			LastFacilityID: lastFacilityID,
-			LoadStatus:     form.LoadStatus,
-			TripStatus:     form.TripStatus,
-			TripNumber:     form.TripNumber,
+			LocationMode:   payloadLocationMode,
+			FacilityID:     payloadFacilityID,
+			LastFacilityID: payloadLastFacilityID,
+			LoadStatus:     payloadLoadStatus,
+			TripStatus:     payloadTripStatus,
+			TripNumber:     payloadTripNumber,
 			TechCondition:  techCondition,
 		})
 		if err != nil {

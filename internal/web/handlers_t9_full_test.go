@@ -419,6 +419,13 @@ type storedEventSnapshot struct {
 	Type     string
 }
 
+func equalInt64PtrForTest(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 func loadEventSnapshot(t *testing.T, pool interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, eventID int64) storedEventSnapshot {
@@ -538,6 +545,19 @@ func TestContainerCorrectionRoleBoundariesHistoryAndRebuildParity(t *testing.T) 
 			mutate(values)
 		}
 		return values
+	}
+
+	accountantCorrectionFields := func(csrf, token, version string, targetID int64, techCondition, reason string) url.Values {
+		t.Helper()
+		return url.Values{
+			"csrf_token":        {csrf},
+			"operation_version": {version},
+			"form_token":        {token},
+			"target_event_id":   {strconv.FormatInt(targetID, 10)},
+			"tech_condition":    {techCondition},
+			"reason":            {reason},
+			"fact_date":         {""},
+		}
 	}
 
 	t.Run("role and hidden field boundaries deny without projection change", func(t *testing.T) {
@@ -661,6 +681,77 @@ func TestContainerCorrectionRoleBoundariesHistoryAndRebuildParity(t *testing.T) 
 		}
 	})
 
+	t.Run("accountant cannot change operational axes and card hides operational controls", func(t *testing.T) {
+		cardResp, cardBody := getWithClient(t, accountant, baseURL+"/containers/CKQU3054387")
+		if cardResp.StatusCode != http.StatusOK {
+			t.Fatalf("accountant card status = %d, want 200; body=%s", cardResp.StatusCode, cardBody)
+		}
+		for _, field := range []string{"location_mode", "facility_id", "last_facility_id", "load_status", "trip_status", "trip_number"} {
+			if strings.Contains(cardBody, `name="`+field+`"`) {
+				t.Errorf("accountant correction card exposes editable operational control %q", field)
+			}
+		}
+		if !strings.Contains(cardBody, `name="tech_condition"`) {
+			t.Errorf("accountant correction card must expose the permitted tech_condition control")
+		}
+		version := parseOperationVersion(t, cardBody)
+		token := hiddenInputValue(t, cardBody, "form_token")
+		eventsBefore := countContainerEvents(t, pool, containerID)
+		locationBefore, facilityBefore, lastBefore, loadBefore, tripBefore, tripNumberBefore, techBefore, locationRefBefore, loadRefBefore, tripRefBefore, techRefBefore, versionBefore := t9Projection(t, pool, containerID)
+
+		noCSRF := accountantCorrectionFields(accountantCSRF, token, version, financialEventID, "damaged", "Без CSRF")
+		noCSRF.Del("csrf_token")
+		resp, body := postFormRead(t, accountant, baseURL+"/containers/CKQU3054387/correction", noCSRF)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("accountant correction missing csrf status = %d, want 403; body=%s", resp.StatusCode, body)
+		}
+		stale := accountantCorrectionFields(accountantCSRF, token, "0", financialEventID, "damaged", "Устаревшая версия")
+		resp, body = postFormRead(t, accountant, baseURL+"/containers/CKQU3054387/correction", stale)
+		if resp.StatusCode != http.StatusConflict {
+			t.Fatalf("accountant correction stale version status = %d, want 409; body=%s", resp.StatusCode, body)
+		}
+		crossTarget := accountantCorrectionFields(accountantCSRF, token, version, secondContainerEventID, "damaged", "Чужой контейнер")
+		resp, body = postFormRead(t, accountant, baseURL+"/containers/CKQU3054387/correction", crossTarget)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("accountant correction cross-container target status = %d, want 403; body=%s", resp.StatusCode, body)
+		}
+		if got := countContainerEvents(t, pool, containerID); got != eventsBefore {
+			t.Fatalf("events after denied accountant corrections = %d, want %d", got, eventsBefore)
+		}
+
+		fields := correctionFields(accountant, accountantCSRF, token, version, financialEventID, func(values url.Values) {
+			values.Set("location_mode", "at_facility")
+			values.Set("facility_id", strconv.FormatInt(northID, 10))
+			values.Set("last_facility_id", strconv.FormatInt(northID, 10))
+			values.Set("load_status", "full")
+			values.Set("trip_status", "active")
+			values.Set("trip_number", "HACK-TRIP")
+			values.Set("tech_condition", "damaged")
+			values.Set("reason", "Попытка изменить операционные оси")
+		})
+		resp, body = postFormRead(t, accountant, baseURL+"/containers/CKQU3054387/correction", fields)
+		if resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("accountant operational tampering status = %d, want 403 or 400; body=%s", resp.StatusCode, body)
+		}
+		if got := countContainerEvents(t, pool, containerID); got != eventsBefore {
+			t.Fatalf("events after accountant operational tampering = %d, want %d", got, eventsBefore)
+		}
+		locationAfter, facilityAfter, lastAfter, loadAfter, tripAfter, tripNumberAfter, techAfter, locationRefAfter, loadRefAfter, tripRefAfter, techRefAfter, versionAfter := t9Projection(t, pool, containerID)
+		if locationAfter != locationBefore || !equalInt64PtrForTest(facilityAfter, facilityBefore) ||
+			!equalInt64PtrForTest(lastAfter, lastBefore) || loadAfter != loadBefore ||
+			tripAfter != tripBefore || tripNumberAfter != tripNumberBefore || techAfter != techBefore ||
+			!equalInt64PtrForTest(locationRefAfter, locationRefBefore) ||
+			!equalInt64PtrForTest(loadRefAfter, loadRefBefore) ||
+			!equalInt64PtrForTest(tripRefAfter, tripRefBefore) ||
+			!equalInt64PtrForTest(techRefAfter, techRefBefore) || versionAfter != versionBefore {
+			t.Fatalf("accountant operational tampering changed projection: loc %s->%s facility %v->%v last %v->%v load %s->%s trip %s/%q->%s/%q tech %s->%s refs %v/%v/%v/%v->%v/%v/%v/%v version %d->%d",
+				locationBefore, locationAfter, facilityBefore, facilityAfter, lastBefore, lastAfter,
+				loadBefore, loadAfter, tripBefore, tripNumberBefore, tripAfter, tripNumberAfter,
+				techBefore, techAfter, locationRefBefore, loadRefBefore, tripRefBefore, techRefBefore,
+				locationRefAfter, loadRefAfter, tripRefAfter, techRefAfter, versionBefore, versionAfter)
+		}
+	})
+
 	t.Run("accountant financial correction updates tech provenance and rebuild matches", func(t *testing.T) {
 		cardResp, cardBody := getWithClient(t, accountant, baseURL+"/containers/CKQU3054387")
 		if cardResp.StatusCode != http.StatusOK {
@@ -669,10 +760,7 @@ func TestContainerCorrectionRoleBoundariesHistoryAndRebuildParity(t *testing.T) 
 		version := parseOperationVersion(t, cardBody)
 		token := hiddenInputValue(t, cardBody, "form_token")
 		eventsBefore := countContainerEvents(t, pool, containerID)
-		fields := correctionFields(accountant, accountantCSRF, token, version, financialEventID, func(values url.Values) {
-			values.Set("tech_condition", "damaged")
-			values.Set("reason", "Техническая корректировка бухгалтера")
-		})
+		fields := accountantCorrectionFields(accountantCSRF, token, version, financialEventID, "damaged", "Техническая корректировка бухгалтера")
 		resp, body := postFormRead(t, accountant, baseURL+"/containers/CKQU3054387/correction", fields)
 		if resp.StatusCode != http.StatusSeeOther {
 			t.Fatalf("accountant correction status = %d, want 303; body=%s", resp.StatusCode, body)
@@ -718,6 +806,56 @@ func TestContainerCorrectionRoleBoundariesHistoryAndRebuildParity(t *testing.T) 
 			}
 		}
 	})
+}
+
+func TestProductionImportPagesUseExternalStylesheetAndStrictCSP(t *testing.T) {
+	pool := startWebTestDB(t)
+	baseURL := startContainerTestServer(t, pool)
+	dispatcher := newBrowser()
+	loginClient(t, dispatcher, baseURL, "dispatcher", testDemoPassword)
+
+	styleTag := regexp.MustCompile(`(?i)<style`)
+	styleAttr := regexp.MustCompile(`(?i)\sstyle\s*=`)
+	for _, path := range []string{"/imports/registry", "/imports/events"} {
+		resp, body := getWithClient(t, dispatcher, baseURL+path)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200; body=%s", path, resp.StatusCode, body)
+		}
+		csp := resp.Header.Get("Content-Security-Policy")
+		if !strings.Contains(csp, "default-src 'self'") || strings.Contains(csp, "unsafe-inline") {
+			t.Fatalf("GET %s CSP = %q, want strict self-only CSP without unsafe-inline", path, csp)
+		}
+		if !strings.Contains(body, `<link rel="stylesheet" href="/static/styles.css">`) {
+			t.Errorf("GET %s page missing external stylesheet link", path)
+		}
+		if styleTag.MatchString(body) {
+			t.Errorf("GET %s page contains inline <style> block", path)
+		}
+		if styleAttr.MatchString(body) {
+			t.Errorf("GET %s page contains inline style attribute", path)
+		}
+		if !strings.Contains(body, "/static/htmx.min.js") {
+			t.Errorf("GET %s page missing htmx script reference", path)
+		}
+	}
+
+	anonymous := newBrowser()
+	resp, css := getWithClient(t, anonymous, baseURL+"/static/styles.css")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /static/styles.css status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/css") {
+		t.Errorf("GET /static/styles.css Content-Type = %q, want text/css", ct)
+	}
+	for _, want := range []string{".review", ".scroll", `[data-status="conflict"]`, ".error", ".ok"} {
+		if !strings.Contains(css, want) {
+			t.Errorf("GET /static/styles.css missing import style %q", want)
+		}
+	}
+	resp, htmx := getWithClient(t, anonymous, baseURL+"/static/htmx.min.js")
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(htmx) == "" {
+		t.Fatalf("GET /static/htmx.min.js status = %d, empty=%v", resp.StatusCode, strings.TrimSpace(htmx) == "")
+	}
 }
 
 func t9RegistryWorkbook(t *testing.T, rows [][2]string) []byte {

@@ -262,6 +262,7 @@
     {{with index .FormErrors "correction"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
     <p class="hint">Исходная запись остаётся в истории; создаётся новая запись коррекции с причиной.</p>
     {{if .CanCorrectOperational}}<p class="hint">Диспетчер изменяет операционные оси. Техническое состояние и финансовые поля изменяет только бухгалтер.</p>{{end}}
+    {{if .CanCorrectFinancial}}<p class="hint">Бухгалтер изменяет техническое состояние. Операционные оси сохраняются из текущего состояния: {{.LocationAxis.ValueLabel}}, {{.LoadAxis.ValueLabel}}, {{.TripAxis.ValueLabel}}.</p>{{end}}
     <form method="post" action="/containers/{{.Number}}/correction" class="event-form">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
       <input type="hidden" name="operation_version" value="{{.Version}}">
@@ -275,6 +276,7 @@
           {{end}}
         </select>
       </div>
+      {{if .CanCorrectOperational}}
       <div class="field">
         <label for="correction_location_mode">Местонахождение</label>
         <select id="correction_location_mode" name="location_mode" required>
@@ -320,6 +322,7 @@
         <label for="correction_trip_number">Номер перевозки</label>
         <input id="correction_trip_number" name="trip_number" type="text" value="{{.CorrectionForm.TripNumber}}" autocomplete="off">
       </div>
+      {{end}}
       {{if .CanCorrectFinancial}}
       <div class="field">
         <label for="correction_tech_condition">Техническое состояние</label>

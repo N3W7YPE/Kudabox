@@ -4,29 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Импорт реестра контейнеров</title>
+<link rel="stylesheet" href="/static/styles.css">
 <script src="/static/htmx.min.js" defer></script>
-<style>
-body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; color: #1f2933; }
-main { max-width: 1100px; margin: 0 auto; }
-table { width: 100%; border-collapse: collapse; margin: 12px 0; }
-th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; vertical-align: top; }
-th { background: #f1f5f9; }
-.error { padding: 10px 12px; border: 1px solid #b91c1c; background: #fef2f2; color: #991b1b; }
-.hint { color: #475569; font-size: 0.95rem; }
-button { padding: 8px 14px; margin: 8px 0; }
-input[type="file"] { display: block; margin: 8px 0; }
-[data-status="error"], [data-status="invalid"], [data-status="conflict"] { background: #fff7ed; }
-code { word-break: break-all; }
-</style>
 </head>
 <body>
-<main>
+<main class="import-page">
 <h1>Импорт реестра контейнеров</h1>
 {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
 <p>Лист: <strong>{{.SheetName}}</strong>. Номер контейнера: колонка <strong>{{.NumberColumn}}</strong>. Тип: колонка <strong>{{.TypeColumn}}</strong>.</p>
 
 {{if eq .Stage "upload"}}
 <p class="hint">Файл XLSX до {{.MaxBytesMB}} МБ, не более {{.MaxRows}} строк данных. Заголовок должен содержать колонки номера и типа.</p>
+<noscript><p class="error" role="alert">Для загрузки файла включите JavaScript: форма использует htmx для передачи CSRF-заголовка. Отправка без него отклоняется.</p></noscript>
 <form method="post" action="/imports/registry/preview" enctype="multipart/form-data"
       hx-post="/imports/registry/preview" hx-encoding="multipart/form-data"
       hx-headers='{"X-CSRF-Token":"{{.CSRFToken}}"}' hx-target="main" hx-select="main" hx-swap="outerHTML">
