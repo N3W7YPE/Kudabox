@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Импорт реестра контейнеров</title>
+<style>
+body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; color: #1f2933; }
+main { max-width: 1100px; margin: 0 auto; }
+table { width: 100%; border-collapse: collapse; margin: 12px 0; }
+th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; vertical-align: top; }
+th { background: #f1f5f9; }
+.error { padding: 10px 12px; border: 1px solid #b91c1c; background: #fef2f2; color: #991b1b; }
+.hint { color: #475569; font-size: 0.95rem; }
+button { padding: 8px 14px; margin: 8px 0; }
+input[type="file"] { display: block; margin: 8px 0; }
+[data-status="error"], [data-status="invalid"], [data-status="conflict"] { background: #fff7ed; }
+code { word-break: break-all; }
+</style>
+</head>
+<body>
+<main>
+<h1>Импорт реестра контейнеров</h1>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+<p>Лист: <strong>{{.SheetName}}</strong>. Номер контейнера: колонка <strong>{{.NumberColumn}}</strong>. Тип: колонка <strong>{{.TypeColumn}}</strong>.</p>
+
+{{if eq .Stage "upload"}}
+<p class="hint">Файл XLSX до {{.MaxBytesMB}} МБ, не более {{.MaxRows}} строк данных. Заголовок должен содержать колонки номера и типа.</p>
+<form method="post" action="/imports/registry/preview" enctype="multipart/form-data">
+<label for="file">Файл XLSX</label>
+<input id="file" name="file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required>
+<button type="submit">Проверить файл</button>
+</form>
+{{end}}
+
+{{if eq .Stage "preview"}}
+<h2>Предпросмотр загрузки №{{.BatchID}}</h2>
+<p>Файл: <strong>{{.FileName}}</strong>. SHA-256: <code>{{.FileSHA256}}</code></p>
+<form method="post" action="/imports/registry/confirm">
+<input type="hidden" name="batch_id" value="{{.BatchID}}">
+<table>
+<thead>
+<tr>
+<th>Выбор</th>
+<th>Строка</th>
+<th>Номер</th>
+<th>Тип</th>
+<th>Статус</th>
+<th>Причина</th>
+<th>Ожидаемая цифра</th>
+</tr>
+</thead>
+<tbody>
+{{range .Rows}}
+<tr data-status="{{.Status}}">
+<td><input type="checkbox" name="row_id" value="{{.RowID}}"{{if .Selected}} checked{{end}}></td>
+<td>{{.RowNo}}</td>
+<td>{{.NumberRaw}}</td>
+<td>{{.SizeTypeRaw}}</td>
+<td>{{.StatusLabel}}</td>
+<td>{{.Reason}}</td>
+<td>{{if eq .Status "error"}}{{.ExpectedDigit}}{{end}}</td>
+</tr>
+{{else}}
+<tr><td colspan="7">Строк для импорта нет.</td></tr>
+{{end}}
+</tbody>
+</table>
+<button type="submit">Подтвердить выбранные строки</button>
+</form>
+{{end}}
+
+{{if eq .Stage "confirm"}}
+<h2>Результат подтверждения загрузки №{{.BatchID}}</h2>
+<table>
+<thead>
+<tr>
+<th>ID строки</th>
+<th>Строка</th>
+<th>Статус</th>
+<th>Причина</th>
+<th>Ожидаемая цифра</th>
+<th>Контейнер</th>
+</tr>
+</thead>
+<tbody>
+{{range .Outcomes}}
+<tr data-status="{{.Status}}">
+<td>{{.RowID}}</td>
+<td>{{.RowNo}}</td>
+<td>{{.StatusLabel}}</td>
+<td>{{.Reason}}</td>
+<td>{{if eq .Status "error"}}{{.ExpectedDigit}}{{end}}</td>
+<td>{{if .ContainerID}}{{.ContainerID}}{{end}}</td>
+</tr>
+{{else}}
+<tr><td colspan="6">Строки не выбраны.</td></tr>
+{{end}}
+</tbody>
+</table>
+<a href="/imports/registry">Загрузить ещё файл</a>
+{{end}}
+</main>
+</body>
+</html>
