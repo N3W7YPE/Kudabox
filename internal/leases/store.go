@@ -210,19 +210,8 @@ func (s *Store) Issue(ctx context.Context, containerID int64, lessee string, iss
 			return err
 		}
 
-		err := tx.QueryRow(ctx, `
-INSERT INTO leases (
-    container_id, lessee, issued_on, daily_rate_minor, free_days,
-    day_rule, vat_mode, vat_rate_bps, rounding_mode, currency,
-    timezone, terms_version, status
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'RUB', $10, $11, 'active')
-RETURNING id`,
-			containerID, lessee, issuedDate, snapshot.RateMinor, snapshot.FreeDays,
-			string(snapshot.DayRule), string(snapshot.TaxMode), snapshot.VatRateBps,
-			snapshot.Rounding, snapshot.Timezone, snapshot.Version,
-		).Scan(&leaseID)
-		if err != nil {
-			return mapLeaseDBError(err)
+		if err := tx.QueryRow(ctx, `SELECT nextval(pg_get_serial_sequence('leases', 'id'))`).Scan(&leaseID); err != nil {
+			return fmt.Errorf("allocate lease id: %w", err)
 		}
 
 		termsJSON, err := json.Marshal(snapshot)
@@ -254,8 +243,17 @@ RETURNING id`,
 			return err
 		}
 
-		if _, err := tx.Exec(ctx, `UPDATE leases SET issued_event_id = $1 WHERE id = $2`, eventID, leaseID); err != nil {
-			return fmt.Errorf("link issued_event_id: %w", err)
+		if _, err := tx.Exec(ctx, `
+INSERT INTO leases (
+    id, container_id, lessee, issued_on, daily_rate_minor, free_days,
+    day_rule, vat_mode, vat_rate_bps, rounding_mode, currency,
+    timezone, terms_version, status, issued_event_id
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'RUB', $11, $12, 'active', $13)`,
+			leaseID, containerID, lessee, issuedDate, snapshot.RateMinor, snapshot.FreeDays,
+			string(snapshot.DayRule), string(snapshot.TaxMode), snapshot.VatRateBps,
+			snapshot.Rounding, snapshot.Timezone, snapshot.Version, eventID,
+		); err != nil {
+			return mapLeaseDBError(err)
 		}
 		return nil
 	})
@@ -322,7 +320,9 @@ func (s *Store) Return(ctx context.Context, leaseID int64, returnedOn time.Time,
 			FreeDays:   lease.FreeDays,
 			Version:    lease.TermsVersion,
 		}
-		rent, err := domain.CalcRent(lease.IssuedOn, returnedDate, frozenTerms, loc)
+		issuedInLoc := calendarDateInLocation(lease.IssuedOn, loc)
+		returnedInLoc := calendarDateInLocation(returnedDate, loc)
+		rent, err := domain.CalcRent(issuedInLoc, returnedInLoc, frozenTerms, loc)
 		if err != nil {
 			return err
 		}
@@ -658,6 +658,11 @@ func loadTimezone(tz string) (*time.Location, error) {
 func calendarDate(t time.Time, loc *time.Location) time.Time {
 	y, m, d := t.In(loc).Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+func calendarDateInLocation(dateUTC time.Time, loc *time.Location) time.Time {
+	y, m, d := dateUTC.Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, loc)
 }
 
 func sameCalendarDate(a, b time.Time) bool {
