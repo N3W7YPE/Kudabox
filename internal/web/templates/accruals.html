@@ -2,7 +2,14 @@
 <section class="page-header">
   <div>
     <h1>Начисления по аренде</h1>
-    <p class="subtitle">Исходные и корректирующие начисления в копейках с фиксацией условий аренды.</p>
+    <p class="subtitle">
+      Исходные и корректирующие начисления в копейках с фиксацией условий аренды.
+      {{if eq .IntegrationMode "mock"}}
+      <span class="badge badge-mock" data-integration-mode="mock">Режим 1С: mock (демо-заглушка)</span>
+      {{else if eq .IntegrationMode "live"}}
+      <span class="badge badge-live" data-integration-mode="live">Режим 1С: live</span>
+      {{end}}
+    </p>
   </div>
   <nav class="top-nav" aria-label="Навигация">
     <a href="/containers">Парк контейнеров</a>
@@ -28,7 +35,8 @@
         <th>База</th>
         <th>НДС</th>
         <th>Итого</th>
-        <th>Правила</th>
+        <th>Обмен с 1С</th>
+        {{if .CanExchange}}<th>Действия 1С</th>{{end}}
       </tr>
     </thead>
     <tbody>
@@ -43,7 +51,31 @@
         <td>{{.BaseText}}</td>
         <td>{{.VatText}}</td>
         <td><strong>{{.TotalText}}</strong></td>
-        <td>{{.DayRule}}, {{.VatMode}} ({{.TermsVersion}})</td>
+        <td>
+          {{if .HasExchange}}
+            <div><strong>{{.DocumentStatusLabel}}</strong> ({{.TransportStatusLabel}})</div>
+            <div><small>Режим: {{.ExchangeMode}} · Корр. ID: <code>{{.CorrelationID}}</code></small></div>
+            {{if .FirstInvoiceNumber}}
+              <div><small>Счёт: {{.CurrentInvoiceNumber}}{{if ne .FirstInvoiceNumber .CurrentInvoiceNumber}} (первый: {{.FirstInvoiceNumber}}){{end}}</small></div>
+            {{end}}
+          {{else}}
+            <small>Не отправлялось</small>
+          {{end}}
+        </td>
+        {{if $.CanExchange}}
+        <td>
+          <form method="post" action="/accruals/{{.ID}}/exchange/send" style="display:inline">
+            <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+            <button type="submit">Передать в 1С</button>
+          </form>
+          {{if .HasExchange}}
+          <form method="post" action="/accruals/{{.ID}}/exchange/refresh" style="display:inline">
+            <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+            <button type="submit">Обновить статус</button>
+          </form>
+          {{end}}
+        </td>
+        {{end}}
       </tr>
       {{end}}
     </tbody>

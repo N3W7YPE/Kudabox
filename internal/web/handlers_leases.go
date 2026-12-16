@@ -16,6 +16,7 @@ import (
 
 	"kudabox/internal/containers"
 	"kudabox/internal/domain"
+	"kudabox/internal/exchange"
 	"kudabox/internal/leases"
 )
 
@@ -26,8 +27,9 @@ var accrualsTemplate = template.Must(template.ParseFS(
 	leaseTemplateFiles, "templates/layout.html", "templates/accruals.html"))
 
 type leaseHandlers struct {
-	db     *pgxpool.Pool
-	leases *leases.Store
+	db       *pgxpool.Pool
+	leases   *leases.Store
+	exchange *exchange.Service
 }
 
 func newLeaseHandlers(deps Deps) *leaseHandlers {
@@ -44,32 +46,42 @@ func newLeaseHandlers(deps Deps) *leaseHandlers {
 	if lStore == nil && db != nil {
 		lStore = leases.NewStore(db, gw, cStore, leases.DefaultTerms())
 	}
-	return &leaseHandlers{db: db, leases: lStore}
+	return &leaseHandlers{db: db, leases: lStore, exchange: deps.Exchange}
 }
 
 type accrualRowView struct {
-	ID              int64
-	Number          string
-	Kind            string
-	ContainerNumber string
-	Lessee          string
-	DateFrom        string
-	DateToExclusive string
-	PaidDays        int
-	FreeDaysApplied int
-	RateText        string
-	BaseText        string
-	VatText         string
-	TotalText       string
-	DayRule         string
-	VatMode         string
-	TermsVersion    string
+	ID                   int64
+	Number               string
+	Kind                 string
+	ContainerNumber      string
+	Lessee               string
+	DateFrom             string
+	DateToExclusive      string
+	PaidDays             int
+	FreeDaysApplied      int
+	RateText             string
+	BaseText             string
+	VatText              string
+	TotalText            string
+	DayRule              string
+	VatMode              string
+	TermsVersion         string
+	HasExchange          bool
+	ExchangeMode         string
+	CorrelationID        string
+	TransportStatusLabel string
+	DocumentStatusLabel  string
+	FirstInvoiceNumber   string
+	CurrentInvoiceNumber string
 }
 
 type accrualsPageData struct {
-	Title    string
-	Accruals []accrualRowView
-	Error    string
+	Title           string
+	IntegrationMode string
+	CanExchange     bool
+	CSRFToken       string
+	Accruals        []accrualRowView
+	Error           string
 }
 
 func (h *leaseHandlers) handleIssueLease(w http.ResponseWriter, r *http.Request) {
@@ -211,9 +223,27 @@ func (h *leaseHandlers) handleListAccruals(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	ids := make([]int64, 0, len(list))
+	for _, a := range list {
+		ids = append(ids, a.ID)
+	}
+	exMap := map[int64]exchange.Record{}
+	if h.exchange != nil && len(ids) > 0 {
+		if loaded, err := h.exchange.ListByAccrualIDs(r.Context(), ids); err == nil {
+			exMap = loaded
+		}
+	}
+
+	csrfToken, _ := CSRFToken(r)
+	canExchange := Can(role, ActionSendExchange)
+	modeLabel := ""
+	if h.exchange != nil {
+		modeLabel = string(h.exchange.Mode())
+	}
+
 	rows := make([]accrualRowView, 0, len(list))
 	for _, a := range list {
-		rows = append(rows, accrualRowView{
+		row := accrualRowView{
 			ID:              a.ID,
 			Number:          a.Number,
 			Kind:            a.Kind,
@@ -230,13 +260,26 @@ func (h *leaseHandlers) handleListAccruals(w http.ResponseWriter, r *http.Reques
 			DayRule:         string(a.DayRule),
 			VatMode:         string(a.VatMode),
 			TermsVersion:    a.TermsVersion,
-		})
+		}
+		if ex, ok := exMap[a.ID]; ok {
+			row.HasExchange = true
+			row.ExchangeMode = string(ex.Mode)
+			row.CorrelationID = ex.CorrelationID
+			row.TransportStatusLabel = transportStatusRussian(ex.TransportState)
+			row.DocumentStatusLabel = documentStatusRussian(ex.DocumentState)
+			row.FirstInvoiceNumber = ex.FirstObservedInvoiceNumber
+			row.CurrentInvoiceNumber = ex.CurrentInvoiceNumber
+		}
+		rows = append(rows, row)
 	}
 
 	var buf bytes.Buffer
 	if err := accrualsTemplate.ExecuteTemplate(&buf, "layout", accrualsPageData{
-		Title:    "Начисления — Kudabox",
-		Accruals: rows,
+		Title:           "Начисления — Kudabox",
+		IntegrationMode: modeLabel,
+		CanExchange:     canExchange,
+		CSRFToken:       csrfToken,
+		Accruals:        rows,
 	}); err != nil {
 		http.Error(w, "ошибка шаблона начислений", http.StatusInternalServerError)
 		return
@@ -258,6 +301,42 @@ func formatMinorRUB(minor int64) string {
 		minor = -minor
 	}
 	return fmt.Sprintf("%s%d,%02d ₽", sign, minor/100, minor%100)
+}
+
+func transportStatusRussian(s exchange.TransportState) string {
+	switch s {
+	case exchange.TransportPending:
+		return "Ожидает отправки"
+	case exchange.TransportRequestInProgress:
+		return "Отправка в процессе"
+	case exchange.TransportAcceptedByTransport:
+		return "Принят транспортом"
+	case exchange.TransportDocumentKnown:
+		return "Документ получен"
+	case exchange.TransportNeedsReconciliation:
+		return "Требует сверки"
+	case exchange.TransportFailed:
+		return "Ошибка транспорта"
+	default:
+		return string(s)
+	}
+}
+
+func documentStatusRussian(s exchange.DocumentState) string {
+	switch s {
+	case exchange.DocumentUnknown:
+		return "Неизвестно"
+	case exchange.DocumentPending:
+		return "В обработке"
+	case exchange.DocumentMissing:
+		return "Не найден"
+	case exchange.DocumentIssued:
+		return "Выставлен"
+	case exchange.DocumentRejected:
+		return "Отклонён 1С"
+	default:
+		return string(s)
+	}
 }
 
 func writeLeaseError(w http.ResponseWriter, err error) {

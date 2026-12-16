@@ -16,6 +16,17 @@ services:
       start_period: 5s
     restart: unless-stopped
 
+  mock-1c:
+    build:
+      context: .
+      dockerfile: Dockerfile.mock1c
+    environment:
+      MOCK1C_LISTEN_ADDR: ":8081"
+      MOCK1C_DATA_DIR: /app/data/mock1c
+    volumes:
+      - mockdata:/app/data/mock1c
+    restart: unless-stopped
+
   app:
     build: .
     depends_on:
@@ -27,7 +38,7 @@ services:
       LISTEN_ADDR: ${LISTEN_ADDR:-:8080}
       PHOTO_DIR: ${PHOTO_DIR:-./data/photos}
       INTEGRATION_MODE: ${INTEGRATION_MODE:-mock}
-      MOCK1C_URL: ${MOCK1C_URL:-http://mock-1c.invalid:8080}
+      MOCK1C_URL: ${MOCK1C_URL:-http://mock-1c:8081}
       LEGACY_1C_URL: ${LEGACY_1C_URL:-}
       LEGACY_1C_USER: ${LEGACY_1C_USER:-}
       LEGACY_1C_PASSWORD: ${LEGACY_1C_PASSWORD:-}
@@ -40,3 +51,4 @@ services:
 volumes:
   pgdata:
   photos:
+  mockdata:

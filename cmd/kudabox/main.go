@@ -18,6 +18,8 @@ import (
 	"kudabox/internal/config"
 	"kudabox/internal/containers"
 	"kudabox/internal/db"
+	"kudabox/internal/exchange"
+	"kudabox/internal/leases"
 	"kudabox/internal/web"
 )
 
@@ -31,6 +33,15 @@ func main() {
 
 func webDeps(cfg config.Config, pool *pgxpool.Pool) web.Deps {
 	store := containers.NewStore(pool)
+	gw := containers.NewGateway(pool, store)
+	exSvc, _ := exchange.NewService(pool, exchange.Config{
+		Mode:          exchange.Mode(cfg.IntegrationMode),
+		MockURL:       cfg.Mock1CURL,
+		LiveBaseURL:   cfg.Legacy1C.URL,
+		LiveUsername:  cfg.Legacy1C.User,
+		LivePassword:  cfg.Legacy1C.Password,
+		LiveEntitySet: "Document_СчетНаОплатуПокупателю",
+	})
 	return web.Deps{
 		ListenAddr: cfg.ListenAddr,
 		CheckReady: func(checkCtx context.Context) error {
@@ -38,7 +49,9 @@ func webDeps(cfg config.Config, pool *pgxpool.Pool) web.Deps {
 		},
 		DB:       pool,
 		Store:    store,
-		Gateway:  containers.NewGateway(pool, store),
+		Gateway:  gw,
+		Leases:   leases.NewStore(pool, gw, store, leases.DefaultTerms()),
+		Exchange: exSvc,
 		PhotoDir: cfg.PhotoDir,
 	}
 }
