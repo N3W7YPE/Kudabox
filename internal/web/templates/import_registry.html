@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Импорт реестра контейнеров</title>
+<link rel="stylesheet" href="/static/styles.css">
+<script src="/static/htmx.min.js" defer></script>
+</head>
+<body>
+<main class="import-page">
+<h1>Импорт реестра контейнеров</h1>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+<p>Лист: <strong>{{.SheetName}}</strong>. Номер контейнера: колонка <strong>{{.NumberColumn}}</strong>. Тип: колонка <strong>{{.TypeColumn}}</strong>.</p>
+
+{{if eq .Stage "upload"}}
+<p class="hint">Файл XLSX до {{.MaxBytesMB}} МБ, не более {{.MaxRows}} строк данных. Заголовок должен содержать колонки номера и типа.</p>
+<noscript><p class="error" role="alert">Для загрузки файла включите JavaScript: форма использует htmx для передачи CSRF-заголовка. Отправка без него отклоняется.</p></noscript>
+<form method="post" action="/imports/registry/preview" enctype="multipart/form-data"
+      hx-post="/imports/registry/preview" hx-encoding="multipart/form-data"
+      hx-headers='{"X-CSRF-Token":"{{.CSRFToken}}"}' hx-target="main" hx-select="main" hx-swap="outerHTML">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<label for="file">Файл XLSX</label>
+<input id="file" name="file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required>
+<button type="submit">Проверить файл</button>
+</form>
+{{end}}
+
+{{if eq .Stage "preview"}}
+<h2>Предпросмотр загрузки №{{.BatchID}}</h2>
+<p>Файл: <strong>{{.FileName}}</strong>. SHA-256: <code>{{.FileSHA256}}</code></p>
+<form method="post" action="/imports/registry/confirm">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<input type="hidden" name="batch_id" value="{{.BatchID}}">
+<table>
+<thead>
+<tr>
+<th>Выбор</th>
+<th>Строка</th>
+<th>Номер</th>
+<th>Тип</th>
+<th>Статус</th>
+<th>Причина</th>
+<th>Ожидаемая цифра</th>
+</tr>
+</thead>
+<tbody>
+{{range .Rows}}
+<tr data-status="{{.Status}}">
+<td><input type="checkbox" name="row_id" value="{{.RowID}}"{{if .Selected}} checked{{end}}></td>
+<td>{{.RowNo}}</td>
+<td>{{.NumberRaw}}</td>
+<td>{{.SizeTypeRaw}}</td>
+<td>{{.StatusLabel}}</td>
+<td>{{.Reason}}</td>
+<td>{{if eq .Status "error"}}{{.ExpectedDigit}}{{end}}</td>
+</tr>
+{{else}}
+<tr><td colspan="7">Строк для импорта нет.</td></tr>
+{{end}}
+</tbody>
+</table>
+<button type="submit">Подтвердить выбранные строки</button>
+</form>
+{{end}}
+
+{{if eq .Stage "confirm"}}
+<h2>Результат подтверждения загрузки №{{.BatchID}}</h2>
+<table>
+<thead>
+<tr>
+<th>ID строки</th>
+<th>Строка</th>
+<th>Статус</th>
+<th>Причина</th>
+<th>Ожидаемая цифра</th>
+<th>Контейнер</th>
+</tr>
+</thead>
+<tbody>
+{{range .Outcomes}}
+<tr data-status="{{.Status}}">
+<td>{{.RowID}}</td>
+<td>{{.RowNo}}</td>
+<td>{{.StatusLabel}}</td>
+<td>{{.Reason}}</td>
+<td>{{if eq .Status "error"}}{{.ExpectedDigit}}{{end}}</td>
+<td>{{if .ContainerID}}{{.ContainerID}}{{end}}</td>
+</tr>
+{{else}}
+<tr><td colspan="6">Строки не выбраны.</td></tr>
+{{end}}
+</tbody>
+</table>
+<a href="/imports/registry">Загрузить ещё файл</a>
+{{end}}
+</main>
+</body>
+</html>

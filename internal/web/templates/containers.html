@@ -1,0 +1,130 @@
+{{define "content"}}
+<header class="page-header">
+  <div>
+    <h1>Парк контейнеров</h1>
+    <p class="muted">Роль: {{.RoleLabel}}</p>
+  </div>
+</header>
+
+<form class="filters" method="get" action="/containers" role="search" aria-label="Поиск и фильтры парка">
+  <div class="field field-search">
+    <label for="q">Поиск по номеру</label>
+    <input id="q" name="q" type="search" value="{{.Filter.QRaw}}" placeholder="Например, CSQU3054383" autocomplete="off">
+  </div>
+  <div class="field">
+    <label for="facility">Площадка</label>
+    <select id="facility" name="facility">
+      <option value="">Все площадки</option>
+      {{range .Facilities}}
+      <option value="{{.ID}}"{{if eq .ID $.FilterFacilityOption}} selected{{end}}>{{.NameDisplay}} ({{.TypeLabel}})</option>
+      {{end}}
+    </select>
+  </div>
+  <div class="field">
+    <label for="load">Гружёность</label>
+    <select id="load" name="load">
+      <option value="">Любая</option>
+      {{range .LoadOptions}}
+      <option value="{{.Value}}"{{if eq .Value $.Filter.Load}} selected{{end}}>{{.Label}}</option>
+      {{end}}
+    </select>
+  </div>
+  <div class="field">
+    <label for="trip">Перевозка</label>
+    <select id="trip" name="trip">
+      <option value="">Любая</option>
+      {{range .TripOptions}}
+      <option value="{{.Value}}"{{if eq .Value $.Filter.Trip}} selected{{end}}>{{.Label}}</option>
+      {{end}}
+    </select>
+  </div>
+  <div class="field">
+    <label for="tech">Техсостояние</label>
+    <select id="tech" name="tech">
+      <option value="">Любое</option>
+      {{range .TechOptions}}
+      <option value="{{.Value}}"{{if eq .Value $.Filter.Tech}} selected{{end}}>{{.Label}}</option>
+      {{end}}
+    </select>
+  </div>
+  <div class="field">
+    <label for="availability">Доступность</label>
+    <select id="availability" name="availability">
+      <option value="">Любая</option>
+      {{range .AvailabilityOptions}}
+      <option value="{{.Value}}"{{if eq .Value $.Filter.Availability}} selected{{end}}>{{.Label}}</option>
+      {{end}}
+    </select>
+  </div>
+  <div class="filter-actions">
+    <button type="submit" class="primary">Применить</button>
+    {{if .HasFilters}}<a class="button-link secondary" href="/containers">Сбросить фильтры</a>{{end}}
+  </div>
+</form>
+
+{{if .Chips}}
+<ul class="chips" aria-label="Активные фильтры">
+  {{range .Chips}}
+  <li class="chip" data-filter-chip="{{.Key}}">
+    <span>{{.Label}}: {{.Value}}</span>
+    <a href="{{.RemoveURL}}" aria-label="Убрать фильтр {{.Label}}">×</a>
+  </li>
+  {{end}}
+</ul>
+{{end}}
+
+<section class="counters" aria-label="Счётчики доступности">
+  <p class="result-count">Найдено: <strong data-row-count="{{len .Rows}}">{{len .Rows}}</strong></p>
+  <ul class="counter-list">
+    {{range .Counters}}
+    <li>
+      <a class="counter{{if .Active}} counter-active{{end}}" href="{{.Href}}" data-availability-count="{{.Key}}" data-count="{{.Count}}">
+        {{.Label}}: <span class="counter-value">{{.Count}}</span>
+      </a>
+    </li>
+    {{end}}
+  </ul>
+</section>
+
+{{if .Rows}}
+<div class="table-wrap" tabindex="0" role="region" aria-label="Таблица контейнеров">
+  <table class="fleet-table">
+    <caption class="visually-hidden">Контейнеры парка с текущими осями состояния и доступностью</caption>
+    <thead>
+      <tr>
+        <th scope="col">Номер</th>
+        <th scope="col">Местонахождение</th>
+        <th scope="col">Гружёность</th>
+        <th scope="col">Перевозка</th>
+        <th scope="col">Техсостояние</th>
+        <th scope="col">Доступность</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Rows}}
+      <tr data-container-number="{{.Number}}">
+        <th scope="row"><a href="/containers/{{.Number}}">{{.Number}}</a></th>
+        <td data-axis="location" data-value="{{.LocationMode}}">
+          {{.LocationLabel}}{{if .FacilityName}}: {{.FacilityName}}{{end}}{{if and .LastFacilityName (ne .LastFacilityName .FacilityName)}} <span class="muted">· последняя: {{.LastFacilityName}}</span>{{end}}
+        </td>
+        <td data-axis="load" data-value="{{.LoadStatus}}">{{.LoadLabel}}</td>
+        <td data-axis="trip" data-value="{{.TripStatus}}">
+          {{.TripLabel}}{{if .TripNumber}} <span class="muted">· {{.TripNumber}}</span>{{end}}
+        </td>
+        <td data-axis="tech" data-value="{{.TechCondition}}">{{.TechLabel}}</td>
+        <td data-axis="availability" data-availability="{{.AvailabilityBucket}}" data-reason="{{.AvailabilityReason}}">
+          {{.AvailabilityLabel}}{{if .AvailabilityReason}} <span class="muted">· {{.AvailabilityReasonLabel}}</span>{{end}}
+        </td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{else}}
+<section class="empty-state" role="status">
+  <h2>Ничего не найдено</h2>
+  <p>Нет контейнеров, подходящих под выбранные условия поиска и фильтров.</p>
+  <a class="button-link primary" href="/containers">Сбросить фильтры</a>
+</section>
+{{end}}
+{{end}}

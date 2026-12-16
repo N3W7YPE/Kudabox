@@ -1,0 +1,55 @@
+{{define "content"}}
+<section class="page-header">
+  <div>
+    <h1>Начисления по аренде</h1>
+    <p class="subtitle">Исходные и корректирующие начисления в копейках с фиксацией условий аренды.</p>
+  </div>
+  <nav class="top-nav" aria-label="Навигация">
+    <a href="/containers">Парк контейнеров</a>
+    <a href="/accruals" aria-current="page">Начисления</a>
+  </nav>
+</section>
+
+{{if .Error}}
+<p class="form-error" role="alert">{{.Error}}</p>
+{{end}}
+
+{{if .Accruals}}
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Номер</th>
+        <th>Контейнер</th>
+        <th>Арендатор</th>
+        <th>Период</th>
+        <th>Дни (плат./беспл.)</th>
+        <th>Ставка</th>
+        <th>База</th>
+        <th>НДС</th>
+        <th>Итого</th>
+        <th>Правила</th>
+      </tr>
+    </thead>
+    <tbody>
+      {{range .Accruals}}
+      <tr>
+        <td>{{.Number}} <small>({{.Kind}})</small></td>
+        <td><a href="/containers/{{.ContainerNumber}}">{{.ContainerNumber}}</a></td>
+        <td>{{.Lessee}}</td>
+        <td>{{.DateFrom}} — {{.DateToExclusive}}</td>
+        <td>{{.PaidDays}} / {{.FreeDaysApplied}}</td>
+        <td>{{.RateText}}</td>
+        <td>{{.BaseText}}</td>
+        <td>{{.VatText}}</td>
+        <td><strong>{{.TotalText}}</strong></td>
+        <td>{{.DayRule}}, {{.VatMode}} ({{.TermsVersion}})</td>
+      </tr>
+      {{end}}
+    </tbody>
+  </table>
+</div>
+{{else}}
+<p class="empty-state">Начислений пока нет. Начисление создаётся автоматически при подтверждении возврата контейнера из аренды.</p>
+{{end}}
+{{end}}

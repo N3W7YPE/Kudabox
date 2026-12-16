@@ -1,0 +1,16 @@
+# Repository metadata
+.git
+.gitignore
+.superpowers
+
+# Local credentials and environment files
+.env
+.env.*
+
+# Runtime data, scratch, and test output
+data
+tmp
+*.tmp
+*.out
+*.test
+coverage.*
