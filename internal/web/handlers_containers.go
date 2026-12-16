@@ -262,14 +262,6 @@ type financeView struct {
 	AccrualTotalText     string
 	AccrualIssueEventID  int64
 	AccrualReturnEventID int64
-	HasRepair            bool
-	RepairCostKnown      bool
-	RepairCostMinor      int64
-	RepairCostText       string
-	RepairShareConfirmed bool
-	RepairShareMinor     int64
-	RepairShareText      string
-	RepairPayer          string
 }
 
 type gateInFormState struct {
@@ -1305,13 +1297,17 @@ func loadCardPendingReviews(ctx context.Context, tx pgx.Tx, containerID int64, c
 
 		isOperational := isOperationalReviewEventType(item.EventType)
 		isLeaseReturn := item.EventType == string(domain.EventLeaseReturned)
+		isRepairReview := item.EventType == string(domain.EventRepairDispatched) || item.EventType == string(domain.EventRepairCompleted)
 		isCrossContainer := existingContainerID > 0 && existingContainerID != containerID
-		item.CanReject = canReviewConflict && (isOperational || isLeaseReturn)
+		item.CanReject = canReviewConflict && (isOperational || isLeaseReturn || isRepairReview)
 
 		switch {
 		case isLeaseReturn:
 			item.RejectOnly = true
 			item.RejectOnlyNote = "Возврат из аренды (LEASE_RETURNED) на сверке можно только отклонить: принятие через операционную сверку недоступно, так как возврат закрывает аренду и создаёт начисление. Отклоните запись для снятия статуса «На сверке»; если возврат валиден, закройте аренду датой без конфликта с более поздними событиями либо передайте корректировку периода бухгалтеру."
+		case isRepairReview:
+			item.RejectOnly = true
+			item.RejectOnlyNote = "Запись ремонта (REPAIR_DISPATCHED или REPAIR_COMPLETED) на сверке можно только отклонить: принятие через операционную сверку недоступно. Отклоните запись для снятия статуса «На сверке», затем повторите действие с актуальной формой карточки."
 		case isCrossContainer:
 			item.RejectOnly = true
 			item.RejectOnlyNote = "Конфликт external_id между контейнерами можно только отклонить; принятие недоступно."
@@ -1429,35 +1425,6 @@ func loadCardFinance(ctx context.Context, tx pgx.Tx, containerID int64, role str
 		return f, fmt.Errorf("query card accrual: %w", err)
 	}
 
-	var (
-		costMinor    *int64
-		companyShare *int64
-		payer        string
-	)
-	err = tx.QueryRow(ctx, `
-		SELECT cost_minor, company_share_minor, COALESCE(payer, '')
-		FROM repair_jobs
-		WHERE container_id = $1 AND completed_at IS NOT NULL
-		ORDER BY completed_at DESC, id DESC
-		LIMIT 1`, containerID).Scan(&costMinor, &companyShare, &payer)
-	if err == nil {
-		f.HasRepair = true
-		if FieldVisible(role, FieldCostMinor) {
-			if costMinor != nil {
-				f.RepairCostKnown = true
-				f.RepairCostMinor = *costMinor
-				f.RepairCostText = formatMoneyMinor(*costMinor, "RUB")
-			}
-			f.RepairPayer = payer
-		}
-		if companyShare != nil && FieldVisible(role, FieldCompanyShareMinor) {
-			f.RepairShareConfirmed = true
-			f.RepairShareMinor = *companyShare
-			f.RepairShareText = formatMoneyMinor(*companyShare, "RUB")
-		}
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return f, fmt.Errorf("query card repair: %w", err)
-	}
 	return f, nil
 }
 

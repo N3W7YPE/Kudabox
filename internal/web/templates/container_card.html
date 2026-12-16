@@ -483,6 +483,10 @@
   </section>
   {{end}}
 
+  {{if .CanCompleteRepair}}
+  {{with index .FormErrors "repair-complete"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
+  {{end}}
+
   {{if .CanDispatchRepair}}
   <section class="repair-section event-form-section" aria-labelledby="repair-dispatch-heading">
     <h2 id="repair-dispatch-heading">Передача в ремонт (REPAIR_DISPATCHED)</h2>
@@ -519,7 +523,6 @@
   {{if and .CanCompleteRepair .ActiveRepair}}
   <section class="repair-section event-form-section" aria-labelledby="repair-complete-heading">
     <h2 id="repair-complete-heading">Завершение ремонта (REPAIR_COMPLETED)</h2>
-    {{with index .FormErrors "repair-complete"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
     <p class="hint">Ремонт №{{.ActiveRepair.ID}} · Подрядчик: {{.ActiveRepair.ContractorName}} · Передан: <time datetime="{{.ActiveRepair.DispatchedISO}}">{{.ActiveRepair.DispatchedDisplay}}</time></p>
     <form method="post" action="/repair/{{.ActiveRepair.ID}}/complete" class="event-form">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
@@ -627,22 +630,6 @@
         {{end}}
       </dl>
       {{if .CanReadAccrual}}<p class="hint"><a href="/accruals?container={{.Number}}">Открыть все начисления по контейнеру</a></p>{{end}}
-    </div>
-    {{end}}
-    {{if .Finance.HasRepair}}
-    <div class="finance-block" data-finance="repair">
-      <h3>Ремонт</h3>
-      <dl class="finance-list">
-        {{if .Finance.RepairCostKnown}}
-        <div><dt>Стоимость</dt><dd><data value="{{.Finance.RepairCostMinor}}">{{.Finance.RepairCostText}}</data></dd></div>
-        {{else}}
-        <div><dt>Стоимость</dt><dd>Ожидает подтверждения</dd></div>
-        {{end}}
-        {{if .Finance.RepairShareConfirmed}}
-        <div><dt>Доля компании</dt><dd><data value="{{.Finance.RepairShareMinor}}">{{.Finance.RepairShareText}}</data></dd></div>
-        {{end}}
-        <div><dt>Плательщик</dt><dd>{{.Finance.RepairPayer}}</dd></div>
-      </dl>
     </div>
     {{end}}
   </section>

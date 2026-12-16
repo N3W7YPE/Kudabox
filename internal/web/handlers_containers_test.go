@@ -809,6 +809,12 @@ func TestCardCompletedRepairWithNullCostMinorReturns200(t *testing.T) {
 	if !strings.Contains(body, "Ожидает подтверждения") {
 		t.Errorf("card missing pending repair cost label: %s", body)
 	}
+	if strings.Contains(body, `data-finance="repair"`) {
+		t.Errorf("card still renders duplicate old repair finance block: %s", body)
+	}
+	if got := strings.Count(body, "Ожидает подтверждения"); got != 1 {
+		t.Errorf("pending repair label rendered %d times, want 1: %s", got, body)
+	}
 	if strings.Contains(body, `data value="0"`) || strings.Contains(body, "0,00 ₽") {
 		t.Errorf("unknown repair cost was rendered as zero: %s", body)
 	}

@@ -548,10 +548,18 @@ func TestRepairWorkflowHTTPAndSummaryExpenseConfirmation(t *testing.T) {
 	}
 	secondComplete.Set("form_token", "second-complete-token")
 	secondComplete.Set("operation_version", strconv.FormatInt(currentStateVersion(t, pool, containerID), 10))
-	resp = postForm(t, terminal, baseURL+completePath, secondComplete)
-	resp.Body.Close()
+	resp, secondCompleteBody := postFormRead(t, terminal, baseURL+completePath, secondComplete)
 	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("second completion status = %d, want 409", resp.StatusCode)
+		t.Fatalf("second completion status = %d, want 409; body=%s", resp.StatusCode, secondCompleteBody)
+	}
+	if !strings.Contains(secondCompleteBody, "Действие с ремонтом недоступно в текущем состоянии контейнера") {
+		t.Errorf("second completion 409 body missing visible repair error message: %s", secondCompleteBody)
+	}
+	if got := countContainerEvents(t, pool, containerID); got != eventsAfterComplete {
+		t.Fatalf("events after rejected second completion = %d, want %d", got, eventsAfterComplete)
+	}
+	if got := countRepairJobsForContainer(t, pool, containerID); got != 1 {
+		t.Fatalf("repair jobs after rejected second completion = %d, want 1", got)
 	}
 
 	// Accountant sees repair entry + confirm-share form and finance.
@@ -569,6 +577,15 @@ func TestRepairWorkflowHTTPAndSummaryExpenseConfirmation(t *testing.T) {
 		if !strings.Contains(accountantCard, want) {
 			t.Errorf("accountant card missing %q", want)
 		}
+	}
+	if strings.Contains(accountantCard, `data-finance="repair"`) {
+		t.Errorf("accountant card still renders duplicate old repair finance block: %s", accountantCard)
+	}
+	if got := strings.Count(accountantCard, "6 000,00 ₽"); got != 1 {
+		t.Errorf("repair cost rendered %d times on accountant card, want 1", got)
+	}
+	if got := strings.Count(accountantCard, "Стоимость:"); got != 1 {
+		t.Errorf("repair cost label rendered %d times on accountant card, want 1", got)
 	}
 	confirmVersion := parseOperationVersion(t, accountantCard)
 	confirmToken := hiddenInputValue(t, accountantCard, "form_token")
