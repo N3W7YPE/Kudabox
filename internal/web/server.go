@@ -112,6 +112,14 @@ func routesMux(deps Deps) *http.ServeMux {
 	mux.Handle("GET /containers/{number}/survey", RequireRole(ActionCompleteSurvey)(http.HandlerFunc(surveyHandler.handleSurveyForm)))
 	mux.Handle("POST /containers/{number}/survey", RequireRole(ActionCompleteSurvey)(http.HandlerFunc(surveyHandler.handleSurveyPost)))
 
+	repairHandler := newRepairHandlers(deps, handlers)
+	mux.Handle("POST /containers/{number}/repair/dispatch", RequireRole(ActionDispatchRepair)(http.HandlerFunc(repairHandler.handleDispatchRepair)))
+	mux.Handle("POST /repair/{id}/complete", RequireRole(ActionCompleteRepair)(http.HandlerFunc(repairHandler.handleCompleteRepair)))
+	mux.Handle("POST /repair/{id}/confirm-share", RequireRole(ActionConfirmRepairShare)(http.HandlerFunc(repairHandler.handleConfirmShare)))
+
+	summaryHandler := newSummaryHandlers(deps, handlers)
+	mux.Handle("GET /summary", RequireRole(ActionReadSummary)(http.HandlerFunc(summaryHandler.handleSummary)))
+
 	exchangeHandler := newExchangeHandlers(deps, leaseHandler)
 	mux.Handle("POST /accruals/{id}/exchange/send", RequireRole(ActionSendExchange)(http.HandlerFunc(exchangeHandler.handleSendExchange)))
 	mux.Handle("POST /accruals/{id}/exchange/refresh", RequireRole(ActionRefreshExchange)(http.HandlerFunc(exchangeHandler.handleRefreshExchange)))
