@@ -3,7 +3,7 @@
 **Область:** только стабилизация: проверка базовой версии `main`, тест demo-входа, синхронизация статусов и фиксация известных ограничений. Новые функции, миграции и изменения production-маршрутов в этот проход не входят.
 
 - Ветка: `fix/main-stabilization` (PR в `main`, проверяющий — Илья).
-- База: `origin/main` `2492d3e5b55523c5e21528a922fb2e0aba6516e2790b78b029ce61b04e84b74e` (после слияния PR #2–#13).
+- База снимка: `origin/main` `2492d3e5b55523c5e21528a922fb2e0aba6516e2790b78b029ce61b04e84b74e` (после слияния PR #2–#13); актуализация после слияния T9 PR #14 — `6fe68d1` (см. раздел ограничений ниже).
 - Дата проверки: 2026-12-16 UTC.
 - Demo-пароль: синтетический demo-only, описан в [docs/team-workflow.md](../team-workflow.md); в этом отчёте не дублируется. Миграция `0005` не требовалась: все четыре хеша в `0002_seed_users_facilities.sql` соответствуют этому паролю.
 
@@ -27,7 +27,9 @@
 
 ## Известные ограничения и критерии входа в этап 2
 
-- **T9 не завершена:** `internal/web/handlers_import.go` и `handlers_import_events.go` существуют, но `internal/web/server.go` пока регистрирует только health/ready, login/logout, `/photos/{id}`, `/`, список/карточку контейнеров и `POST /containers/{number}/gate-in`. Браузерный импорт реестра/событий и разбор ревью требуют полной T9; текущий smoke проверяет только базовые маршруты и вход.
-- **Ветки Анны устарели и без PR:** `feat/t4-rent-calculation` (`45136af`, behind 67) содержит `internal/domain/lease.go` и тесты; `feat/t13-mock1c-client` (`1ca26b9`, behind 67) — частичная T13 (`cmd/mock1c`, `internal/exchange/client.go`/`live.go`), без `store.go`, `handlers_exchange.go`, шаблона начислений и compose-сервиса. T10/T14c/T15 веток пока нет.
-- **T11/T12:** T11 должен отправлять `X-CSRF-Token` в заголовке для multipart, сам применять `http.MaxBytesReader` на 10 MiB и учесть `ReadTimeout=30s` из T6 до приёмки медленной загрузки фото; T12 зависит от T10/T11. T14c (`scripts/smoke.sh`) и T15 (`docs/development/acceptance-run.md`) остаются за Анной.
-- **Документация:** статусы в `docs/workstreams/mvp.md` синхронизированы с фактом слияний этапа 1; задачи этапа 2/3 остаются `TODO` до фактической проверки.
+> Снимок базовой проверки — `main` `2492d3e`. После слияния PR #14 (T9) в `6fe68d1` отчёт актуализирован ниже.
+
+- **T9 (снимок на `2492d3e`, актуально на `6fe68d1`):** на базовой дате `2492d3e` обработчики импорта существовали, но `internal/web/server.go` регистрировал только health/ready, login/logout, `/photos/{id}`, `/`, список/карточку контейнеров и `POST /containers/{number}/gate-in`, поэтому браузерный импорт и разбор ревью ещё не были подключены, а smoke проверял только базовые маршруты и вход. После слияния PR #14 (`6fe68d1`) в `main` подключены `GATE_OUT`/`TRIP_ASSIGNED`/`TRIP_RELEASED`/`INVENTORY_CONFIRMED`/`CORRECTION`, production-маршруты `/imports/registry*`, `/imports/events*`, `/reviews/{id}/accept|reject` и статика; T9 в `docs/workstreams/mvp.md` остаётся `IN PROGRESS` до браузерной desktop/mobile приёмки и T9-связки с T15.
+- **Снимок веток на 2026-12-16 08:44 UTC (после T9 `6fe68d1`):** на remote есть обновлённые `feat/t4-rent-calculation` (`17c377e`), `feat/t13-mock1c-client` (`9328d74`), а также новые `feat/t10-leases-accruals` (`9263028`) и `feat/t14c-smoke-script` (`fdab0a4`); PR по ним ещё не открыты. Ветка T11/T12/T15 в снимке отсутствует.
+- **T11/T12:** T11 должен отправлять `X-CSRF-Token` в заголовке для multipart, сам применять `http.MaxBytesReader` на 10 MiB и учесть `ReadTimeout=30s` из T6 до приёмки медленной загрузки фото; T12 зависит от T10/T11. T15 (`docs/development/acceptance-run.md`) остаётся за Анной; T14c имеет удалённую ветку `feat/t14c-smoke-script` без PR.
+- **Документация:** статусы в `docs/workstreams/mvp.md` синхронизированы после слияния этапа 1 (`2492d3e`) и T8/T9 (`6fe68d1`): T8 — `PASS`, T9 — `IN PROGRESS` до браузерной приёмки; T4/T10/T11/T12/T13/T14c/T15/T16 остаются `TODO`/в работе.
