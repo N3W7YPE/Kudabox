@@ -2,7 +2,10 @@
 <article class="container-card" data-container-number="{{.Number}}">
   <header class="page-header">
     <div>
-      <p class="breadcrumb"><a href="/containers">← Парк контейнеров</a></p>
+      <p class="breadcrumb">
+        <a href="/containers">← Парк контейнеров</a>
+        {{if .CanReadAccrual}} · <a href="/accruals?container={{.Number}}">Начисления по контейнеру</a>{{end}}
+      </p>
       <h1>{{.Number}}</h1>
       {{if .SizeTypeCode}}<p class="muted">Тип: {{.SizeTypeCode}}</p>{{end}}
       <p class="muted">Роль: {{.RoleLabel}}</p>
@@ -349,6 +352,81 @@
   </section>
   {{end}}
 
+  {{if .CanIssueLease}}
+  <section class="event-form-section" aria-labelledby="lease-issue-heading">
+    <h2 id="lease-issue-heading">Выдать в аренду (LEASE_ISSUED)</h2>
+    {{with index .FormErrors "lease-issue"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
+    {{if .ActiveLease}}
+    <p class="hint">Контейнер уже в активной аренде (выдача от {{.ActiveLease.IssuedOn}}). Повторная выдача до возврата будет отклонена.</p>
+    {{else if eq .TripAxis.ValueCode "active"}}
+    <p class="hint">Выдача в аренду недоступна: у контейнера активное назначение на перевозку{{if .TripAxis.Extra}} ({{.TripAxis.Extra}}){{end}}.</p>
+    {{else if or (eq .TechAxis.ValueCode "damaged") (eq .TechAxis.ValueCode "in_repair") (eq .TechAxis.ValueCode "awaiting_survey")}}
+    <p class="hint">Выдача в аренду недоступна: техническое состояние «{{.TechAxis.ValueLabel}}».</p>
+    {{end}}
+    <form method="post" action="/containers/{{.Number}}/lease/issue" class="event-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="operation_version" value="{{.Version}}">
+      <input type="hidden" name="form_token" value="{{.FormToken}}">
+      <div class="field">
+        <label for="lease_issue_lessee">Арендатор</label>
+        <input id="lease_issue_lessee" name="lessee" type="text" value="{{.LeaseIssueForm.Lessee}}" required autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="lease_issue_issued_on">Дата выдачи</label>
+        <input id="lease_issue_issued_on" name="issued_on" type="date" value="{{.LeaseIssueForm.IssuedOn}}" required>
+      </div>
+      <div class="field">
+        <label for="lease_issue_free_days">Бесплатные дни</label>
+        <input id="lease_issue_free_days" name="free_days" type="number" min="0" step="1" value="{{.LeaseIssueForm.FreeDays}}" required>
+      </div>
+      <div class="field">
+        <label for="lease_issue_rate_minor">Ставка в день (коп.)</label>
+        <input id="lease_issue_rate_minor" name="rate_minor" type="number" min="0" step="1" value="{{.LeaseIssueForm.RateMinor}}" placeholder="120000" required>
+        <p class="hint">Указывается в копейках (например, 120000 = 1 200,00 ₽).</p>
+      </div>
+      <button type="submit" class="primary">Выдать в аренду</button>
+    </form>
+  </section>
+  {{end}}
+
+  {{if .CanReturnLease}}
+  <section class="event-form-section" aria-labelledby="lease-return-heading">
+    <h2 id="lease-return-heading">Оформить возврат из аренды (LEASE_RETURNED)</h2>
+    {{with index .FormErrors "lease-return"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
+    {{if .ActiveLease}}
+    <p class="hint">Активная аренда открыта с {{.ActiveLease.IssuedOn}}.</p>
+    <form method="post" action="/leases/{{.ActiveLease.ID}}/return" class="event-form">
+      <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+      <input type="hidden" name="operation_version" value="{{.Version}}">
+      <input type="hidden" name="form_token" value="{{.FormToken}}">
+      <div class="field">
+        <label for="lease_return_returned_on">Дата возврата</label>
+        <input id="lease_return_returned_on" name="returned_on" type="date" value="{{.LeaseReturnForm.ReturnedOn}}" required>
+      </div>
+      <div class="field">
+        <label for="lease_return_facility_id">Площадка возврата</label>
+        <select id="lease_return_facility_id" name="facility_id" required>
+          <option value="">— выберите площадку —</option>
+          {{range .Facilities}}
+          <option value="{{.ID}}"{{if eq .ID $.LeaseReturnForm.FacilityID}} selected{{end}}>{{.NameDisplay}} ({{.TypeLabel}})</option>
+          {{end}}
+        </select>
+      </div>
+      <div class="field">
+        <label for="lease_return_load_status">Гружёность при возврате</label>
+        <select id="lease_return_load_status" name="load_status" required>
+          <option value="empty"{{if eq .LeaseReturnForm.LoadStatus "empty"}} selected{{end}}>Порожний</option>
+          <option value="full"{{if eq .LeaseReturnForm.LoadStatus "full"}} selected{{end}}>Гружёный</option>
+        </select>
+      </div>
+      <button type="submit" class="primary">Подтвердить возврат</button>
+    </form>
+    {{else}}
+    <p class="hint">Активной аренды для возврата нет.</p>
+    {{end}}
+  </section>
+  {{end}}
+
   {{if .Finance.Visible}}
   <section class="finance-section" aria-labelledby="finance-heading">
     <h2 id="finance-heading">Финансы</h2>
@@ -357,8 +435,9 @@
       <h3>Аренда</h3>
       <dl class="finance-list">
         <div><dt>Арендатор</dt><dd>{{.Finance.Lessee}}</dd></div>
-        <div><dt>Выдача</dt><dd>{{.Finance.IssuedOn}}</dd></div>
-        <div><dt>Возврат</dt><dd>{{if .Finance.ReturnedOn}}{{.Finance.ReturnedOn}}{{else}}не возвращена{{end}}</dd></div>
+        <div><dt>Выдача</dt><dd>{{.Finance.IssuedOn}}{{if .Finance.LeaseIssueEventID}} · <a href="#event-{{.Finance.LeaseIssueEventID}}">событие №{{.Finance.LeaseIssueEventID}}</a>{{end}}</dd></div>
+        <div><dt>Возврат</dt><dd>{{if .Finance.ReturnedOn}}{{.Finance.ReturnedOn}}{{if .Finance.LeaseReturnEventID}} · <a href="#event-{{.Finance.LeaseReturnEventID}}">событие №{{.Finance.LeaseReturnEventID}}</a>{{end}}{{else}}не возвращена{{end}}</dd></div>
+        <div><dt>Бесплатные дни</dt><dd>{{.Finance.FreeDays}}</dd></div>
         <div><dt>Ставка в день</dt><dd><data value="{{.Finance.DailyRateMinor}}">{{.Finance.DailyRateText}}</data></dd></div>
       </dl>
     </div>
@@ -367,10 +446,15 @@
     <div class="finance-block" data-finance="accrual">
       <h3>Начисление {{.Finance.AccrualNumber}}</h3>
       <dl class="finance-list">
+        <div><dt>Дни (плат. / беспл.)</dt><dd>{{.Finance.AccrualPaidDays}} / {{.Finance.AccrualFreeDays}}</dd></div>
         <div><dt>База</dt><dd><data value="{{.Finance.AccrualBaseMinor}}">{{.Finance.AccrualBaseText}}</data></dd></div>
         <div><dt>НДС</dt><dd><data value="{{.Finance.AccrualVatMinor}}">{{.Finance.AccrualVatText}}</data></dd></div>
         <div><dt>Итого</dt><dd><data value="{{.Finance.AccrualTotalMinor}}">{{.Finance.AccrualTotalText}}</data></dd></div>
+        {{if or .Finance.AccrualIssueEventID .Finance.AccrualReturnEventID}}
+        <div><dt>События</dt><dd>{{if .Finance.AccrualIssueEventID}}<a href="#event-{{.Finance.AccrualIssueEventID}}">Выдача №{{.Finance.AccrualIssueEventID}}</a>{{end}}{{if and .Finance.AccrualIssueEventID .Finance.AccrualReturnEventID}} · {{end}}{{if .Finance.AccrualReturnEventID}}<a href="#event-{{.Finance.AccrualReturnEventID}}">Возврат №{{.Finance.AccrualReturnEventID}}</a>{{end}}</dd></div>
+        {{end}}
       </dl>
+      {{if .CanReadAccrual}}<p class="hint"><a href="/accruals?container={{.Number}}">Открыть все начисления по контейнеру</a></p>{{end}}
     </div>
     {{end}}
     {{if .Finance.HasRepair}}
@@ -410,7 +494,7 @@
         </thead>
         <tbody>
           {{range .Timeline}}
-          <tr data-event-id="{{.ID}}" data-append-seq="{{.AppendSeq}}">
+          <tr id="event-{{.ID}}" data-event-id="{{.ID}}" data-append-seq="{{.AppendSeq}}">
             <th scope="row">#{{.AppendSeq}} <span class="muted">ID {{.ID}}</span></th>
             <td>
               <strong>{{.TypeLabel}}</strong> <code>{{.Type}}</code>

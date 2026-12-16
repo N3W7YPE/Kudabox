@@ -103,7 +103,7 @@ func routesMux(deps Deps) *http.ServeMux {
 	mux.Handle("POST /reviews/{id}/accept", RequireRole(ActionReviewOperationalConflict)(http.HandlerFunc(eventsHandler.handleReviewAccept)))
 	mux.Handle("POST /reviews/{id}/reject", RequireRole(ActionReviewOperationalConflict)(http.HandlerFunc(eventsHandler.handleReviewReject)))
 
-	leaseHandler := newLeaseHandlers(deps)
+	leaseHandler := newLeaseHandlers(deps, handlers)
 	mux.Handle("POST /containers/{number}/lease/issue", RequireRole(ActionIssueLease)(http.HandlerFunc(leaseHandler.handleIssueLease)))
 	mux.Handle("POST /leases/{id}/return", RequireRole(ActionReturnLease)(http.HandlerFunc(leaseHandler.handleReturnLease)))
 	mux.Handle("GET /accruals", RequireRole(ActionReadAccrual)(http.HandlerFunc(leaseHandler.handleListAccruals)))

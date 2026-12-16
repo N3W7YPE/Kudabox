@@ -10,12 +10,32 @@
       <span class="badge badge-live" data-integration-mode="live">Режим 1С: live</span>
       {{end}}
     </p>
+    {{if .RoleLabel}}<p class="muted">Роль: {{.RoleLabel}}</p>{{end}}
   </div>
   <nav class="top-nav" aria-label="Навигация">
     <a href="/containers">Парк контейнеров</a>
     <a href="/accruals" aria-current="page">Начисления</a>
   </nav>
 </section>
+
+<form class="filters" method="get" action="/accruals" role="search" aria-label="Поиск начислений">
+  <div class="field field-search">
+    <label for="accrual_container">Номер контейнера</label>
+    <input id="accrual_container" name="container" type="search" value="{{.FilterContainer}}" placeholder="Например, CSQU3054383" autocomplete="off">
+  </div>
+  <div class="field">
+    <label for="accrual_kind">Тип начисления</label>
+    <select id="accrual_kind" name="kind">
+      <option value="">Все типы</option>
+      <option value="ORIGINAL"{{if eq .FilterKind "ORIGINAL"}} selected{{end}}>Исходное</option>
+      <option value="ADJUSTMENT"{{if eq .FilterKind "ADJUSTMENT"}} selected{{end}}>Корректировка</option>
+    </select>
+  </div>
+  <div class="filter-actions">
+    <button type="submit" class="primary">Найти</button>
+    {{if .HasFilters}}<a class="button-link secondary" href="/accruals">Сбросить</a>{{end}}
+  </div>
+</form>
 
 {{if .Error}}
 <p class="form-error" role="alert">{{.Error}}</p>
@@ -35,6 +55,8 @@
         <th>База</th>
         <th>НДС</th>
         <th>Итого</th>
+        <th>События</th>
+        <th>Правила</th>
         <th>Обмен с 1С</th>
         {{if .CanExchange}}<th>Действия 1С</th>{{end}}
       </tr>
@@ -42,15 +64,17 @@
     <tbody>
       {{range .Accruals}}
       <tr>
-        <td>{{.Number}} <small>({{.Kind}})</small></td>
+        <td>{{.Number}} <small>({{.KindLabel}})</small></td>
         <td><a href="/containers/{{.ContainerNumber}}">{{.ContainerNumber}}</a></td>
         <td>{{.Lessee}}</td>
-        <td>{{.DateFrom}} — {{.DateToExclusive}}</td>
+        <td>{{.PeriodText}}</td>
         <td>{{.PaidDays}} / {{.FreeDaysApplied}}</td>
         <td>{{.RateText}}</td>
         <td>{{.BaseText}}</td>
         <td>{{.VatText}}</td>
         <td><strong>{{.TotalText}}</strong></td>
+        <td>{{if .IssueEventID}}<a href="/containers/{{.ContainerNumber}}#event-{{.IssueEventID}}">Выдача №{{.IssueEventID}}</a>{{end}}{{if and .IssueEventID .ReturnEventID}} · {{end}}{{if .ReturnEventID}}<a href="/containers/{{.ContainerNumber}}#event-{{.ReturnEventID}}">Возврат №{{.ReturnEventID}}</a>{{end}}</td>
+        <td>{{.DayRuleLabel}}, {{.VatModeLabel}} ({{.TermsVersion}})</td>
         <td>
           {{if .HasExchange}}
             <div><strong>{{.DocumentStatusLabel}}</strong> ({{.TransportStatusLabel}})</div>

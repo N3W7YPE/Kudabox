@@ -17,13 +17,8 @@ func newExchangeHandlers(deps Deps) *exchangeHandlers {
 }
 
 func (h *exchangeHandlers) handleSendExchange(w http.ResponseWriter, r *http.Request) {
-	_, role, err := CurrentAuthor(r)
-	if err != nil {
-		http.Error(w, "требуется вход", http.StatusUnauthorized)
-		return
-	}
-	if err := Authorize(role, ActionSendExchange, RecordScope{}); err != nil {
-		http.Error(w, "передача в 1С доступна только бухгалтеру", http.StatusForbidden)
+	if err := AuthorizeRequest(r, ActionSendExchange, RecordScope{}); err != nil {
+		WriteAuthError(w, err)
 		return
 	}
 	if h == nil || h.svc == nil {
@@ -56,13 +51,8 @@ func (h *exchangeHandlers) handleSendExchange(w http.ResponseWriter, r *http.Req
 }
 
 func (h *exchangeHandlers) handleRefreshExchange(w http.ResponseWriter, r *http.Request) {
-	_, role, err := CurrentAuthor(r)
-	if err != nil {
-		http.Error(w, "требуется вход", http.StatusUnauthorized)
-		return
-	}
-	if err := Authorize(role, ActionRefreshExchange, RecordScope{}); err != nil {
-		http.Error(w, "обновление статуса 1С доступно только бухгалтеру", http.StatusForbidden)
+	if err := AuthorizeRequest(r, ActionRefreshExchange, RecordScope{}); err != nil {
+		WriteAuthError(w, err)
 		return
 	}
 	if h == nil || h.svc == nil {

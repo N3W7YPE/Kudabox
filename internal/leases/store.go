@@ -34,6 +34,20 @@ var (
 	ErrReturnConflict = errors.New("leases: return replay data mismatch")
 )
 
+// CommandCheck выполняет дополнительные проверки (например, прав и версии формы)
+// внутри транзакции под блокировкой строки containers.
+type CommandCheck func(ctx context.Context, tx *containers.Tx, locked containers.Container) error
+
+// CommandOptions задает дополнительные проверки и токен веб-формы
+// внутри транзакции Gateway.WithCommand.
+type CommandOptions struct {
+	// FormToken фиксирует внешний ключ события из веб-формы (опционально).
+	FormToken string
+	// BeforeWrite выполняется под блокировкой строки containers до записи
+	// события и доменных строк.
+	BeforeWrite CommandCheck
+}
+
 // ReturnResult содержит идентификаторы подтвержденного события возврата и
 // созданного исходного начисления (контракт связки T10/T11).
 type ReturnResult struct {
@@ -166,9 +180,9 @@ func normalizeTermsDefaults(t domain.Terms) domain.Terms {
 	}
 	if t.TaxMode == "" {
 		t.TaxMode = def.TaxMode
-	}
-	if t.VatRateBps == 0 && t.Version == "" {
-		t.VatRateBps = def.VatRateBps
+		if t.VatRateBps == 0 {
+			t.VatRateBps = def.VatRateBps
+		}
 	}
 	if t.Rounding == "" {
 		t.Rounding = def.Rounding
@@ -183,6 +197,11 @@ func normalizeTermsDefaults(t domain.Terms) domain.Terms {
 // проверяет доступность контейнера, отсутствие активной аренды и пересечений
 // интервалов, фиксирует снапшот Terms и записывает событие LEASE_ISSUED.
 func (s *Store) Issue(ctx context.Context, containerID int64, lessee string, issuedOn time.Time, freeDays int, rateMinor int64, authorID int64) (int64, error) {
+	return s.IssueWithOptions(ctx, containerID, lessee, issuedOn, freeDays, rateMinor, authorID, CommandOptions{})
+}
+
+// IssueWithOptions выполняет выдачу в аренду с дополнительными проверками и токеном формы под блокировкой контейнера.
+func (s *Store) IssueWithOptions(ctx context.Context, containerID int64, lessee string, issuedOn time.Time, freeDays int, rateMinor int64, authorID int64, opts CommandOptions) (int64, error) {
 	if s == nil || s.pool == nil || s.gateway == nil || s.containerStore == nil {
 		return 0, fmt.Errorf("%w: lease store is not initialized", ErrInvalid)
 	}
@@ -202,7 +221,12 @@ func (s *Store) Issue(ctx context.Context, containerID int64, lessee string, iss
 	issuedDate := calendarDate(issuedOn, loc)
 
 	var leaseID int64
-	err = s.gateway.WithCommand(ctx, containerID, containers.Actor{ID: authorID, Role: "lease_manager"}, func(tx *containers.Tx, _ containers.Container) error {
+	err = s.gateway.WithCommand(ctx, containerID, containers.Actor{ID: authorID, Role: "lease_manager"}, func(tx *containers.Tx, locked containers.Container) error {
+		if opts.BeforeWrite != nil {
+			if err := opts.BeforeWrite(ctx, tx, locked); err != nil {
+				return err
+			}
+		}
 		if err := checkContainerEligibleForLease(ctx, tx, containerID); err != nil {
 			return err
 		}
@@ -210,19 +234,8 @@ func (s *Store) Issue(ctx context.Context, containerID int64, lessee string, iss
 			return err
 		}
 
-		err := tx.QueryRow(ctx, `
-INSERT INTO leases (
-    container_id, lessee, issued_on, daily_rate_minor, free_days,
-    day_rule, vat_mode, vat_rate_bps, rounding_mode, currency,
-    timezone, terms_version, status
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'RUB', $10, $11, 'active')
-RETURNING id`,
-			containerID, lessee, issuedDate, snapshot.RateMinor, snapshot.FreeDays,
-			string(snapshot.DayRule), string(snapshot.TaxMode), snapshot.VatRateBps,
-			snapshot.Rounding, snapshot.Timezone, snapshot.Version,
-		).Scan(&leaseID)
-		if err != nil {
-			return mapLeaseDBError(err)
+		if err := tx.QueryRow(ctx, `SELECT nextval(pg_get_serial_sequence('leases', 'id'))`).Scan(&leaseID); err != nil {
+			return fmt.Errorf("allocate lease id: %w", err)
 		}
 
 		termsJSON, err := json.Marshal(snapshot)
@@ -237,11 +250,18 @@ RETURNING id`,
 			return fmt.Errorf("marshal LEASE_ISSUED payload: %w", err)
 		}
 
+		sourceRef := fmt.Sprintf("lease-issue:%d", leaseID)
+		externalID := fmt.Sprintf("lease-issue-%d", leaseID)
+		if tok := strings.TrimSpace(opts.FormToken); tok != "" {
+			sourceRef = "lease-issue:" + tok
+			externalID = "form-lease-issue-" + tok
+		}
+
 		eventID, _, err := s.containerStore.AppendEvent(
 			ctx, tx, containerID, authorID,
 			"form",
-			fmt.Sprintf("lease-issue:%d", leaseID),
-			fmt.Sprintf("lease-issue-%d", leaseID),
+			sourceRef,
+			externalID,
 			domain.Event{
 				Type:     domain.EventLeaseIssued,
 				Planned:  domain.Actual,
@@ -254,8 +274,17 @@ RETURNING id`,
 			return err
 		}
 
-		if _, err := tx.Exec(ctx, `UPDATE leases SET issued_event_id = $1 WHERE id = $2`, eventID, leaseID); err != nil {
-			return fmt.Errorf("link issued_event_id: %w", err)
+		if _, err := tx.Exec(ctx, `
+INSERT INTO leases (
+    id, container_id, lessee, issued_on, daily_rate_minor, free_days,
+    day_rule, vat_mode, vat_rate_bps, rounding_mode, currency,
+    timezone, terms_version, status, issued_event_id
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'RUB', $11, $12, 'active', $13)`,
+			leaseID, containerID, lessee, issuedDate, snapshot.RateMinor, snapshot.FreeDays,
+			string(snapshot.DayRule), string(snapshot.TaxMode), snapshot.VatRateBps,
+			snapshot.Rounding, snapshot.Timezone, snapshot.Version, eventID,
+		); err != nil {
+			return mapLeaseDBError(err)
 		}
 		return nil
 	})
@@ -271,6 +300,11 @@ RETURNING id`,
 // Точный повтор возвращает те же ReturnEventID и AccrualID; измененные данные
 // для уже закрытой аренды возвращают ErrReturnConflict.
 func (s *Store) Return(ctx context.Context, leaseID int64, returnedOn time.Time, facilityID int64, loadStatus string, authorID int64) (ReturnResult, error) {
+	return s.ReturnWithOptions(ctx, leaseID, returnedOn, facilityID, loadStatus, authorID, CommandOptions{})
+}
+
+// ReturnWithOptions оформляет возврат из аренды с дополнительными проверками и токеном формы под блокировкой контейнера.
+func (s *Store) ReturnWithOptions(ctx context.Context, leaseID int64, returnedOn time.Time, facilityID int64, loadStatus string, authorID int64, opts CommandOptions) (ReturnResult, error) {
 	if s == nil || s.pool == nil || s.gateway == nil || s.containerStore == nil {
 		return ReturnResult{}, fmt.Errorf("%w: lease store is not initialized", ErrInvalid)
 	}
@@ -291,10 +325,18 @@ func (s *Store) Return(ctx context.Context, leaseID int64, returnedOn time.Time,
 	}
 
 	var result ReturnResult
-	err := s.gateway.WithCommand(ctx, containerID, containers.Actor{ID: authorID, Role: "terminal_worker"}, func(tx *containers.Tx, _ containers.Container) error {
+	err := s.gateway.WithCommand(ctx, containerID, containers.Actor{ID: authorID, Role: "terminal_worker"}, func(tx *containers.Tx, locked containers.Container) error {
+		if opts.BeforeWrite != nil {
+			if err := opts.BeforeWrite(ctx, tx, locked); err != nil {
+				return err
+			}
+		}
 		lease, err := loadLeaseForUpdate(ctx, tx, leaseID)
 		if err != nil {
 			return err
+		}
+		if lease.ContainerID != locked.ID {
+			return fmt.Errorf("%w: lease %d belongs to container %d, not %d", ErrInvalid, lease.ID, lease.ContainerID, locked.ID)
 		}
 
 		loc, err := loadTimezone(lease.Timezone)
@@ -312,6 +354,14 @@ func (s *Store) Return(ctx context.Context, leaseID int64, returnedOn time.Time,
 			return nil
 		}
 
+		var facilityExists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM facilities WHERE id = $1)`, facilityID).Scan(&facilityExists); err != nil {
+			return fmt.Errorf("validate facility %d: %w", facilityID, err)
+		}
+		if !facilityExists {
+			return fmt.Errorf("%w: unknown facility %d", ErrInvalid, facilityID)
+		}
+
 		frozenTerms := domain.Terms{
 			DayRule:    lease.DayRule,
 			Timezone:   lease.Timezone,
@@ -322,7 +372,9 @@ func (s *Store) Return(ctx context.Context, leaseID int64, returnedOn time.Time,
 			FreeDays:   lease.FreeDays,
 			Version:    lease.TermsVersion,
 		}
-		rent, err := domain.CalcRent(lease.IssuedOn, returnedDate, frozenTerms, loc)
+		issuedInLoc := calendarDateInLocation(lease.IssuedOn, loc)
+		returnedInLoc := calendarDateInLocation(returnedDate, loc)
+		rent, err := domain.CalcRent(issuedInLoc, returnedInLoc, frozenTerms, loc)
 		if err != nil {
 			return err
 		}
@@ -336,11 +388,18 @@ func (s *Store) Return(ctx context.Context, leaseID int64, returnedOn time.Time,
 			return fmt.Errorf("marshal LEASE_RETURNED payload: %w", err)
 		}
 
+		sourceRef := fmt.Sprintf("lease-return:%d", lease.ID)
+		externalID := fmt.Sprintf("lease-return-%d", lease.ID)
+		if tok := strings.TrimSpace(opts.FormToken); tok != "" {
+			sourceRef = "lease-return:" + tok
+			externalID = "form-lease-return-" + tok
+		}
+
 		returnEventID, _, err := s.containerStore.AppendEvent(
 			ctx, tx, containerID, authorID,
 			"form",
-			fmt.Sprintf("lease-return:%d", lease.ID),
-			fmt.Sprintf("lease-return-%d", lease.ID),
+			sourceRef,
+			externalID,
 			domain.Event{
 				Type:     domain.EventLeaseReturned,
 				Planned:  domain.Actual,
@@ -430,9 +489,9 @@ func (s *Store) ListAccruals(ctx context.Context, filter AccrualFilter) ([]Accru
 	var args []any
 	argN := 1
 
-	if num := strings.TrimSpace(filter.ContainerNumber); num != "" {
-		conds = append(conds, fmt.Sprintf("c.container_number = $%d", argN))
-		args = append(args, domain.Normalize(num))
+	if num := domain.NormalizeForSearch(filter.ContainerNumber); num != "" {
+		conds = append(conds, fmt.Sprintf(`c.container_number LIKE $%d ESCAPE '\'`, argN))
+		args = append(args, "%"+escapeLikePattern(num)+"%")
 		argN++
 	}
 	if filter.LeaseID > 0 {
@@ -543,7 +602,7 @@ func checkContainerEligibleForLease(ctx context.Context, tx *containers.Tx, cont
 	return nil
 }
 
-func checkLeaseIntervals(ctx context.Context, tx *containers.Tx, containerID int64, issuedDate time.Time, newRule domain.DayRule) error {
+func checkLeaseIntervals(ctx context.Context, tx *containers.Tx, containerID int64, issuedDate time.Time, _ domain.DayRule) error {
 	rows, err := tx.Query(ctx, `SELECT issued_on, returned_on, day_rule FROM leases WHERE container_id = $1`, containerID)
 	if err != nil {
 		return fmt.Errorf("query existing leases: %w", err)
@@ -561,18 +620,19 @@ func checkLeaseIntervals(ctx context.Context, tx *containers.Tx, containerID int
 		if exReturned != nil {
 			exEnd = *exReturned
 		}
-		rule := domain.DayRule(exRule)
-		if rule == domain.DayRuleBothEdgeDays || newRule == domain.DayRuleBothEdgeDays {
-			if domain.IntervalsOverlap(exIssued, exEnd, issuedDate, time.Time{}, domain.DayRuleBothEdgeDays) {
-				return ErrLeaseOverlap
-			}
-			continue
-		}
-		if domain.IntervalsOverlap(exIssued, exEnd, issuedDate, time.Time{}, domain.DayRuleReturnDayFree) {
+		// Соответствует DB trigger/EXCLUDE (0001_schema.sql): границы каждого
+		// существующего интервала определяются его собственным day_rule.
+		if domain.IntervalsOverlap(exIssued, exEnd, issuedDate, time.Time{}, domain.DayRule(exRule)) {
 			return ErrLeaseOverlap
 		}
 	}
 	return rows.Err()
+}
+
+var likePatternEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func escapeLikePattern(s string) string {
+	return likePatternEscaper.Replace(s)
 }
 
 func loadLeaseForUpdate(ctx context.Context, tx *containers.Tx, leaseID int64) (Lease, error) {
@@ -656,8 +716,18 @@ func loadTimezone(tz string) (*time.Location, error) {
 }
 
 func calendarDate(t time.Time, loc *time.Location) time.Time {
+	// Date-only значения (полночь UTC, например из time.Parse("2006-01-02", ...))
+	// трактуются как уже заданная календарная дата без сдвига через часовой пояс.
+	if t.Location() == time.UTC && t.Hour() == 0 && t.Minute() == 0 && t.Second() == 0 && t.Nanosecond() == 0 {
+		return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	}
 	y, m, d := t.In(loc).Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+func calendarDateInLocation(dateUTC time.Time, loc *time.Location) time.Time {
+	y, m, d := dateUTC.Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, loc)
 }
 
 func sameCalendarDate(a, b time.Time) bool {
