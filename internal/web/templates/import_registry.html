@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Импорт реестра контейнеров</title>
+<script src="/static/htmx.min.js" defer></script>
 <style>
 body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; color: #1f2933; }
 main { max-width: 1100px; margin: 0 auto; }
@@ -26,7 +27,10 @@ code { word-break: break-all; }
 
 {{if eq .Stage "upload"}}
 <p class="hint">Файл XLSX до {{.MaxBytesMB}} МБ, не более {{.MaxRows}} строк данных. Заголовок должен содержать колонки номера и типа.</p>
-<form method="post" action="/imports/registry/preview" enctype="multipart/form-data">
+<form method="post" action="/imports/registry/preview" enctype="multipart/form-data"
+      hx-post="/imports/registry/preview" hx-encoding="multipart/form-data"
+      hx-headers='{"X-CSRF-Token":"{{.CSRFToken}}"}' hx-target="main" hx-select="main" hx-swap="outerHTML">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 <label for="file">Файл XLSX</label>
 <input id="file" name="file" type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" required>
 <button type="submit">Проверить файл</button>
@@ -37,6 +41,7 @@ code { word-break: break-all; }
 <h2>Предпросмотр загрузки №{{.BatchID}}</h2>
 <p>Файл: <strong>{{.FileName}}</strong>. SHA-256: <code>{{.FileSHA256}}</code></p>
 <form method="post" action="/imports/registry/confirm">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 <input type="hidden" name="batch_id" value="{{.BatchID}}">
 <table>
 <thead>
