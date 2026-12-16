@@ -31,6 +31,16 @@ const (
 	multipartParseMemory int64 = 1 << 20
 )
 
+// optionalCSRFToken returns the session CSRF token for rendering, or an empty
+// string when the import handler is exercised in isolation without auth middleware.
+func optionalCSRFToken(r *http.Request) string {
+	token, err := CSRFToken(r)
+	if err != nil {
+		return ""
+	}
+	return token
+}
+
 // registryRequestBodyLimit возвращает предел тела multipart-запроса с запасом
 // на служебную оболочку вокруг файла.
 func registryRequestBodyLimit(fileLimit int64) int64 {
@@ -122,6 +132,7 @@ type importRegistryOutcomeView struct {
 type importRegistryPage struct {
 	Stage        string
 	Error        string
+	CSRFToken    string
 	SheetName    string
 	NumberColumn string
 	TypeColumn   string
@@ -155,13 +166,14 @@ func registryStatusLabel(status string) string {
 	}
 }
 
-func (h *RegistryImportHandler) newPage(stage string) importRegistryPage {
+func (h *RegistryImportHandler) newPage(r *http.Request, stage string) importRegistryPage {
 	maxMB := (h.Limit.MaxBytes + (1 << 20) - 1) >> 20
 	if maxMB < 1 {
 		maxMB = 1
 	}
 	return importRegistryPage{
 		Stage:        stage,
+		CSRFToken:    optionalCSRFToken(r),
 		SheetName:    h.Profile.SheetName,
 		NumberColumn: h.Profile.NumberColumn,
 		TypeColumn:   h.Profile.TypeColumn,
@@ -181,14 +193,14 @@ func (h *RegistryImportHandler) render(w http.ResponseWriter, status int, page i
 	_, _ = w.Write(buf.Bytes())
 }
 
-func (h *RegistryImportHandler) renderErrorWithStage(w http.ResponseWriter, status int, stage, message string) {
-	page := h.newPage(stage)
+func (h *RegistryImportHandler) renderErrorWithStage(w http.ResponseWriter, r *http.Request, status int, stage, message string) {
+	page := h.newPage(r, stage)
 	page.Error = message
 	h.render(w, status, page)
 }
 
-func (h *RegistryImportHandler) renderError(w http.ResponseWriter, status int, message string) {
-	h.renderErrorWithStage(w, status, "upload", message)
+func (h *RegistryImportHandler) renderError(w http.ResponseWriter, r *http.Request, status int, message string) {
+	h.renderErrorWithStage(w, r, status, "upload", message)
 }
 
 // dispatcherAuthor проверяет авторизацию и роль диспетчера до чтения тела
@@ -200,13 +212,13 @@ func (h *RegistryImportHandler) dispatcherAuthor(w http.ResponseWriter, r *http.
 		return 0, false
 	}
 	if role != "dispatcher" {
-		h.renderErrorWithStage(w, http.StatusForbidden, "error", "Недостаточно прав: импорт реестра доступен только диспетчеру.")
+		h.renderErrorWithStage(w, r, http.StatusForbidden, "error", "Недостаточно прав: импорт реестра доступен только диспетчеру.")
 		return 0, false
 	}
 	return authorID, true
 }
 
-func (h *RegistryImportHandler) renderImportError(w http.ResponseWriter, err error) {
+func (h *RegistryImportHandler) renderImportError(w http.ResponseWriter, r *http.Request, err error) {
 	message := "Не удалось прочитать файл XLSX."
 	switch {
 	case errors.Is(err, imports.ErrLayout):
@@ -214,19 +226,19 @@ func (h *RegistryImportHandler) renderImportError(w http.ResponseWriter, err err
 	case errors.Is(err, imports.ErrLimit):
 		message = fmt.Sprintf("Превышен лимит импорта: файл до %d МБ, строк до %d, листов до %d.", (h.Limit.MaxBytes+(1<<20)-1)>>20, h.Limit.MaxRows, h.Limit.MaxSheets)
 	}
-	h.renderError(w, http.StatusBadRequest, message)
+	h.renderError(w, r, http.StatusBadRequest, message)
 }
 
-func (h *RegistryImportHandler) renderServiceError(w http.ResponseWriter, err error) {
+func (h *RegistryImportHandler) renderServiceError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, imports.ErrForbidden):
-		h.renderError(w, http.StatusForbidden, "Недостаточно прав: импорт реестра доступен только диспетчеру.")
+		h.renderError(w, r, http.StatusForbidden, "Недостаточно прав: импорт реестра доступен только диспетчеру.")
 	case errors.Is(err, imports.ErrInvalidFileHash), errors.Is(err, imports.ErrBatchNotFound),
 		errors.Is(err, imports.ErrBatchKind), errors.Is(err, imports.ErrRowNotInBatch),
 		errors.Is(err, imports.ErrLayout):
-		h.renderError(w, http.StatusBadRequest, "Некорректная загрузка или выбранные строки. Обновите страницу и повторите действие.")
+		h.renderError(w, r, http.StatusBadRequest, "Некорректная загрузка или выбранные строки. Обновите страницу и повторите действие.")
 	default:
-		h.renderError(w, http.StatusInternalServerError, "Не удалось выполнить операцию импорта. Повторите попытку.")
+		h.renderError(w, r, http.StatusInternalServerError, "Не удалось выполнить операцию импорта. Повторите попытку.")
 	}
 }
 
@@ -238,7 +250,7 @@ func (h *RegistryImportHandler) handleForm(w http.ResponseWriter, r *http.Reques
 	if _, ok := h.dispatcherAuthor(w, r); !ok {
 		return
 	}
-	h.render(w, http.StatusOK, h.newPage("upload"))
+	h.render(w, http.StatusOK, h.newPage(r, "upload"))
 }
 
 func (h *RegistryImportHandler) handlePreview(w http.ResponseWriter, r *http.Request) {
@@ -254,9 +266,9 @@ func (h *RegistryImportHandler) handlePreview(w http.ResponseWriter, r *http.Req
 	if err := r.ParseMultipartForm(multipartParseMemory); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			h.renderError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Файл больше %d МБ.", (h.Limit.MaxBytes+(1<<20)-1)>>20))
+			h.renderError(w, r, http.StatusRequestEntityTooLarge, fmt.Sprintf("Файл больше %d МБ.", (h.Limit.MaxBytes+(1<<20)-1)>>20))
 		} else {
-			h.renderError(w, http.StatusBadRequest, "Форма загрузки повреждена.")
+			h.renderError(w, r, http.StatusBadRequest, "Форма загрузки повреждена.")
 		}
 		return
 	}
@@ -265,41 +277,41 @@ func (h *RegistryImportHandler) handlePreview(w http.ResponseWriter, r *http.Req
 	}
 	file, header, err := r.FormFile("file")
 	if err != nil {
-		h.renderError(w, http.StatusBadRequest, "Выберите файл XLSX.")
+		h.renderError(w, r, http.StatusBadRequest, "Выберите файл XLSX.")
 		return
 	}
 	defer file.Close()
 	data, err := io.ReadAll(io.LimitReader(file, h.Limit.MaxBytes+1))
 	if err != nil {
-		h.renderError(w, http.StatusBadRequest, "Не удалось прочитать файл.")
+		h.renderError(w, r, http.StatusBadRequest, "Не удалось прочитать файл.")
 		return
 	}
 	if int64(len(data)) > h.Limit.MaxBytes {
-		h.renderError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("Файл больше %d МБ.", (h.Limit.MaxBytes+(1<<20)-1)>>20))
+		h.renderError(w, r, http.StatusRequestEntityTooLarge, fmt.Sprintf("Файл больше %d МБ.", (h.Limit.MaxBytes+(1<<20)-1)>>20))
 		return
 	}
 	if len(data) == 0 {
-		h.renderError(w, http.StatusBadRequest, "Файл пуст.")
+		h.renderError(w, r, http.StatusBadRequest, "Файл пуст.")
 		return
 	}
 	sum := sha256.Sum256(data)
 	hash := hex.EncodeToString(sum[:])
 	rows, err := imports.ParseRegistry(bytes.NewReader(data), h.Profile, h.Limit)
 	if err != nil {
-		h.renderImportError(w, err)
+		h.renderImportError(w, r, err)
 		return
 	}
 	batchID, err := h.Importer.StageRegistry(r.Context(), header.Filename, hash, h.Profile, rows, authorID)
 	if err != nil {
-		h.renderServiceError(w, err)
+		h.renderServiceError(w, r, err)
 		return
 	}
 	staged, err := h.Importer.BatchRows(r.Context(), batchID, authorID)
 	if err != nil {
-		h.renderServiceError(w, err)
+		h.renderServiceError(w, r, err)
 		return
 	}
-	page := h.newPage("preview")
+	page := h.newPage(r, "preview")
 	page.BatchID = batchID
 	page.FileName = header.Filename
 	page.FileSHA256 = hash
@@ -330,12 +342,12 @@ func (h *RegistryImportHandler) handleConfirm(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		h.renderError(w, http.StatusBadRequest, "Некорректная форма подтверждения.")
+		h.renderError(w, r, http.StatusBadRequest, "Некорректная форма подтверждения.")
 		return
 	}
 	batchID, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("batch_id")), 10, 64)
 	if err != nil || batchID <= 0 {
-		h.renderError(w, http.StatusBadRequest, "Не указан номер загрузки.")
+		h.renderError(w, r, http.StatusBadRequest, "Не указан номер загрузки.")
 		return
 	}
 	rawIDs := r.Form["row_id"]
@@ -343,17 +355,17 @@ func (h *RegistryImportHandler) handleConfirm(w http.ResponseWriter, r *http.Req
 	for _, raw := range rawIDs {
 		id, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
 		if err != nil || id <= 0 {
-			h.renderError(w, http.StatusBadRequest, "Некорректный список выбранных строк.")
+			h.renderError(w, r, http.StatusBadRequest, "Некорректный список выбранных строк.")
 			return
 		}
 		rowIDs = append(rowIDs, id)
 	}
 	outcomes, err := h.Importer.ConfirmRegistry(r.Context(), batchID, rowIDs, authorID)
 	if err != nil {
-		h.renderServiceError(w, err)
+		h.renderServiceError(w, r, err)
 		return
 	}
-	page := h.newPage("confirm")
+	page := h.newPage(r, "confirm")
 	page.BatchID = batchID
 	for _, outcome := range outcomes {
 		page.Outcomes = append(page.Outcomes, importRegistryOutcomeView{

@@ -259,27 +259,96 @@ type gateInFormState struct {
 	Reason     string
 }
 
+type gateOutFormState struct {
+	Submitted bool
+	FactDate  string
+	Reason    string
+}
+
+type tripAssignedFormState struct {
+	Submitted  bool
+	TripNumber string
+	FactDate   string
+	Reason     string
+}
+
+type tripReleasedFormState struct {
+	Submitted     bool
+	TripNumber    string
+	PlannedActual string
+	FactDate      string
+	Reason        string
+}
+
+type inventoryFormState struct {
+	Submitted      bool
+	LocationMode   string
+	FacilityID     int64
+	LastFacilityID int64
+	LoadStatus     string
+	TripStatus     string
+	TripNumber     string
+	TechCondition  string
+	FactDate       string
+	Reason         string
+}
+
+type correctionFormState struct {
+	Submitted      bool
+	TargetEventID  int64
+	LocationMode   string
+	FacilityID     int64
+	LastFacilityID int64
+	LoadStatus     string
+	TripStatus     string
+	TripNumber     string
+	TechCondition  string
+	FactDate       string
+	Reason         string
+}
+
+type cardFormSubmission struct {
+	GateIn       gateInFormState
+	GateOut      gateOutFormState
+	TripAssigned tripAssignedFormState
+	TripReleased tripReleasedFormState
+	Inventory    inventoryFormState
+	Correction   correctionFormState
+}
+
 type containerCardPage struct {
-	Title              string
-	ContainerID        int64
-	Number             string
-	SizeTypeCode       string
-	Role               string
-	RoleLabel          string
-	AvailabilityReason string
-	AvailabilityLabel  string
-	LocationAxis       cardAxis
-	LoadAxis           cardAxis
-	TripAxis           cardAxis
-	TechAxis           cardAxis
-	Timeline           []timelineRow
-	Facilities         []facilityOption
-	CanRecordMovement  bool
-	CSRFToken          string
-	Version            int64
-	Form               gateInFormState
-	GateInError        string
-	Finance            financeView
+	Title                 string
+	ContainerID           int64
+	Number                string
+	SizeTypeCode          string
+	Role                  string
+	RoleLabel             string
+	AvailabilityReason    string
+	AvailabilityLabel     string
+	LocationAxis          cardAxis
+	LoadAxis              cardAxis
+	TripAxis              cardAxis
+	TechAxis              cardAxis
+	Timeline              []timelineRow
+	Facilities            []facilityOption
+	CanRecordMovement     bool
+	CanAssignTrip         bool
+	CanReleaseTrip        bool
+	CanInventory          bool
+	CanCorrectOperational bool
+	CanCorrectFinancial   bool
+	CSRFToken             string
+	FormToken             string
+	Version               int64
+	Form                  gateInFormState
+	GateOutForm           gateOutFormState
+	TripAssignedForm      tripAssignedFormState
+	TripReleasedForm      tripReleasedFormState
+	InventoryForm         inventoryFormState
+	CorrectionForm        correctionFormState
+	GateInError           string
+	FormErrors            map[string]string
+	Finance               financeView
 }
 
 func queryFacilities(ctx context.Context, q interface {
@@ -649,7 +718,7 @@ func (h *containerHandlers) handleCard(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	data, found, err := h.loadCardData(r.Context(), r, number, role, gateInFormState{})
+	data, found, err := h.loadCardData(r.Context(), r, number, role, cardFormSubmission{})
 	if err != nil {
 		WriteAuthError(w, fmt.Errorf("load container card: %w", err))
 		return
@@ -665,7 +734,7 @@ func (h *containerHandlers) handleCard(w http.ResponseWriter, r *http.Request) {
 	renderHTMLTemplate(w, containerCardTemplate, http.StatusOK, data)
 }
 
-func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, number, role string, form gateInFormState) (containerCardPage, bool, error) {
+func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, number, role string, forms cardFormSubmission) (containerCardPage, bool, error) {
 	tx, err := h.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return containerCardPage{}, false, fmt.Errorf("begin card snapshot: %w", err)
@@ -752,8 +821,42 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 	if err != nil {
 		return containerCardPage{}, false, err
 	}
+	formToken, err := randomToken()
+	if err != nil {
+		return containerCardPage{}, false, fmt.Errorf("generate card form token: %w", err)
+	}
+	form := forms.GateIn
 	if form.FacilityID == 0 && facilityID != nil {
 		form.FacilityID = *facilityID
+	}
+	gateOutForm := forms.GateOut
+	assignedForm := forms.TripAssigned
+	releasedForm := forms.TripReleased
+	if releasedForm.PlannedActual == "" {
+		releasedForm.PlannedActual = "actual"
+	}
+	if !releasedForm.Submitted {
+		releasedForm.TripNumber = tripNumber
+	}
+	inventoryForm := forms.Inventory
+	if !inventoryForm.Submitted {
+		inventoryForm.LocationMode = locationMode
+		inventoryForm.LoadStatus = loadStatus
+		inventoryForm.TripStatus = tripStatus
+		inventoryForm.TripNumber = tripNumber
+		inventoryForm.TechCondition = techCondition
+		inventoryForm.FacilityID = axisEventID(facilityID)
+		inventoryForm.LastFacilityID = axisEventID(lastFacilityID)
+	}
+	correctionForm := forms.Correction
+	if !correctionForm.Submitted {
+		correctionForm.LocationMode = locationMode
+		correctionForm.LoadStatus = loadStatus
+		correctionForm.TripStatus = tripStatus
+		correctionForm.TripNumber = tripNumber
+		correctionForm.TechCondition = techCondition
+		correctionForm.FacilityID = axisEventID(facilityID)
+		correctionForm.LastFacilityID = axisEventID(lastFacilityID)
 	}
 
 	page := containerCardPage{
@@ -803,13 +906,25 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 			EventAtISO:     axisEventISO(techEventID, techAt),
 			EventID:        axisEventID(techEventID),
 		},
-		Timeline:          timeline,
-		Facilities:        facilities,
-		CanRecordMovement: Can(role, ActionRecordMovement),
-		CSRFToken:         csrfToken,
-		Version:           version,
-		Form:              form,
-		Finance:           finance,
+		Timeline:              timeline,
+		Facilities:            facilities,
+		CanRecordMovement:     Can(role, ActionRecordMovement),
+		CanAssignTrip:         Can(role, ActionAssignTrip),
+		CanReleaseTrip:        Can(role, ActionReleaseTrip),
+		CanInventory:          Can(role, ActionOpeningInventory),
+		CanCorrectOperational: Can(role, ActionCorrectOperational),
+		CanCorrectFinancial:   Can(role, ActionCorrectFinancial),
+		CSRFToken:             csrfToken,
+		FormToken:             formToken,
+		Version:               version,
+		Form:                  form,
+		GateOutForm:           gateOutForm,
+		TripAssignedForm:      assignedForm,
+		TripReleasedForm:      releasedForm,
+		InventoryForm:         inventoryForm,
+		CorrectionForm:        correctionForm,
+		FormErrors:            map[string]string{},
+		Finance:               finance,
 	}
 	return page, true, nil
 }
@@ -999,6 +1114,801 @@ func tripAxisExtra(status, number string) string {
 	return "Последний рейс " + number
 }
 
+func normalizedFormToken(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		token, err := randomToken()
+		if err != nil {
+			return "", fmt.Errorf("generate form token: %w", err)
+		}
+		return token, nil
+	}
+	if len(raw) > 128 {
+		return "", fmt.Errorf("%w: form token is too long", containers.ErrInvalid)
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		return "", fmt.Errorf("%w: invalid form token", containers.ErrInvalid)
+	}
+	return raw, nil
+}
+
+func formEventIdentity(kind, token string) (sourceRef, externalID string) {
+	return kind + ":" + token, "form-" + kind + "-" + token
+}
+
+func parseOptionalPositiveID(raw string) (int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("%w: invalid identifier %q", containers.ErrInvalid, raw)
+	}
+	return id, nil
+}
+
+func int64PtrFromForm(id int64) *int64 {
+	if id <= 0 {
+		return nil
+	}
+	value := id
+	return &value
+}
+
+func authorizeCommandActor(ctx context.Context, tx *containers.Tx, actorID int64, action string, containerID, objectContainerID int64) error {
+	var currentRole string
+	err := tx.QueryRow(ctx, `SELECT role FROM users WHERE id = $1 AND is_active = TRUE`, actorID).Scan(&currentRole)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("%w: actor is inactive or unknown", ErrForbidden)
+	}
+	if err != nil {
+		return fmt.Errorf("load current actor role: %w", err)
+	}
+	return Authorize(currentRole, action, RecordScope{
+		ContainerID:       containerID,
+		ObjectContainerID: objectContainerID,
+	})
+}
+
+func (h *containerHandlers) lookupContainerID(ctx context.Context, number string) (int64, error) {
+	var containerID int64
+	err := h.db.QueryRow(ctx, `SELECT id FROM containers WHERE container_number = $1`, number).Scan(&containerID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, fmt.Errorf("%w: container %s", containers.ErrNotFound, number)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("lookup container %s: %w", number, err)
+	}
+	return containerID, nil
+}
+
+func (h *containerHandlers) executeContainerCommand(
+	r *http.Request,
+	number string,
+	actorID int64,
+	role, action, kind, formToken string,
+	token OperationToken,
+	source string,
+	build func(ctx context.Context, tx *containers.Tx, locked containers.Container) (domain.Event, error),
+) error {
+	ctx := r.Context()
+	containerID, err := h.lookupContainerID(ctx, number)
+	if err != nil {
+		return err
+	}
+	if err := AuthorizeRequest(r, action, RecordScope{
+		ContainerID:       containerID,
+		ObjectContainerID: containerID,
+	}); err != nil {
+		return err
+	}
+	operationToken, err := normalizedFormToken(formToken)
+	if err != nil {
+		return err
+	}
+	sourceRef, externalID := formEventIdentity(kind, operationToken)
+	return h.gateway.WithCommand(ctx, containerID, containers.Actor{ID: actorID, Role: role}, func(tx *containers.Tx, locked containers.Container) error {
+		if err := authorizeCommandActor(ctx, tx, actorID, action, locked.ID, locked.ID); err != nil {
+			return err
+		}
+		if locked.ContainerNumber != number {
+			return fmt.Errorf("%w: container number mismatch", containers.ErrInvalid)
+		}
+		var currentVersion int64
+		if err := tx.QueryRow(ctx, `
+			SELECT COALESCE((SELECT version FROM container_state WHERE container_id = $1), 0)`,
+			locked.ID).Scan(&currentVersion); err != nil {
+			return fmt.Errorf("load current operation version: %w", err)
+		}
+		if err := ValidateOperationToken(token, currentVersion); err != nil {
+			return err
+		}
+		event, err := build(ctx, tx, locked)
+		if err != nil {
+			return err
+		}
+		_, _, err = h.store.AppendEvent(ctx, tx, locked.ID, actorID, source, sourceRef, externalID, event)
+		return err
+	})
+}
+
+func validateFacilitiesExist(ctx context.Context, tx *containers.Tx, ids ...*int64) error {
+	for _, idPtr := range ids {
+		if idPtr == nil {
+			continue
+		}
+		if *idPtr <= 0 {
+			return fmt.Errorf("%w: facility id must be positive", containers.ErrInvalid)
+		}
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM facilities WHERE id = $1)`, *idPtr).Scan(&exists); err != nil {
+			return fmt.Errorf("validate facility %d: %w", *idPtr, err)
+		}
+		if !exists {
+			return fmt.Errorf("%w: unknown facility %d", containers.ErrInvalid, *idPtr)
+		}
+	}
+	return nil
+}
+
+func parseAxisFormState(r *http.Request, includeTech bool) (inventoryFormState, error) {
+	state := inventoryFormState{
+		Submitted:    true,
+		LocationMode: strings.ToLower(strings.TrimSpace(r.PostFormValue("location_mode"))),
+		LoadStatus:   strings.ToLower(strings.TrimSpace(r.PostFormValue("load_status"))),
+		TripStatus:   strings.ToLower(strings.TrimSpace(r.PostFormValue("trip_status"))),
+		TripNumber:   strings.TrimSpace(r.PostFormValue("trip_number")),
+	}
+	if includeTech {
+		state.TechCondition = strings.ToLower(strings.TrimSpace(r.PostFormValue("tech_condition")))
+	}
+	facilityID, err := parseOptionalPositiveID(r.PostFormValue("facility_id"))
+	if err != nil {
+		return state, err
+	}
+	lastFacilityID, err := parseOptionalPositiveID(r.PostFormValue("last_facility_id"))
+	if err != nil {
+		return state, err
+	}
+	state.FacilityID = facilityID
+	state.LastFacilityID = lastFacilityID
+	return state, nil
+}
+
+type currentOperationalAxes struct {
+	LocationMode   string
+	FacilityID     *int64
+	LastFacilityID *int64
+	LoadStatus     string
+	TripStatus     string
+	TripNumber     string
+}
+
+func loadCurrentOperationalAxes(ctx context.Context, tx *containers.Tx, containerID int64) (currentOperationalAxes, error) {
+	state := currentOperationalAxes{
+		LocationMode: "unknown",
+		LoadStatus:   "unknown",
+		TripStatus:   "none",
+	}
+	err := tx.QueryRow(ctx, `
+		SELECT COALESCE(location_mode, 'unknown'), facility_id, last_facility_id,
+		       COALESCE(load_status, 'unknown'), COALESCE(trip_status, 'none'), COALESCE(trip_number, '')
+		FROM container_state WHERE container_id = $1`, containerID).Scan(
+		&state.LocationMode, &state.FacilityID, &state.LastFacilityID,
+		&state.LoadStatus, &state.TripStatus, &state.TripNumber,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return state, nil
+	}
+	if err != nil {
+		return currentOperationalAxes{}, fmt.Errorf("load current operational axes: %w", err)
+	}
+	if state.LocationMode == "" {
+		state.LocationMode = "unknown"
+	}
+	if state.LoadStatus == "" {
+		state.LoadStatus = "unknown"
+	}
+	if state.TripStatus == "" {
+		state.TripStatus = "none"
+	}
+	return state, nil
+}
+
+func optionalIDText(id *int64) string {
+	if id == nil || *id <= 0 {
+		return ""
+	}
+	return strconv.FormatInt(*id, 10)
+}
+
+func rejectAccountantOperationalChanges(r *http.Request, current currentOperationalAxes) error {
+	forbidden := func(field string) error {
+		return fmt.Errorf("%w: accountant cannot change operational axis %s", ErrForbidden, field)
+	}
+	postedValue := func(field string) (string, bool) {
+		values, present := r.PostForm[field]
+		if !present || len(values) == 0 {
+			return "", present
+		}
+		return strings.TrimSpace(values[len(values)-1]), true
+	}
+	for _, check := range []struct {
+		field   string
+		current string
+		lower   bool
+	}{
+		{field: "location_mode", current: current.LocationMode, lower: true},
+		{field: "load_status", current: current.LoadStatus, lower: true},
+		{field: "trip_status", current: current.TripStatus, lower: true},
+		{field: "trip_number", current: strings.TrimSpace(current.TripNumber)},
+	} {
+		posted, present := postedValue(check.field)
+		if !present {
+			continue
+		}
+		expected := strings.TrimSpace(check.current)
+		if check.lower {
+			posted = strings.ToLower(posted)
+			expected = strings.ToLower(expected)
+		}
+		if posted != expected {
+			return forbidden(check.field)
+		}
+	}
+	for _, check := range []struct {
+		field   string
+		current *int64
+	}{
+		{field: "facility_id", current: current.FacilityID},
+		{field: "last_facility_id", current: current.LastFacilityID},
+	} {
+		posted, present := postedValue(check.field)
+		if !present {
+			continue
+		}
+		expected := optionalIDText(check.current)
+		if posted == "" {
+			if expected != "" {
+				return forbidden(check.field)
+			}
+			continue
+		}
+		id, err := strconv.ParseInt(posted, 10, 64)
+		if err != nil || id <= 0 || strconv.FormatInt(id, 10) != expected {
+			return forbidden(check.field)
+		}
+	}
+	return nil
+}
+
+func (h *containerHandlers) respondContainerCommandError(w http.ResponseWriter, r *http.Request, number, role, formKey string, forms cardFormSubmission, err error) {
+	switch {
+	case errors.Is(err, ErrStaleOperation), errors.Is(err, ErrInvalidOperationToken),
+		errors.Is(err, ErrForbidden), errors.Is(err, ErrUnauthenticated):
+		WriteAuthError(w, err)
+	case errors.Is(err, containers.ErrNotFound):
+		http.NotFound(w, r)
+	case errors.Is(err, containers.ErrConflict):
+		h.renderCardFormError(w, r, number, role, forms, formKey, http.StatusConflict, "Запись отправлена на сверку и не изменила состояние контейнера")
+	case errors.Is(err, containers.ErrDuplicate):
+		h.renderCardFormError(w, r, number, role, forms, formKey, http.StatusConflict, "Такая запись уже существует")
+	case errors.Is(err, containers.ErrInvalid):
+		h.renderCardFormError(w, r, number, role, forms, formKey, http.StatusBadRequest, "Проверьте данные формы")
+	default:
+		WriteAuthError(w, fmt.Errorf("container command: %w", err))
+	}
+}
+
+func (h *containerHandlers) renderCardFormError(w http.ResponseWriter, r *http.Request, number, role string, forms cardFormSubmission, formKey string, status int, message string) {
+	data, found, err := h.loadCardData(r.Context(), r, number, role, forms)
+	if err != nil {
+		WriteAuthError(w, fmt.Errorf("load container card: %w", err))
+		return
+	}
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	if formKey == "gate-in" {
+		data.GateInError = message
+	} else {
+		data.FormErrors[formKey] = message
+	}
+	renderHTMLTemplate(w, containerCardTemplate, status, data)
+}
+
+func redirectToCard(w http.ResponseWriter, r *http.Request, number string) {
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, "/containers/"+url.PathEscape(number), http.StatusSeeOther)
+}
+
+func (h *containerHandlers) handleGateOut(w http.ResponseWriter, r *http.Request) {
+	if !h.available() {
+		WriteAuthError(w, ErrAuthUnavailable)
+		return
+	}
+	actorID, role, err := CurrentAuthor(r)
+	if err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+	number := domain.Normalize(r.PathValue("number"))
+	if number == "" {
+		http.NotFound(w, r)
+		return
+	}
+	token, err := ParseOperationToken(r)
+	if err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		h.renderCardFormError(w, r, number, role, cardFormSubmission{GateOut: gateOutFormState{Submitted: true}}, "gate-out", http.StatusBadRequest, "Некорректная форма")
+		return
+	}
+	form := gateOutFormState{
+		Submitted: true,
+		FactDate:  strings.TrimSpace(r.PostFormValue("fact_date")),
+		Reason:    strings.TrimSpace(r.PostFormValue("reason")),
+	}
+	forms := cardFormSubmission{GateOut: form}
+	factDate, dateOnly, parseErr := parseFactDateInput(form.FactDate)
+	if parseErr != nil {
+		h.renderCardFormError(w, r, number, role, forms, "gate-out", http.StatusBadRequest, "Укажите дату факта в формате ГГГГ-ММ-ДД")
+		return
+	}
+	err = h.executeContainerCommand(r, number, actorID, role, ActionRecordMovement, "gate-out", strings.TrimSpace(r.PostFormValue("form_token")), token, "form",
+		func(context.Context, *containers.Tx, containers.Container) (domain.Event, error) {
+			return domain.Event{
+				Type:     domain.EventGateOut,
+				Planned:  domain.Actual,
+				FactDate: factDate,
+				DateOnly: dateOnly,
+				Reason:   form.Reason,
+				Payload:  json.RawMessage(`{}`),
+			}, nil
+		})
+	if err != nil {
+		h.respondContainerCommandError(w, r, number, role, "gate-out", forms, err)
+		return
+	}
+	redirectToCard(w, r, number)
+}
+
+func (h *containerHandlers) handleTripAssigned(w http.ResponseWriter, r *http.Request) {
+	if !h.available() {
+		WriteAuthError(w, ErrAuthUnavailable)
+		return
+	}
+	actorID, role, err := CurrentAuthor(r)
+	if err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+	number := domain.Normalize(r.PathValue("number"))
+	if number == "" {
+		http.NotFound(w, r)
+		return
+	}
+	token, err := ParseOperationToken(r)
+	if err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		h.renderCardFormError(w, r, number, role, cardFormSubmission{TripAssigned: tripAssignedFormState{Submitted: true}}, "trip-assigned", http.StatusBadRequest, "Некорректная форма")
+		return
+	}
+	form := tripAssignedFormState{
+		Submitted:  true,
+		TripNumber: strings.TrimSpace(r.PostFormValue("trip_number")),
+		FactDate:   strings.TrimSpace(r.PostFormValue("fact_date")),
+		Reason:     strings.TrimSpace(r.PostFormValue("reason")),
+	}
+	forms := cardFormSubmission{TripAssigned: form}
+	if form.TripNumber == "" {
+		h.renderCardFormError(w, r, number, role, forms, "trip-assigned", http.StatusBadRequest, "Укажите номер перевозки")
+		return
+	}
+	factDate, dateOnly, parseErr := parseFactDateInput(form.FactDate)
+	if parseErr != nil {
+		h.renderCardFormError(w, r, number, role, forms, "trip-assigned", http.StatusBadRequest, "Укажите дату факта в формате ГГГГ-ММ-ДД")
+		return
+	}
+	payload, err := json.Marshal(domain.TripAssignedPayload{TripNumber: form.TripNumber})
+	if err != nil {
+		WriteAuthError(w, fmt.Errorf("encode trip assigned payload: %w", err))
+		return
+	}
+	err = h.executeContainerCommand(r, number, actorID, role, ActionAssignTrip, "trip-assigned", strings.TrimSpace(r.PostFormValue("form_token")), token, "form",
+		func(context.Context, *containers.Tx, containers.Container) (domain.Event, error) {
+			return domain.Event{
+				Type:     domain.EventTripAssigned,
+				Planned:  domain.Planned,
+				FactDate: factDate,
+				DateOnly: dateOnly,
+				Reason:   form.Reason,
+				Payload:  payload,
+			}, nil
+		})
+	if err != nil {
+		h.respondContainerCommandError(w, r, number, role, "trip-assigned", forms, err)
+		return
+	}
+	redirectToCard(w, r, number)
+}
+
+func (h *containerHandlers) handleTripReleased(w http.ResponseWriter, r *http.Request) {
+	if !h.available() {
+		WriteAuthError(w, ErrAuthUnavailable)
+		return
+	}
+	actorID, role, err := CurrentAuthor(r)
+	if err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+	number := domain.Normalize(r.PathValue("number"))
+	if number == "" {
+		http.NotFound(w, r)
+		return
+	}
+	token, err := ParseOperationToken(r)
+	if err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		h.renderCardFormError(w, r, number, role, cardFormSubmission{TripReleased: tripReleasedFormState{Submitted: true}}, "trip-released", http.StatusBadRequest, "Некорректная форма")
+		return
+	}
+	planned := strings.ToLower(strings.TrimSpace(r.PostFormValue("planned_or_actual")))
+	if planned == "" {
+		planned = string(domain.Actual)
+	}
+	form := tripReleasedFormState{
+		Submitted:     true,
+		TripNumber:    strings.TrimSpace(r.PostFormValue("trip_number")),
+		PlannedActual: planned,
+		FactDate:      strings.TrimSpace(r.PostFormValue("fact_date")),
+		Reason:        strings.TrimSpace(r.PostFormValue("reason")),
+	}
+	forms := cardFormSubmission{TripReleased: form}
+	if form.TripNumber == "" {
+		h.renderCardFormError(w, r, number, role, forms, "trip-released", http.StatusBadRequest, "Укажите номер перевозки")
+		return
+	}
+	if form.Reason == "" {
+		h.renderCardFormError(w, r, number, role, forms, "trip-released", http.StatusBadRequest, "Укажите причину снятия перевозки")
+		return
+	}
+	if planned != string(domain.Planned) && planned != string(domain.Actual) {
+		h.renderCardFormError(w, r, number, role, forms, "trip-released", http.StatusBadRequest, "Выберите плановое или фактическое снятие")
+		return
+	}
+	factDate, dateOnly, parseErr := parseFactDateInput(form.FactDate)
+	if parseErr != nil {
+		h.renderCardFormError(w, r, number, role, forms, "trip-released", http.StatusBadRequest, "Укажите дату факта в формате ГГГГ-ММ-ДД")
+		return
+	}
+	payload, err := json.Marshal(domain.TripReleasedPayload{TripNumber: form.TripNumber})
+	if err != nil {
+		WriteAuthError(w, fmt.Errorf("encode trip released payload: %w", err))
+		return
+	}
+	err = h.executeContainerCommand(r, number, actorID, role, ActionReleaseTrip, "trip-released", strings.TrimSpace(r.PostFormValue("form_token")), token, "form",
+		func(context.Context, *containers.Tx, containers.Container) (domain.Event, error) {
+			return domain.Event{
+				Type:     domain.EventTripReleased,
+				Planned:  domain.PlannedActual(planned),
+				FactDate: factDate,
+				DateOnly: dateOnly,
+				Reason:   form.Reason,
+				Payload:  payload,
+			}, nil
+		})
+	if err != nil {
+		h.respondContainerCommandError(w, r, number, role, "trip-released", forms, err)
+		return
+	}
+	redirectToCard(w, r, number)
+}
+
+func (h *containerHandlers) handleInventoryConfirmed(w http.ResponseWriter, r *http.Request) {
+	if !h.available() {
+		WriteAuthError(w, ErrAuthUnavailable)
+		return
+	}
+	actorID, role, err := CurrentAuthor(r)
+	if err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+	number := domain.Normalize(r.PathValue("number"))
+	if number == "" {
+		http.NotFound(w, r)
+		return
+	}
+	token, err := ParseOperationToken(r)
+	if err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		h.renderCardFormError(w, r, number, role, cardFormSubmission{Inventory: inventoryFormState{Submitted: true}}, "inventory", http.StatusBadRequest, "Некорректная форма")
+		return
+	}
+	form, parseErr := parseAxisFormState(r, true)
+	form.FactDate = strings.TrimSpace(r.PostFormValue("fact_date"))
+	form.Reason = strings.TrimSpace(r.PostFormValue("reason"))
+	forms := cardFormSubmission{Inventory: form}
+	if parseErr != nil {
+		h.renderCardFormError(w, r, number, role, forms, "inventory", http.StatusBadRequest, "Проверьте числовые поля площадок")
+		return
+	}
+	factDate, dateOnly, parseErr := parseFactDateInput(form.FactDate)
+	if parseErr != nil {
+		h.renderCardFormError(w, r, number, role, forms, "inventory", http.StatusBadRequest, "Укажите дату факта в формате ГГГГ-ММ-ДД")
+		return
+	}
+	facilityID := int64PtrFromForm(form.FacilityID)
+	lastFacilityID := int64PtrFromForm(form.LastFacilityID)
+	err = h.executeContainerCommand(r, number, actorID, role, ActionOpeningInventory, "inventory", strings.TrimSpace(r.PostFormValue("form_token")), token, "inventory",
+		func(ctx context.Context, tx *containers.Tx, _ containers.Container) (domain.Event, error) {
+			if err := validateFacilitiesExist(ctx, tx, facilityID, lastFacilityID); err != nil {
+				return domain.Event{}, err
+			}
+			payload, err := json.Marshal(domain.InventoryConfirmedPayload{
+				LocationMode:   form.LocationMode,
+				FacilityID:     facilityID,
+				LastFacilityID: lastFacilityID,
+				LoadStatus:     form.LoadStatus,
+				TripStatus:     form.TripStatus,
+				TripNumber:     form.TripNumber,
+				TechCondition:  form.TechCondition,
+			})
+			if err != nil {
+				return domain.Event{}, fmt.Errorf("encode inventory payload: %w", err)
+			}
+			return domain.Event{
+				Type:     domain.EventInventoryConfirmed,
+				Planned:  domain.Actual,
+				FactDate: factDate,
+				DateOnly: dateOnly,
+				Reason:   form.Reason,
+				Payload:  payload,
+			}, nil
+		})
+	if err != nil {
+		h.respondContainerCommandError(w, r, number, role, "inventory", forms, err)
+		return
+	}
+	redirectToCard(w, r, number)
+}
+
+func correctionActionForRole(role string) (string, bool) {
+	switch role {
+	case RoleDispatcher:
+		return ActionCorrectOperational, true
+	case RoleAccountant:
+		return ActionCorrectFinancial, true
+	default:
+		return "", false
+	}
+}
+
+func operationalCorrectionSourceEvent(eventType domain.EventType) bool {
+	switch eventType {
+	case domain.EventGateIn, domain.EventGateOut, domain.EventTripAssigned,
+		domain.EventTripReleased, domain.EventInventoryConfirmed, domain.EventCorrection:
+		return true
+	default:
+		return false
+	}
+}
+
+var correctionProtectedFields = []string{
+	"tech_condition", "cost_minor", "company_share_minor", "daily_rate_minor",
+	"base_minor", "vat_minor", "total_minor", "payer", "amount", "amount_minor",
+	"terms", "lease_terms",
+}
+
+func (h *containerHandlers) handleCorrection(w http.ResponseWriter, r *http.Request) {
+	if !h.available() {
+		WriteAuthError(w, ErrAuthUnavailable)
+		return
+	}
+	actorID, role, err := CurrentAuthor(r)
+	if err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+	action, ok := correctionActionForRole(role)
+	if !ok {
+		WriteAuthError(w, ErrForbidden)
+		return
+	}
+	number := domain.Normalize(r.PathValue("number"))
+	if number == "" {
+		http.NotFound(w, r)
+		return
+	}
+	token, err := ParseOperationToken(r)
+	if err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		h.renderCardFormError(w, r, number, role, cardFormSubmission{Correction: correctionFormState{Submitted: true}}, "correction", http.StatusBadRequest, "Некорректная форма")
+		return
+	}
+	if role == RoleDispatcher {
+		for _, field := range correctionProtectedFields {
+			if strings.TrimSpace(r.PostFormValue(field)) != "" {
+				WriteAuthError(w, ErrForbidden)
+				return
+			}
+		}
+	}
+	targetEventID, parseErr := parseOptionalPositiveID(r.PostFormValue("target_event_id"))
+	if parseErr != nil || targetEventID <= 0 {
+		h.renderCardFormError(w, r, number, role, cardFormSubmission{Correction: correctionFormState{Submitted: true}}, "correction", http.StatusBadRequest, "Выберите исходное событие")
+		return
+	}
+	axisForm, parseErr := parseAxisFormState(r, role == RoleAccountant)
+	form := correctionFormState{
+		Submitted:      true,
+		TargetEventID:  targetEventID,
+		LocationMode:   axisForm.LocationMode,
+		FacilityID:     axisForm.FacilityID,
+		LastFacilityID: axisForm.LastFacilityID,
+		LoadStatus:     axisForm.LoadStatus,
+		TripStatus:     axisForm.TripStatus,
+		TripNumber:     axisForm.TripNumber,
+		TechCondition:  axisForm.TechCondition,
+		FactDate:       strings.TrimSpace(r.PostFormValue("fact_date")),
+		Reason:         strings.TrimSpace(r.PostFormValue("reason")),
+	}
+	forms := cardFormSubmission{Correction: form}
+	if parseErr != nil {
+		h.renderCardFormError(w, r, number, role, forms, "correction", http.StatusBadRequest, "Проверьте числовые поля площадок")
+		return
+	}
+	if form.Reason == "" {
+		h.renderCardFormError(w, r, number, role, forms, "correction", http.StatusBadRequest, "Укажите причину корректировки")
+		return
+	}
+	factDate, dateOnly, parseErr := parseFactDateInput(form.FactDate)
+	if parseErr != nil {
+		h.renderCardFormError(w, r, number, role, forms, "correction", http.StatusBadRequest, "Укажите дату факта в формате ГГГГ-ММ-ДД")
+		return
+	}
+	ctx := r.Context()
+	containerID, err := h.lookupContainerID(ctx, number)
+	if err != nil {
+		h.respondContainerCommandError(w, r, number, role, "correction", forms, err)
+		return
+	}
+	if err := AuthorizeRequest(r, action, RecordScope{
+		ContainerID:       containerID,
+		ObjectContainerID: containerID,
+	}); err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+	operationToken, err := normalizedFormToken(strings.TrimSpace(r.PostFormValue("form_token")))
+	if err != nil {
+		h.respondContainerCommandError(w, r, number, role, "correction", forms, err)
+		return
+	}
+	sourceRef, externalID := formEventIdentity("correction", operationToken)
+	err = h.gateway.WithCommand(ctx, containerID, containers.Actor{ID: actorID, Role: role}, func(tx *containers.Tx, locked containers.Container) error {
+		var currentRole string
+		if err := tx.QueryRow(ctx, `SELECT role FROM users WHERE id = $1 AND is_active = TRUE`, actorID).Scan(&currentRole); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("%w: actor is inactive or unknown", ErrForbidden)
+			}
+			return fmt.Errorf("load current actor role: %w", err)
+		}
+		var targetType string
+		var targetContainerID int64
+		err := tx.QueryRow(ctx, `SELECT container_id, event_type FROM container_events WHERE id = $1`, targetEventID).Scan(&targetContainerID, &targetType)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: target event %d not found", containers.ErrInvalid, targetEventID)
+		}
+		if err != nil {
+			return fmt.Errorf("load correction target event %d: %w", targetEventID, err)
+		}
+		if err := Authorize(currentRole, action, RecordScope{
+			ContainerID:       locked.ID,
+			ObjectContainerID: targetContainerID,
+		}); err != nil {
+			return err
+		}
+		if currentRole == RoleDispatcher && !operationalCorrectionSourceEvent(domain.EventType(targetType)) {
+			return fmt.Errorf("%w: dispatcher cannot correct source event type %s", ErrForbidden, targetType)
+		}
+		if locked.ContainerNumber != number {
+			return fmt.Errorf("%w: container number mismatch", containers.ErrInvalid)
+		}
+		var currentVersion int64
+		if err := tx.QueryRow(ctx, `
+			SELECT COALESCE((SELECT version FROM container_state WHERE container_id = $1), 0)`,
+			locked.ID).Scan(&currentVersion); err != nil {
+			return fmt.Errorf("load current operation version: %w", err)
+		}
+		if err := ValidateOperationToken(token, currentVersion); err != nil {
+			return err
+		}
+		payloadLocationMode := form.LocationMode
+		payloadFacilityID := int64PtrFromForm(form.FacilityID)
+		payloadLastFacilityID := int64PtrFromForm(form.LastFacilityID)
+		payloadLoadStatus := form.LoadStatus
+		payloadTripStatus := form.TripStatus
+		payloadTripNumber := form.TripNumber
+		techCondition := form.TechCondition
+		switch currentRole {
+		case RoleAccountant:
+			currentAxes, err := loadCurrentOperationalAxes(ctx, tx, locked.ID)
+			if err != nil {
+				return err
+			}
+			if err := rejectAccountantOperationalChanges(r, currentAxes); err != nil {
+				return err
+			}
+			payloadLocationMode = currentAxes.LocationMode
+			payloadFacilityID = currentAxes.FacilityID
+			payloadLastFacilityID = currentAxes.LastFacilityID
+			payloadLoadStatus = currentAxes.LoadStatus
+			payloadTripStatus = currentAxes.TripStatus
+			payloadTripNumber = currentAxes.TripNumber
+		case RoleDispatcher:
+			if err := tx.QueryRow(ctx, `
+				SELECT COALESCE((SELECT tech_condition FROM container_state WHERE container_id = $1), 'unknown')`,
+				locked.ID).Scan(&techCondition); err != nil {
+				return fmt.Errorf("load current tech condition: %w", err)
+			}
+		}
+		if err := validateFacilitiesExist(ctx, tx, payloadFacilityID, payloadLastFacilityID); err != nil {
+			return err
+		}
+		payload, err := json.Marshal(domain.CorrectionPayload{
+			TargetEventID:  targetEventID,
+			LocationMode:   payloadLocationMode,
+			FacilityID:     payloadFacilityID,
+			LastFacilityID: payloadLastFacilityID,
+			LoadStatus:     payloadLoadStatus,
+			TripStatus:     payloadTripStatus,
+			TripNumber:     payloadTripNumber,
+			TechCondition:  techCondition,
+		})
+		if err != nil {
+			return fmt.Errorf("encode correction payload: %w", err)
+		}
+		event := domain.Event{
+			Type:     domain.EventCorrection,
+			Planned:  domain.Actual,
+			FactDate: factDate,
+			DateOnly: dateOnly,
+			Reason:   form.Reason,
+			Payload:  payload,
+		}
+		_, _, err = h.store.AppendEvent(ctx, tx, locked.ID, actorID, "form", sourceRef, externalID, event)
+		return err
+	})
+	if err != nil {
+		h.respondContainerCommandError(w, r, number, role, "correction", forms, err)
+		return
+	}
+	redirectToCard(w, r, number)
+}
+
 func (h *containerHandlers) handleGateIn(w http.ResponseWriter, r *http.Request) {
 	if !h.available() {
 		WriteAuthError(w, ErrAuthUnavailable)
@@ -1062,13 +1972,12 @@ func (h *containerHandlers) handleGateIn(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	operationToken, err := randomToken()
+	operationToken, err := normalizedFormToken(strings.TrimSpace(r.PostFormValue("form_token")))
 	if err != nil {
-		WriteAuthError(w, fmt.Errorf("generate operation id: %w", err))
+		h.renderCardError(w, r, number, role, form, http.StatusBadRequest, "Проверьте данные формы прибытия")
 		return
 	}
-	externalID := "form-gate-in-" + operationToken
-	sourceRef := "gate-in:" + operationToken
+	sourceRef, externalID := formEventIdentity("gate-in", operationToken)
 	payload, err := json.Marshal(domain.GateInPayload{
 		FacilityID: facilityID,
 		LoadStatus: form.LoadStatus,
@@ -1151,17 +2060,7 @@ func (h *containerHandlers) handleGateIn(w http.ResponseWriter, r *http.Request)
 }
 
 func (h *containerHandlers) renderCardError(w http.ResponseWriter, r *http.Request, number, role string, form gateInFormState, status int, message string) {
-	data, found, err := h.loadCardData(r.Context(), r, number, role, form)
-	if err != nil {
-		WriteAuthError(w, fmt.Errorf("load container card: %w", err))
-		return
-	}
-	if !found {
-		http.NotFound(w, r)
-		return
-	}
-	data.GateInError = message
-	renderHTMLTemplate(w, containerCardTemplate, status, data)
+	h.renderCardFormError(w, r, number, role, cardFormSubmission{GateIn: form}, "gate-in", status, message)
 }
 
 func renderHTMLTemplate(w http.ResponseWriter, tmpl *template.Template, status int, data any) {
