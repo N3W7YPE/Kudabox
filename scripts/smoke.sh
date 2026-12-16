@@ -48,6 +48,17 @@ assert_contains() {
   echo "OK: ${label} (matched '${pattern}')"
 }
 
+assert_not_contains() {
+  local label="$1"
+  local file="$2"
+  local pattern="$3"
+  if grep -Fq "${pattern}" "${file}"; then
+    echo "FAIL: ${label}: unexpected '${pattern}' in ${file}" >&2
+    exit 1
+  fi
+  echo "OK: ${label} (absent '${pattern}')"
+}
+
 extract_csrf() {
   local html_file="$1"
   sed -n 's/.*name="csrf_token"[^>]*value="\([^"]*\)".*/\1/p' "${html_file}" | head -n 1
@@ -294,9 +305,23 @@ assert_status "accountant denied POST lease/issue" "403" \
     -X POST "${BASE_URL}/containers/${CONTAINER_NUM}/lease/issue" \
     --data-urlencode "csrf_token=${ACC_CARD_CSRF}")"
 
+assert_status "missing CSRF denied POST lease/issue" "403" \
+  "$(curl -sS -o /dev/null -w '%{http_code}' -b "${TMP_DIR}/cookie_lease_mgr.txt" \
+    -X POST "${BASE_URL}/containers/${CONTAINER_NUM}/lease/issue" \
+    --data-urlencode "lessee=NoCSRF")"
+assert_status "invalid CSRF denied POST lease/issue" "403" \
+  "$(curl -sS -o /dev/null -w '%{http_code}' -b "${TMP_DIR}/cookie_lease_mgr.txt" \
+    -X POST "${BASE_URL}/containers/${CONTAINER_NUM}/lease/issue" \
+    --data-urlencode "csrf_token=invalid-csrf-token" \
+    --data-urlencode "lessee=BadCSRF")"
+
 echo "==> 8. Return lease as terminal & verify accrual"
 assert_status "terminal GET /containers/${CONTAINER_NUM}" "200" \
   "$(curl -sS -o "${TMP_DIR}/card_term.html" -w '%{http_code}' -b "${TMP_DIR}/cookie_terminal.txt" "${BASE_URL}/containers/${CONTAINER_NUM}")"
+
+assert_not_contains "terminal card hides rate 1200,00 ₽" "${TMP_DIR}/card_term.html" "1200,00 ₽"
+assert_not_contains "terminal card hides lessee ООО Демо" "${TMP_DIR}/card_term.html" "ООО Демо"
+assert_not_contains "terminal card hides Финансы block" "${TMP_DIR}/card_term.html" "Финансы"
 
 TERM_CSRF="$(extract_csrf "${TMP_DIR}/card_term.html")"
 LEASE_ID="$(sed -n 's/.*action="\/leases\/\([0-9][0-9]*\)\/return".*/\1/p' "${TMP_DIR}/card_term.html" | head -n 1)"
@@ -304,6 +329,11 @@ if [[ -z "${LEASE_ID}" || -z "${TERM_CSRF}" ]]; then
   echo "FAIL: missing active lease return form for terminal (lease_id='${LEASE_ID}', csrf='${TERM_CSRF}')" >&2
   exit 1
 fi
+
+assert_status "lease_mgr denied POST leases/${LEASE_ID}/return" "403" \
+  "$(curl -sS -o /dev/null -w '%{http_code}' -b "${TMP_DIR}/cookie_lease_mgr.txt" \
+    -X POST "${BASE_URL}/leases/${LEASE_ID}/return" \
+    --data-urlencode "csrf_token=${LM_CSRF}")"
 
 RET_VER="$(extract_form_field "${TMP_DIR}/card_term.html" "/leases/${LEASE_ID}/return" "operation_version")"
 RET_FORM_TOK="$(extract_form_field "${TMP_DIR}/card_term.html" "/leases/${LEASE_ID}/return" "form_token")"
