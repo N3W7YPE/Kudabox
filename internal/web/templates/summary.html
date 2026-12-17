@@ -14,6 +14,26 @@
     </div>
   </header>
 
+  <section class="important-now" data-important-now aria-labelledby="important-now-heading" aria-describedby="important-now-hint">
+    <h2 id="important-now-heading">Что важно сейчас</h2>
+    <p class="hint" id="important-now-hint">Счётчики по разным осям могут пересекаться: один контейнер может учитываться в нескольких пунктах, это не сумма уникальных контейнеров.</p>
+    {{if .Important}}
+    <ul class="important-now-list">
+      {{range .Important}}
+      <li class="important-now-item">
+        <a href="{{.Href}}" data-important-key="{{.Key}}" data-important-count="{{.Count}}">
+          <span class="important-now-label">{{.Label}}</span>
+          <strong class="important-now-count">{{.Count}}</strong>
+        </a>
+      </li>
+      {{end}}
+    </ul>
+    {{else}}
+    <p class="empty-state">Срочных пунктов нет</p>
+    {{end}}
+    <p class="hint important-now-as-of">Рассчитано по снимку парка и сводке на <time datetime="{{.SnapshotAtISO}}">{{.SnapshotAtDisplay}}</time></p>
+  </section>
+
   <section class="summary-buckets" aria-labelledby="summary-buckets-heading">
     <h2 id="summary-buckets-heading">Распределение парка</h2>
     <p class="result-count">

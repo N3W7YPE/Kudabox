@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -70,6 +71,13 @@ type summaryExpenseView struct {
 	Rows           []summaryRepairRow
 }
 
+type importantItem struct {
+	Key   string
+	Label string
+	Count int
+	Href  string
+}
+
 type summaryPageData struct {
 	Title             string
 	Shell             shellData
@@ -80,7 +88,76 @@ type summaryPageData struct {
 	FleetTotal        int
 	BucketSum         int
 	Buckets           []summaryBucketView
+	Important         []importantItem
 	Expense           summaryExpenseView
+}
+
+func buildImportantItems(snapshot []fleetSnapshotRow, counts map[domain.Bucket]int, expense summaryExpenseView, canViewExpense bool) []importantItem {
+	awaitingSurvey := 0
+	damaged := 0
+	for _, row := range snapshot {
+		switch row.TechCondition {
+		case "awaiting_survey":
+			awaitingSurvey++
+		case "damaged":
+			damaged++
+		}
+	}
+
+	items := make([]importantItem, 0, 5)
+	if count := counts[domain.BucketOnReview]; count > 0 {
+		items = append(items, importantItem{
+			Key:   "on_review",
+			Label: "контейнеры на сверке/конфликте",
+			Count: count,
+			Href:  "/containers?availability=on_review",
+		})
+	}
+	if awaitingSurvey > 0 {
+		items = append(items, importantItem{
+			Key:   "awaiting_survey",
+			Label: "контейнеры, ждущие осмотра",
+			Count: awaitingSurvey,
+			Href:  "/containers?tech=awaiting_survey",
+		})
+	}
+	if damaged > 0 {
+		items = append(items, importantItem{
+			Key:   "damaged",
+			Label: "повреждённые контейнеры",
+			Count: damaged,
+			Href:  "/containers?tech=damaged",
+		})
+	}
+	if count := counts[domain.BucketInRepair]; count > 0 {
+		items = append(items, importantItem{
+			Key:   "in_repair",
+			Label: "контейнеры в ремонте",
+			Count: count,
+			Href:  "/containers?availability=in_repair",
+		})
+	}
+	if canViewExpense && expense.PendingCount > 0 {
+		query := url.Values{}
+		if expense.From != "" {
+			query.Set("from", expense.From)
+		}
+		if expense.To != "" {
+			query.Set("to", expense.To)
+		}
+		href := "/summary"
+		if encoded := query.Encode(); encoded != "" {
+			href += "?" + encoded
+		}
+		href += "#summary-expenses-heading"
+		items = append(items, importantItem{
+			Key:   "repairs_pending",
+			Label: "ремонты, ожидающие подтверждения доли, за выбранный период",
+			Count: expense.PendingCount,
+			Href:  href,
+		})
+	}
+	return items
 }
 
 func (h *summaryHandlers) handleSummary(w http.ResponseWriter, r *http.Request) {
@@ -157,6 +234,7 @@ func (h *summaryHandlers) handleSummary(w http.ResponseWriter, r *http.Request) 
 		}
 		page.Expense = expense
 	}
+	page.Important = buildImportantItems(snapshot, counts, page.Expense, canViewExpense)
 
 	var buf bytes.Buffer
 	if err := summaryTemplate.ExecuteTemplate(&buf, "layout", page); err != nil {
