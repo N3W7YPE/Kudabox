@@ -1755,3 +1755,142 @@ func TestProductionEventsImportReviewRoutesAndAvailabilityIntegration(t *testing
 		t.Fatalf("container B events after cross reject = %d, want 2 (seed inventory + imported GATE_IN)", bEvents)
 	}
 }
+
+func TestContainerCardErrorPanelsOpenAndKeepFormsInDOM(t *testing.T) {
+	pool := startWebTestDB(t)
+	_ = seedContainerFixtures(t, pool)
+	baseURL := startContainerTestServer(t, pool)
+
+	dispatcher := newBrowser()
+	loginClient(t, dispatcher, baseURL, "dispatcher", testDemoPassword)
+	dispatcherCSRF := sessionCSRFForUser(t, pool, "dispatcher")
+	_, version, token := t9CardState(t, dispatcher, baseURL, "CSQU3054383")
+	baseFields := func() url.Values {
+		return url.Values{
+			"csrf_token":        {dispatcherCSRF},
+			"operation_version": {version},
+			"form_token":        {token},
+		}
+	}
+
+	cases := []struct {
+		name        string
+		path        string
+		headingID   string
+		formAction  string
+		errorText   string
+		extraFields url.Values
+	}{
+		{
+			name:        "gate-in",
+			path:        "/containers/CSQU3054383/gate-in",
+			headingID:   "gate-in-heading",
+			formAction:  `action="/containers/CSQU3054383/gate-in"`,
+			errorText:   "Выберите площадку прибытия",
+			extraFields: url.Values{"load_status": {"full"}},
+		},
+		{
+			name:        "gate-out",
+			path:        "/containers/CSQU3054383/gate-out",
+			headingID:   "gate-out-heading",
+			formAction:  `action="/containers/CSQU3054383/gate-out"`,
+			errorText:   "Укажите дату факта в формате ГГГГ-ММ-ДД",
+			extraFields: url.Values{"fact_date": {"not-a-date"}},
+		},
+		{
+			name:        "trip-assigned",
+			path:        "/containers/CSQU3054383/trip-assigned",
+			headingID:   "trip-assigned-heading",
+			formAction:  `action="/containers/CSQU3054383/trip-assigned"`,
+			errorText:   "Укажите номер перевозки",
+			extraFields: url.Values{"trip_number": {""}},
+		},
+		{
+			name:        "trip-released",
+			path:        "/containers/CSQU3054383/trip-released",
+			headingID:   "trip-released-heading",
+			formAction:  `action="/containers/CSQU3054383/trip-released"`,
+			errorText:   "Укажите причину снятия перевозки",
+			extraFields: url.Values{"trip_number": {"TRIP-2048"}, "reason": {"   "}},
+		},
+		{
+			name:        "inventory",
+			path:        "/containers/CSQU3054383/inventory",
+			headingID:   "inventory-heading",
+			formAction:  `action="/containers/CSQU3054383/inventory"`,
+			errorText:   "Укажите дату факта в формате ГГГГ-ММ-ДД",
+			extraFields: url.Values{"fact_date": {"not-a-date"}},
+		},
+		{
+			name:        "correction",
+			path:        "/containers/CSQU3054383/correction",
+			headingID:   "correction-heading",
+			formAction:  `action="/containers/CSQU3054383/correction"`,
+			errorText:   "Выберите исходное событие",
+			extraFields: url.Values{"target_event_id": {""}},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+" error opens panel and keeps form in DOM", func(t *testing.T) {
+			fields := baseFields()
+			for key, values := range tc.extraFields {
+				fields[key] = values
+			}
+			resp, body := postFormRead(t, dispatcher, baseURL+tc.path, fields)
+			if resp.StatusCode != http.StatusBadRequest {
+				t.Fatalf("%s error status = %d, want 400; body=%s", tc.name, resp.StatusCode, body)
+			}
+			openAttrs, content := cardActionPanelByMarker(t, body, fmt.Sprintf(`id="%s"`, tc.headingID))
+			if !strings.Contains(openAttrs, "open") {
+				t.Errorf("%s error panel must be open, attrs=%q", tc.name, openAttrs)
+			}
+			if !strings.Contains(content, tc.formAction) || !strings.Contains(content, "<form") {
+				t.Errorf("%s error panel must keep form %s in DOM", tc.name, tc.formAction)
+			}
+			if !strings.Contains(content, tc.errorText) {
+				t.Errorf("%s error panel must show error %q inside open panel", tc.name, tc.errorText)
+			}
+			if !strings.Contains(body, `name="csrf_token" value="`+dispatcherCSRF+`"`) {
+				t.Errorf("%s error response lost csrf hidden field", tc.name)
+			}
+			if got := strings.Count(body, `<details class="action-panel"`); got != 6 {
+				t.Errorf("%s error response action panel count = %d, want 6", tc.name, got)
+			}
+		})
+	}
+
+	t.Run("lease-issue error opens panel and keeps form in DOM", func(t *testing.T) {
+		leaseManager := newBrowser()
+		loginClient(t, leaseManager, baseURL, "lease_mgr", testDemoPassword)
+		leaseCSRF := sessionCSRFForUser(t, pool, "lease_mgr")
+		_, leaseVersion, leaseToken := t9CardState(t, leaseManager, baseURL, "CSQU3054383")
+		resp, body := postFormRead(t, leaseManager, baseURL+"/containers/CSQU3054383/lease/issue", url.Values{
+			"csrf_token":        {leaseCSRF},
+			"operation_version": {leaseVersion},
+			"form_token":        {leaseToken},
+			"lessee":            {""},
+			"issued_on":         {"2026-12-03"},
+			"free_days":         {"0"},
+			"rate_minor":        {"120000"},
+		})
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("lease-issue error status = %d, want 400; body=%s", resp.StatusCode, body)
+		}
+		openAttrs, content := cardActionPanelByMarker(t, body, `id="lease-issue-heading"`)
+		if !strings.Contains(openAttrs, "open") {
+			t.Errorf("lease-issue error panel must be open, attrs=%q", openAttrs)
+		}
+		for _, want := range []string{
+			`action="/containers/CSQU3054383/lease/issue"`,
+			"Укажите арендатора",
+			`name="lessee"`,
+			`name="issued_on"`,
+			`name="free_days"`,
+			`name="rate_minor"`,
+		} {
+			if !strings.Contains(content, want) {
+				t.Errorf("lease-issue error panel missing %q", want)
+			}
+		}
+	})
+}
