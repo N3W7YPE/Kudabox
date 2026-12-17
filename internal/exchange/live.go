@@ -129,32 +129,38 @@ func (a *LiveAdapter) CreateDraft(ctx context.Context, body map[string]any) (ODa
 	}
 	defer resp.Body.Close()
 
+	respRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	responsePayload := boundedResponsePayload(respRaw)
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return ODataDocument{}, Observation{
-			ObservedAt:     time.Now().UTC(),
-			Source:         "live-1c",
-			TransportState: TransportNeedsReconciliation,
-			DocumentState:  DocumentUnknown,
+			ObservedAt:      time.Now().UTC(),
+			Source:          "live-1c",
+			TransportState:  TransportNeedsReconciliation,
+			DocumentState:   DocumentUnknown,
+			ResponsePayload: responsePayload,
 		}, fmt.Errorf("%w: live OData create HTTP %d", ErrNeedsReconciliation, resp.StatusCode)
 	}
 
 	var doc ODataDocument
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); err != nil {
+	if err := json.Unmarshal(respRaw, &doc); err != nil {
 		return ODataDocument{}, Observation{
-			ObservedAt:     time.Now().UTC(),
-			Source:         "live-1c",
-			TransportState: TransportNeedsReconciliation,
-			DocumentState:  DocumentUnknown,
+			ObservedAt:      time.Now().UTC(),
+			Source:          "live-1c",
+			TransportState:  TransportNeedsReconciliation,
+			DocumentState:   DocumentUnknown,
+			ResponsePayload: responsePayload,
 		}, fmt.Errorf("%w: decode live OData create response: %v", ErrNeedsReconciliation, err)
 	}
 
 	// 2xx is transport acceptance only; document stays pending until explicit read-back confirms Number/Posted.
 	return doc, Observation{
-		ObservedAt:     time.Now().UTC(),
-		Source:         "live-1c",
-		TransportState: TransportAcceptedByTransport,
-		DocumentState:  DocumentPending,
-		RefKey:         doc.RefKey,
+		ObservedAt:      time.Now().UTC(),
+		Source:          "live-1c",
+		TransportState:  TransportAcceptedByTransport,
+		DocumentState:   DocumentPending,
+		RefKey:          doc.RefKey,
+		ResponsePayload: responsePayload,
 	}, nil
 }
 
@@ -201,28 +207,34 @@ func (a *LiveAdapter) ReadByRefKey(ctx context.Context, refKey string) (ODataDoc
 	}
 	defer resp.Body.Close()
 
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	responsePayload := boundedResponsePayload(raw)
+
 	if resp.StatusCode == http.StatusNotFound {
 		return ODataDocument{}, Observation{
-			ObservedAt:     time.Now().UTC(),
-			Source:         "live-1c",
-			TransportState: TransportNeedsReconciliation,
-			DocumentState:  DocumentMissing,
+			ObservedAt:      time.Now().UTC(),
+			Source:          "live-1c",
+			TransportState:  TransportNeedsReconciliation,
+			DocumentState:   DocumentMissing,
+			ResponsePayload: responsePayload,
 		}, ErrRemoteNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
 		return ODataDocument{}, Observation{
-			ObservedAt:     time.Now().UTC(),
-			Source:         "live-1c",
-			TransportState: TransportNeedsReconciliation,
+			ObservedAt:      time.Now().UTC(),
+			Source:          "live-1c",
+			TransportState:  TransportNeedsReconciliation,
+			ResponsePayload: responsePayload,
 		}, fmt.Errorf("%w: live OData ReadByRefKey HTTP %d", ErrNeedsReconciliation, resp.StatusCode)
 	}
 
 	var doc ODataDocument
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); err != nil {
+	if err := json.Unmarshal(raw, &doc); err != nil {
 		return ODataDocument{}, Observation{
-			ObservedAt:     time.Now().UTC(),
-			Source:         "live-1c",
-			TransportState: TransportNeedsReconciliation,
+			ObservedAt:      time.Now().UTC(),
+			Source:          "live-1c",
+			TransportState:  TransportNeedsReconciliation,
+			ResponsePayload: responsePayload,
 		}, fmt.Errorf("%w: decode live OData document: %v", ErrNeedsReconciliation, err)
 	}
 
@@ -233,12 +245,13 @@ func (a *LiveAdapter) ReadByRefKey(ctx context.Context, refKey string) (ODataDoc
 		transState = TransportDocumentKnown
 	}
 	return doc, Observation{
-		ObservedAt:     time.Now().UTC(),
-		Source:         "live-1c",
-		TransportState: transState,
-		DocumentState:  docState,
-		InvoiceNumber:  doc.Number,
-		RefKey:         doc.RefKey,
+		ObservedAt:      time.Now().UTC(),
+		Source:          "live-1c",
+		TransportState:  transState,
+		DocumentState:   docState,
+		InvoiceNumber:   doc.Number,
+		RefKey:          doc.RefKey,
+		ResponsePayload: responsePayload,
 	}, nil
 }
 

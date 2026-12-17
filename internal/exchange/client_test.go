@@ -443,6 +443,131 @@ func TestSendLiveUsesConfiguredExternalFieldInPreflightAndCreateBody(t *testing.
 	}
 }
 
+func TestMockClientCapturesBoundedResponsePayload(t *testing.T) {
+	smallBody := `{"mode":"mock","transportStatus":"accepted_by_transport","documentStatus":"issued","currentInvoiceNumber":"DEMO-0001"}`
+	hugeBody := `{"mode":"mock","transportStatus":"accepted_by_transport","documentStatus":"issued","blob":"` + strings.Repeat("x", 70*1024) + `"}`
+	plainBody := "plain text response"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/accruals":
+			_, _ = w.Write([]byte(smallBody))
+		case r.Method == http.MethodGet && r.URL.Path == "/invoices/by-accrual/accrual-huge":
+			_, _ = w.Write([]byte(hugeBody))
+		case r.Method == http.MethodGet && r.URL.Path == "/invoices/by-accrual/accrual-plain":
+			_, _ = w.Write([]byte(plainBody))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/invoices/by-accrual/"):
+			_, _ = w.Write([]byte(smallBody))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	mc, err := NewMockClient(srv.URL, srv.Client())
+	if err != nil {
+		t.Fatalf("NewMockClient: %v", err)
+	}
+	ctx := context.Background()
+
+	sendObs, err := mc.Send(ctx, "idem-1", "corr-1", AccrualPayload{ExternalID: "accrual-1", TotalMinor: 100})
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if string(sendObs.ResponsePayload) != smallBody {
+		t.Fatalf("Send ResponsePayload = %q, want %q", sendObs.ResponsePayload, smallBody)
+	}
+
+	hugeObs, err := mc.RefreshStatus(ctx, "accrual-huge")
+	if err != nil {
+		t.Fatalf("RefreshStatus(huge): %v", err)
+	}
+	if len(hugeObs.ResponsePayload) != 64*1024 {
+		t.Fatalf("huge ResponsePayload length = %d, want bounded %d", len(hugeObs.ResponsePayload), 64*1024)
+	}
+
+	plainObs, err := mc.RefreshStatus(ctx, "accrual-plain")
+	if err != nil {
+		t.Fatalf("RefreshStatus(plain): %v", err)
+	}
+	if string(plainObs.ResponsePayload) != plainBody {
+		t.Fatalf("plain ResponsePayload = %q, want %q", plainObs.ResponsePayload, plainBody)
+	}
+}
+
+func TestLiveAdapterCapturesBoundedResponsePayload(t *testing.T) {
+	const refKey = "11111111-2222-3333-4444-555555555555"
+	createBody := `{"Ref_Key":"11111111-2222-3333-4444-555555555555","Posted":false}`
+	readBody := `{"Ref_Key":"11111111-2222-3333-4444-555555555555","Number":"0000-000042","Posted":true}`
+	hugeBody := `{"Ref_Key":"11111111-2222-3333-4444-555555555555","Number":"0000-000042","Posted":true,"blob":"` + strings.Repeat("y", 70*1024) + `"}`
+	errorBody := `{"error":{"message":"boom"}}`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Document_Invoice":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(createBody))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "huge-ref"):
+			_, _ = w.Write([]byte(hugeBody))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "fail-ref"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(errorBody))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "guid'"):
+			_, _ = w.Write([]byte(readBody))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	la, err := NewLiveAdapter(Config{
+		Mode:          ModeLive,
+		LiveBaseURL:   srv.URL,
+		LiveUsername:  "u",
+		LivePassword:  "p",
+		LiveEntitySet: "Document_Invoice",
+		ExternalField: "KudaboxExternalId",
+	}, srv.Client())
+	if err != nil {
+		t.Fatalf("NewLiveAdapter: %v", err)
+	}
+	ctx := context.Background()
+
+	_, createObs, err := la.CreateDraft(ctx, map[string]any{"KudaboxExternalId": "accrual-1"})
+	if err != nil {
+		t.Fatalf("CreateDraft: %v", err)
+	}
+	if string(createObs.ResponsePayload) != createBody {
+		t.Fatalf("CreateDraft ResponsePayload = %q, want %q", createObs.ResponsePayload, createBody)
+	}
+
+	_, readObs, err := la.ReadByRefKey(ctx, refKey)
+	if err != nil {
+		t.Fatalf("ReadByRefKey: %v", err)
+	}
+	if string(readObs.ResponsePayload) != readBody {
+		t.Fatalf("ReadByRefKey ResponsePayload = %q, want %q", readObs.ResponsePayload, readBody)
+	}
+
+	_, hugeObs, err := la.ReadByRefKey(ctx, "huge-ref")
+	if err != nil {
+		t.Fatalf("ReadByRefKey(huge): %v", err)
+	}
+	if len(hugeObs.ResponsePayload) != 64*1024 {
+		t.Fatalf("huge live ResponsePayload length = %d, want bounded %d", len(hugeObs.ResponsePayload), 64*1024)
+	}
+
+	_, failObs, err := la.ReadByRefKey(ctx, "fail-ref")
+	if !errors.Is(err, ErrNeedsReconciliation) {
+		t.Fatalf("ReadByRefKey(fail) error = %v, want ErrNeedsReconciliation", err)
+	}
+	if string(failObs.ResponsePayload) != errorBody {
+		t.Fatalf("fail ResponsePayload = %q, want %q", failObs.ResponsePayload, errorBody)
+	}
+}
+
 func TestSendLivePreservesRefKeyOnPostAndReadBackFailures(t *testing.T) {
 	tests := []struct {
 		name           string

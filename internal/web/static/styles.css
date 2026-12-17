@@ -1362,6 +1362,155 @@ input[type="number"] {
   font-weight: 600;
 }
 
+.accrual-list {
+  display: grid;
+  gap: 1rem;
+}
+
+.accrual-card {
+  min-width: 0;
+  padding: 1rem;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-md);
+}
+
+.accrual-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.accrual-card-title {
+  margin: 0;
+  font-size: 1.05rem;
+  overflow-wrap: anywhere;
+}
+
+.accrual-card-total {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.accrual-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.5rem 1rem;
+  margin: 0.75rem 0 0;
+}
+
+.accrual-card-grid > div {
+  min-width: 0;
+}
+
+.accrual-card-grid dt {
+  color: var(--ink-muted);
+  font-size: 0.85rem;
+}
+
+.accrual-card-grid dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.accrual-exchange {
+  margin-top: 0.9rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.accrual-exchange h3 {
+  margin: 0 0 0.35rem;
+  font-size: 0.95rem;
+}
+
+.accrual-exchange-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin: 0.35rem 0;
+}
+
+.accrual-exchange-meta {
+  margin: 0.25rem 0;
+  overflow-wrap: anywhere;
+}
+
+.accrual-payload {
+  margin-top: 0.5rem;
+}
+
+.accrual-history {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.accrual-history li {
+  min-width: 0;
+  padding: 0.5rem 0.65rem;
+  background: var(--bg-surface-alt);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-sm);
+  overflow-wrap: anywhere;
+}
+
+.accrual-history summary,
+.accrual-payload summary {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+}
+
+.payload-json {
+  max-width: 100%;
+  max-height: 18rem;
+  overflow: auto;
+  margin: 0.35rem 0 0;
+  padding: 0.5rem 0.6rem;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-sm);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.accrual-no-response {
+  margin: 0.35rem 0 0;
+}
+
+.accrual-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin-top: 0.9rem;
+}
+
+@media (max-width: 600px) {
+  .accrual-card {
+    padding: 0.75rem;
+  }
+
+  .accrual-card-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .accrual-actions .inline-form,
+  .accrual-actions .inline-form button {
+    width: 100%;
+  }
+}
+
 .repair-section {
   margin-top: 1.5rem;
 }

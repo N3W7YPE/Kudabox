@@ -38,77 +38,92 @@
 {{end}}
 
 {{if .Accruals}}
-<div class="table-wrap">
-  <table class="data-table">
-    <thead>
-      <tr>
-        <th>Номер</th>
-        <th>Контейнер</th>
-        <th>Арендатор</th>
-        <th>Период</th>
-        <th>Дни (плат./беспл.)</th>
-        <th>Ставка</th>
-        <th>База</th>
-        <th>НДС</th>
-        <th>Итого</th>
-        <th>События</th>
-        <th>Правила</th>
-        <th>Обмен с 1С</th>
-        {{if .CanExchange}}<th>Действия 1С</th>{{end}}
-      </tr>
-    </thead>
-    <tbody>
-      {{range .Accruals}}
-      <tr>
-        <td>{{.Number}} <small>({{.KindLabel}})</small></td>
-        <td><a href="/containers/{{.ContainerNumber}}">{{.ContainerNumber}}</a></td>
-        <td>{{.Lessee}}</td>
-        <td>{{.PeriodText}}</td>
-        <td>{{.PaidDays}} / {{.FreeDaysApplied}}</td>
-        <td>{{.RateText}}</td>
-        <td>{{.BaseText}}</td>
-        <td>{{.VatText}}</td>
-        <td><strong>{{.TotalText}}</strong></td>
-        <td>{{if .IssueEventID}}<a href="/containers/{{.ContainerNumber}}#event-{{.IssueEventID}}">Выдача №{{.IssueEventID}}</a>{{end}}{{if and .IssueEventID .ReturnEventID}} · {{end}}{{if .ReturnEventID}}<a href="/containers/{{.ContainerNumber}}#event-{{.ReturnEventID}}">Возврат №{{.ReturnEventID}}</a>{{end}}</td>
-        <td>{{.DayRuleLabel}}, {{.VatModeLabel}} ({{.TermsVersion}})</td>
-        <td>
-          {{if .HasExchange}}
-            <div><strong>{{.DocumentStatusLabel}}</strong> ({{.TransportStatusLabel}})</div>
-            <div><small>Режим: {{.ExchangeMode}} · Корр. ID: <code>{{.CorrelationID}}</code></small></div>
-            {{if .FirstInvoiceNumber}}
-              <div><small>Счёт: {{.CurrentInvoiceNumber}}{{if ne .FirstInvoiceNumber .CurrentInvoiceNumber}} (первый: {{.FirstInvoiceNumber}}){{end}}</small></div>
-            {{end}}
-          {{else}}
-            <small>Не отправлялось</small>
-          {{end}}
-        </td>
-        {{if $.CanExchange}}
-        <td>
-          {{if .CanSendExchange}}
-          <form method="post" action="/accruals/{{.ID}}/exchange/send" class="inline-form">
-            <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-            <input type="hidden" name="operation_version" value="{{.OperationVersion}}">
-            <input type="hidden" name="form_token" value="{{$.FormToken}}">
-            <button type="submit">Передать в 1С</button>
-          </form>
-          {{else}}
-          <span class="muted">Нулевое начисление (в 1С не передаётся)</span>
-          {{end}}
-          {{if .HasExchange}}
-          <form method="post" action="/accruals/{{.ID}}/exchange/refresh" class="inline-form">
-            <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-            <input type="hidden" name="operation_version" value="{{.OperationVersion}}">
-            <input type="hidden" name="form_token" value="{{$.FormToken}}">
-            <button type="submit">Обновить статус</button>
-          </form>
-          {{end}}
-        </td>
+<section class="accrual-list" aria-label="Список начислений">
+  {{range .Accruals}}
+  <article class="accrual-card" data-accrual-id="{{.ID}}">
+    <header class="accrual-card-header">
+      <h2 class="accrual-card-title">{{.Number}} <small>({{.KindLabel}})</small></h2>
+      <p class="accrual-card-total"><span class="muted">Итого:</span> <strong>{{.TotalText}}</strong></p>
+    </header>
+    <dl class="accrual-card-grid">
+      <div><dt>Контейнер</dt><dd><a href="/containers/{{.ContainerNumber}}">{{.ContainerNumber}}</a></dd></div>
+      <div><dt>Арендатор</dt><dd>{{.Lessee}}</dd></div>
+      <div><dt>Период</dt><dd>{{.PeriodText}}</dd></div>
+      <div><dt>Дни (плат./беспл.)</dt><dd>{{.PaidDays}} / {{.FreeDaysApplied}}</dd></div>
+      <div><dt>Ставка</dt><dd>{{.RateText}}</dd></div>
+      <div><dt>База</dt><dd>{{.BaseText}}</dd></div>
+      <div><dt>НДС</dt><dd>{{.VatText}}</dd></div>
+      <div><dt>Правила</dt><dd>{{.DayRuleLabel}}, {{.VatModeLabel}} ({{.TermsVersion}})</dd></div>
+      <div><dt>События</dt><dd>{{if .IssueEventID}}<a href="/containers/{{.ContainerNumber}}#event-{{.IssueEventID}}">Выдача №{{.IssueEventID}}</a>{{end}}{{if and .IssueEventID .ReturnEventID}} · {{end}}{{if .ReturnEventID}}<a href="/containers/{{.ContainerNumber}}#event-{{.ReturnEventID}}">Возврат №{{.ReturnEventID}}</a>{{end}}</dd></div>
+    </dl>
+    <section class="accrual-exchange" aria-label="Обмен с 1С">
+      <h3>Обмен с 1С</h3>
+      {{if .HasExchange}}
+        <p class="accrual-exchange-status">
+          {{if eq .ExchangeMode "mock"}}<span class="badge badge-mock" data-exchange-mode="mock">1С: mock</span>{{else if eq .ExchangeMode "live"}}<span class="badge badge-live" data-exchange-mode="live">1С: live</span>{{end}}
+          <strong>{{.DocumentStatusLabel}}</strong> <span>({{.TransportStatusLabel}})</span>
+        </p>
+        <p class="accrual-exchange-meta"><small>Режим: {{.ExchangeMode}} · Корр. ID: <code>{{.CorrelationID}}</code></small></p>
+        {{if .FirstInvoiceNumber}}
+        <p class="accrual-exchange-meta"><small>Счёт: {{.CurrentInvoiceNumber}}{{if ne .FirstInvoiceNumber .CurrentInvoiceNumber}} (первый: {{.FirstInvoiceNumber}}){{end}}</small></p>
         {{end}}
-      </tr>
+        {{with .Details}}
+        <div class="accrual-payload">
+          <details>
+            <summary>Запрос в 1С (request_payload)</summary>
+            <pre class="payload-json">{{prettyJSON .RequestPayload}}</pre>
+          </details>
+        </div>
+        {{if .History}}
+        <ol class="accrual-history" aria-label="История попыток обмена">
+          {{range .History}}
+          <li>
+            <div><strong>{{transportLabel .TransportState}}</strong> / {{documentLabel .DocumentState}}</div>
+            <div class="muted"><small>{{formatObservedAt .ObservedAt}}{{if .CorrelationID}} · Корр. ID: <code>{{.CorrelationID}}</code>{{end}}</small></div>
+            {{if .InvoiceNumber}}<div><small>Счёт: {{.InvoiceNumber}}</small></div>{{end}}
+            {{if .RefKey}}<div><small>Ref_Key: <code>{{.RefKey}}</code></small></div>{{end}}
+            {{if .ResponsePayload}}
+            <details>
+              <summary>Ответ 1С (response_payload)</summary>
+              <pre class="payload-json">{{prettyJSON .ResponsePayload}}</pre>
+            </details>
+            {{else}}
+            <p class="accrual-no-response muted"><small>ответ не сохранён</small></p>
+            {{end}}
+          </li>
+          {{end}}
+        </ol>
+        {{end}}
+        {{end}}
+      {{else}}
+        <p><small>Не отправлялось</small></p>
       {{end}}
-    </tbody>
-  </table>
-</div>
+    </section>
+    {{if $.CanExchange}}
+    <div class="accrual-actions">
+      {{if .CanSendExchange}}
+      <form method="post" action="/accruals/{{.ID}}/exchange/send" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+        <input type="hidden" name="operation_version" value="{{.OperationVersion}}">
+        <input type="hidden" name="form_token" value="{{$.FormToken}}">
+        <button type="submit">Передать в 1С</button>
+      </form>
+      {{else}}
+      <span class="muted">Нулевое начисление (в 1С не передаётся)</span>
+      {{end}}
+      {{if .HasExchange}}
+      <form method="post" action="/accruals/{{.ID}}/exchange/refresh" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+        <input type="hidden" name="operation_version" value="{{.OperationVersion}}">
+        <input type="hidden" name="form_token" value="{{$.FormToken}}">
+        <button type="submit">Обновить статус</button>
+      </form>
+      {{end}}
+    </div>
+    {{end}}
+  </article>
+  {{end}}
+</section>
 {{else}}
 <p class="empty-state">Начислений пока нет. Начисление создаётся автоматически при подтверждении возврата контейнера из аренды.</p>
 {{end}}
