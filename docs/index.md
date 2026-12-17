@@ -28,7 +28,9 @@
 | `docs/development/development-workflow.md` | Ссылки на командный процесс, план MVP и график на три дня |
 | `docs/development/main-stabilization.md` | Базовая проверка `main` после этапа 1 (снимок `2492d3e`, актуализация после T9), demo-вход и ограничения перед этапом 2 |
 | `docs/superpowers/specs/2026-12-14-kudabox-mvp-design.md` | Сводная спецификация |
+| `docs/superpowers/specs/2026-12-17-kudabox-improvement-design.md` | Дизайн программы доработки: M1–M4, оболочка, деньги, read-only ИИ и принятые решения (черновик для PR) |
 | `docs/superpowers/plans/2026-12-14-kudabox-mvp.md` | План реализации (16 задач, TDD, контракты ревью) |
+| `docs/superpowers/plans/2026-12-17-kudabox-improvement-plan.md` | План доработки: UI/UX, деньги, read-only ИИ, приёмка и документация (19 задач) |
 | `DONE_REVIEW.md` (корень) | Внешнее архитектурное ревью: 16 находок R-01..R-16, принятые контракты |
 
 ## Рабочие документы хакатона
