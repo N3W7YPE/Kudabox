@@ -1247,6 +1247,10 @@ input[type="number"] {
   justify-self: start;
 }
 
+.inline-form {
+  display: inline;
+}
+
 .form-error {
   margin: 0.5rem 0;
 }
