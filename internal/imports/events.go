@@ -560,10 +560,45 @@ type EventsImporter struct {
 	gateway *containers.Gateway
 }
 
+// Facility описывает запись справочника площадок для выбора в форме разбора.
+type Facility struct {
+	ID          int64
+	NameDisplay string
+}
+
 // NewEventsImporter создает импортер событий над пулом pgx.
 func NewEventsImporter(pool *pgxpool.Pool) *EventsImporter {
 	store := containers.NewStore(pool)
 	return &EventsImporter{pool: pool, store: store, gateway: containers.NewGateway(pool, store)}
+}
+
+// Facilities возвращает справочник площадок для структурированной формы
+// разбора конфликта. Для изолированных обработчиков без пула возвращает
+// пустой срез без ошибки; ошибка БД пробрасывается вызывающей стороне.
+func (im *EventsImporter) Facilities(ctx context.Context) ([]Facility, error) {
+	if im == nil || im.pool == nil {
+		return []Facility{}, nil
+	}
+	rows, err := im.pool.Query(ctx, `
+SELECT id, name_display
+FROM facilities
+ORDER BY is_operator_site DESC, name_display ASC, id ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("load facilities: %w", err)
+	}
+	defer rows.Close()
+	facilities := make([]Facility, 0)
+	for rows.Next() {
+		var facility Facility
+		if err := rows.Scan(&facility.ID, &facility.NameDisplay); err != nil {
+			return nil, fmt.Errorf("scan facility: %w", err)
+		}
+		facilities = append(facilities, facility)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate facilities: %w", err)
+	}
+	return facilities, nil
 }
 
 // StageEvents сохраняет загрузку событий и строки одной транзакцией.

@@ -2178,6 +2178,47 @@ func TestEventsCrossContainerConflictRejectOnly(t *testing.T) {
 	}
 }
 
+func TestEventsImporterFacilities(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		im   *EventsImporter
+	}{
+		{name: "nil importer", im: nil},
+		{name: "nil pool", im: NewEventsImporter(nil)},
+	} {
+		facilities, err := tc.im.Facilities(ctx)
+		if err != nil {
+			t.Fatalf("%s Facilities() error = %v, want nil", tc.name, err)
+		}
+		if facilities == nil || len(facilities) != 0 {
+			t.Fatalf("%s Facilities() = %#v, want empty non-nil slice", tc.name, facilities)
+		}
+	}
+
+	env := newEventsTestEnv(t)
+	facilities, err := env.events.Facilities(ctx)
+	if err != nil {
+		t.Fatalf("Facilities() error = %v", err)
+	}
+	names := make(map[int64]string, len(facilities))
+	for _, facility := range facilities {
+		if facility.ID <= 0 || strings.TrimSpace(facility.NameDisplay) == "" {
+			t.Fatalf("Facilities() returned invalid entry %+v", facility)
+		}
+		names[facility.ID] = facility.NameDisplay
+	}
+	if names[env.facilityNorthID] != "Терминал Северный" || names[env.facilitySouthID] != "Терминал Южный" {
+		t.Fatalf("Facilities() = %+v, want seeded north and south facilities", facilities)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := env.events.Facilities(cancelled); err == nil {
+		t.Fatal("Facilities(cancelled context) error = nil, want propagated database error")
+	}
+}
+
 func TestEventsPlannedActualMatrixPreviewAndConfirm(t *testing.T) {
 	env := newEventsTestEnv(t)
 	ctx := context.Background()
