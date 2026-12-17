@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"kudabox/internal/ai"
 	"kudabox/internal/domain"
 )
 
@@ -26,13 +27,14 @@ var summaryTemplate = template.Must(template.ParseFS(
 type summaryHandlers struct {
 	db    *pgxpool.Pool
 	cards *containerHandlers
+	ai    *ai.Service
 }
 
 func newSummaryHandlers(deps Deps, cards *containerHandlers) *summaryHandlers {
 	if cards == nil {
 		cards = newContainerHandlers(deps)
 	}
-	return &summaryHandlers{db: deps.DB, cards: cards}
+	return &summaryHandlers{db: deps.DB, cards: cards, ai: deps.AI}
 }
 
 type summaryBucketView struct {
@@ -79,18 +81,52 @@ type importantItem struct {
 }
 
 type summaryPageData struct {
-	Title             string
-	Shell             shellData
-	RoleLabel         string
-	CanReadAccrual    bool
-	SnapshotAtDisplay string
-	SnapshotAtISO     string
-	FleetTotal        int
-	BucketSum         int
-	Buckets           []summaryBucketView
-	Important         []importantItem
-	Expense           summaryExpenseView
+	Title              string
+	Shell              shellData
+	RoleLabel          string
+	CanReadAccrual     bool
+	SnapshotAtDisplay  string
+	SnapshotAtISO      string
+	FleetTotal         int
+	BucketSum          int
+	Buckets            []summaryBucketView
+	Important          []importantItem
+	Expense            summaryExpenseView
+	BriefText          string
+	BriefSource        string
+	BriefError         string
+	BriefExplainHref   string
+	AIExplainAvailable bool
 }
+
+func buildBriefFacts(items []importantItem, canViewExpense bool) []ai.BriefFact {
+	facts := make([]ai.BriefFact, 0, len(items))
+	for _, item := range items {
+		if item.Key == "repairs_pending" && !canViewExpense {
+			continue
+		}
+		facts = append(facts, ai.BriefFact{
+			Key:   item.Key,
+			Label: item.Label,
+			Count: item.Count,
+		})
+	}
+	return facts
+}
+
+func summaryExplainHref(query url.Values) string {
+	values := url.Values{}
+	if from := strings.TrimSpace(query.Get("from")); from != "" {
+		values.Set("from", from)
+	}
+	if to := strings.TrimSpace(query.Get("to")); to != "" {
+		values.Set("to", to)
+	}
+	values.Set("explain", "1")
+	return "/summary?" + values.Encode()
+}
+
+const briefGenericFallbackError = "ИИ-объяснение недоступно, показан шаблон по правилам."
 
 func buildImportantItems(snapshot []fleetSnapshotRow, counts map[domain.Bucket]int, expense summaryExpenseView, canViewExpense bool) []importantItem {
 	awaitingSurvey := 0
@@ -165,7 +201,7 @@ func (h *summaryHandlers) handleSummary(w http.ResponseWriter, r *http.Request) 
 		WriteAuthError(w, ErrAuthUnavailable)
 		return
 	}
-	_, role, err := CurrentAuthor(r)
+	actorID, role, err := CurrentAuthor(r)
 	if err != nil {
 		WriteAuthError(w, err)
 		return
@@ -235,6 +271,24 @@ func (h *summaryHandlers) handleSummary(w http.ResponseWriter, r *http.Request) 
 		page.Expense = expense
 	}
 	page.Important = buildImportantItems(snapshot, counts, page.Expense, canViewExpense)
+	facts := buildBriefFacts(page.Important, canViewExpense)
+	page.BriefText = ai.TemplateBrief(facts)
+	page.BriefSource = "rules"
+	if h.ai != nil && h.ai.Available() {
+		page.AIExplainAvailable = true
+		page.BriefExplainHref = summaryExplainHref(r.URL.Query())
+		if strings.TrimSpace(r.URL.Query().Get("explain")) == "1" {
+			text, source, err := h.ai.ExplainBrief(r.Context(), actorID, role, facts)
+			if err != nil {
+				page.BriefError = briefGenericFallbackError
+			} else if source == "live" {
+				page.BriefText = text
+				page.BriefSource = "live"
+			} else {
+				page.BriefError = briefGenericFallbackError
+			}
+		}
+	}
 
 	var buf bytes.Buffer
 	if err := summaryTemplate.ExecuteTemplate(&buf, "layout", page); err != nil {

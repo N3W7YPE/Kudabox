@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"kudabox/internal/ai"
 	"kudabox/internal/config"
 	"kudabox/internal/containers"
 	"kudabox/internal/db"
@@ -46,6 +47,7 @@ func webDeps(cfg config.Config, pool *pgxpool.Pool) (web.Deps, error) {
 	if err != nil {
 		return web.Deps{}, fmt.Errorf("init exchange service: %w", err)
 	}
+	aiSvc := ai.NewService(cfg.AI, ai.NewStore(pool))
 	return web.Deps{
 		ListenAddr: cfg.ListenAddr,
 		CheckReady: func(checkCtx context.Context) error {
@@ -56,6 +58,7 @@ func webDeps(cfg config.Config, pool *pgxpool.Pool) (web.Deps, error) {
 		Gateway:  gw,
 		Leases:   leases.NewStore(pool, gw, store, leases.DefaultTerms()),
 		Exchange: exSvc,
+		AI:       aiSvc,
 		PhotoDir: cfg.PhotoDir,
 	}, nil
 }

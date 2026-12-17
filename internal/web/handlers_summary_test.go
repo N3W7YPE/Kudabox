@@ -2,16 +2,22 @@ package web
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"kudabox/internal/ai"
 	"kudabox/internal/containers"
 	"kudabox/internal/domain"
 )
@@ -1187,6 +1193,445 @@ func TestSummaryRepairExpensePeriodBoundariesAndRoles(t *testing.T) {
 		}
 	}
 	_ = ctx
+}
+
+func newSummaryFakeAIProvider(t *testing.T, respond func(call int) (int, string)) (*httptest.Server, func() (int, []string)) {
+	t.Helper()
+	var mu sync.Mutex
+	var calls int
+	var bodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		calls++
+		call := calls
+		bodies = append(bodies, string(body))
+		mu.Unlock()
+
+		status, content := respond(call)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		if status >= 200 && status < 300 {
+			raw, _ := json.Marshal(map[string]any{
+				"choices": []any{
+					map[string]any{"message": map[string]any{"role": "assistant", "content": content}},
+				},
+			})
+			_, _ = w.Write(raw)
+			return
+		}
+		_, _ = w.Write([]byte(`{"error":"provider failed"}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() (int, []string) {
+		mu.Lock()
+		defer mu.Unlock()
+		return calls, append([]string(nil), bodies...)
+	}
+}
+
+func startSummaryAIServer(t *testing.T, pool *pgxpool.Pool, svc *ai.Service) string {
+	t.Helper()
+	deps := Deps{DB: pool, PhotoDir: t.TempDir(), AI: svc}
+	ts := startTestServer(t, withMiddleware(deps, routesMux(deps)))
+	return ts.URL
+}
+
+func summaryReadOnlySnapshot(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	ctx := context.Background()
+	var containersCount, eventsCount, reviewsCount, repairsCount int
+	var stateDigest string
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM containers`).Scan(&containersCount); err != nil {
+		t.Fatalf("snapshot containers count: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM container_events`).Scan(&eventsCount); err != nil {
+		t.Fatalf("snapshot events count: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM event_reviews`).Scan(&reviewsCount); err != nil {
+		t.Fatalf("snapshot reviews count: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM repair_jobs`).Scan(&repairsCount); err != nil {
+		t.Fatalf("snapshot repairs count: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(md5(string_agg(
+			container_id::text || ':' || location_mode || ':' || load_status || ':' ||
+			trip_status || ':' || tech_condition || ':' || availability_reason || ':' || version::text,
+			',' ORDER BY container_id)), '')
+		FROM container_state`).Scan(&stateDigest); err != nil {
+		t.Fatalf("snapshot state digest: %v", err)
+	}
+	return fmt.Sprintf("containers=%d events=%d reviews=%d repairs=%d state=%s",
+		containersCount, eventsCount, reviewsCount, repairsCount, stateDigest)
+}
+
+type summaryAuditRow struct {
+	ActorID       int64
+	Role          string
+	Kind          string
+	InputHash     string
+	Source        string
+	Provider      string
+	Model         string
+	PromptVersion string
+	ResultCount   int
+	ErrorCode     string
+}
+
+func latestSummaryAudit(t *testing.T, pool *pgxpool.Pool) summaryAuditRow {
+	t.Helper()
+	var row summaryAuditRow
+	if err := pool.QueryRow(context.Background(), `
+		SELECT actor_id, role, kind, input_hash, source, provider, model, prompt_version, result_count, error_code
+		FROM ai_audit_log
+		ORDER BY id DESC LIMIT 1`).
+		Scan(&row.ActorID, &row.Role, &row.Kind, &row.InputHash, &row.Source,
+			&row.Provider, &row.Model, &row.PromptVersion, &row.ResultCount, &row.ErrorCode); err != nil {
+		t.Fatalf("read latest ai audit row: %v", err)
+	}
+	return row
+}
+
+func TestBuildBriefFactsUsesOnlyKeyLabelCountAndHidesFinanceForNonFinanceRoles(t *testing.T) {
+	items := []importantItem{
+		{Key: "on_review", Label: "контейнеры на сверке/конфликте", Count: 4, Href: "/containers?availability=on_review"},
+		{Key: "repairs_pending", Label: "ремонты, ожидающие подтверждения доли, за выбранный период", Count: 3, Href: "/summary?from=2026-12-01&to=2027-01-01#summary-expenses-heading"},
+	}
+	wantFinance := []ai.BriefFact{
+		{Key: "on_review", Label: "контейнеры на сверке/конфликте", Count: 4},
+		{Key: "repairs_pending", Label: "ремонты, ожидающие подтверждения доли, за выбранный период", Count: 3},
+	}
+	gotFinance := buildBriefFacts(items, true)
+	if len(gotFinance) != len(wantFinance) {
+		t.Fatalf("buildBriefFacts(finance) = %+v, want %+v", gotFinance, wantFinance)
+	}
+	for i := range wantFinance {
+		if gotFinance[i] != wantFinance[i] {
+			t.Errorf("buildBriefFacts(finance)[%d] = %+v, want %+v", i, gotFinance[i], wantFinance[i])
+		}
+	}
+
+	gotNonFinance := buildBriefFacts(items, false)
+	wantNonFinance := []ai.BriefFact{{Key: "on_review", Label: "контейнеры на сверке/конфликте", Count: 4}}
+	if len(gotNonFinance) != len(wantNonFinance) || gotNonFinance[0] != wantNonFinance[0] {
+		t.Fatalf("buildBriefFacts(non-finance) = %+v, want %+v", gotNonFinance, wantNonFinance)
+	}
+}
+
+func TestSummaryAIOffAndNilBaselineNoExternalCall(t *testing.T) {
+	pool := startWebTestDB(t)
+	env := newWebFixtureEnv(t, pool)
+	fact := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	createInventoryFixtureContainer(t, env, "CSQU3054383", "at_facility", &env.northID, "empty", "none", "", "damaged", fact)
+
+	provider, providerStats := newSummaryFakeAIProvider(t, func(int) (int, string) {
+		return http.StatusOK, "На сверке есть спорные записи."
+	})
+
+	checkBaseline := func(t *testing.T, body string) {
+		t.Helper()
+		for _, want := range []string{
+			`data-brief-source="rules"`,
+			`role="status"`,
+			"шаблон",
+			"Требуют внимания:",
+			"повреждённые контейнеры",
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("summary baseline missing %q: %s", want, body)
+			}
+		}
+		for _, forbidden := range []string{"Объяснить (ИИ)", "data-ai-explain"} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("summary off/nil must not contain %q: %s", forbidden, body)
+			}
+		}
+	}
+
+	nilBase := startContainerTestServer(t, pool)
+	nilClient := newBrowser()
+	loginClient(t, nilClient, nilBase, "dispatcher", testDemoPassword)
+	for _, path := range []string{"/summary", "/summary?explain=1"} {
+		resp, body := getWithClient(t, nilClient, nilBase+path)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("nil AI GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+		checkBaseline(t, body)
+	}
+
+	offSvc := ai.NewService(ai.AIConfig{
+		Mode:           "off",
+		BaseURL:        provider.URL,
+		APIKey:         "secret-off-key",
+		Model:          "demo-model",
+		TimeoutSeconds: 2,
+	}, nil)
+	offBase := startSummaryAIServer(t, pool, offSvc)
+	offClient := newBrowser()
+	loginClient(t, offClient, offBase, "dispatcher", testDemoPassword)
+	for _, path := range []string{"/summary", "/summary?explain=1"} {
+		resp, body := getWithClient(t, offClient, offBase+path)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("off AI GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+		checkBaseline(t, body)
+	}
+
+	calls, _ := providerStats()
+	if calls != 0 {
+		t.Errorf("off/nil provider calls = %d, want 0", calls)
+	}
+}
+
+func TestSummaryAILiveExplainSuccessFallbackRolesAndReadOnly(t *testing.T) {
+	pool := startWebTestDB(t)
+	env := newWebFixtureEnv(t, pool)
+	fact := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	createInventoryFixtureContainer(t, env, "CSQU3054383", "at_facility", &env.northID, "empty", "none", "", "awaiting_survey", fact)
+	createInventoryFixtureContainer(t, env, "CSQU3050080", "at_facility", &env.northID, "empty", "none", "", "damaged", fact.Add(time.Minute))
+	idleID, _ := createInventoryFixtureContainer(t, env, "TGHU1234567", "at_facility", &env.northID, "full", "none", "", "ok", fact.Add(2*time.Minute))
+	kl := time.FixedZone("Europe/Kaliningrad", 2*60*60)
+	completedAt := time.Date(2026, 12, 15, 12, 0, 0, 0, kl)
+	insertRepairFixture(t, pool, idleID, env.contractorID, env.terminalID, env.accountantID,
+		completedAt.Add(-24*time.Hour), completedAt, "ok", 300000, "ООО Компания",
+		repairInt64Ptr(200000), false, nil)
+
+	const liveText = "На сверке есть спорные записи, часть контейнеров ждёт осмотра, а повреждённым нужен ремонт. <script>alert('x')</script>"
+	provider, providerStats := newSummaryFakeAIProvider(t, func(int) (int, string) {
+		return http.StatusOK, liveText
+	})
+	svc := ai.NewService(ai.AIConfig{
+		Mode:           "live",
+		BaseURL:        provider.URL,
+		APIKey:         "secret-web-key",
+		Model:          "demo-model",
+		TimeoutSeconds: 2,
+	}, ai.NewStore(pool))
+	baseURL := startSummaryAIServer(t, pool, svc)
+
+	accountant := newBrowser()
+	loginClient(t, accountant, baseURL, "accountant", testDemoPassword)
+	dispatcher := newBrowser()
+	loginClient(t, dispatcher, baseURL, "dispatcher", testDemoPassword)
+	terminal := newBrowser()
+	loginClient(t, terminal, baseURL, "terminal", testDemoPassword)
+
+	before := summaryReadOnlySnapshot(t, pool)
+
+	// Live mode without explain: baseline template only, button preserves from/to, zero provider calls.
+	resp, body := getWithClient(t, accountant, baseURL+"/summary?from=2026-12-01&to=2027-01-01")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("accountant baseline summary status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	for _, want := range []string{
+		`data-brief-source="rules"`,
+		`role="status"`,
+		"шаблон",
+		"Требуют внимания:",
+		"Объяснить (ИИ)",
+		`data-ai-explain`,
+		`href="/summary?explain=1&amp;from=2026-12-01&amp;to=2027-01-01"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("live baseline summary missing %q: %s", want, body)
+		}
+	}
+	calls, bodies := providerStats()
+	if calls != 0 || len(bodies) != 0 {
+		t.Fatalf("live summary without explain made %d provider calls, want 0", calls)
+	}
+	var auditBefore int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM ai_audit_log`).Scan(&auditBefore); err != nil {
+		t.Fatalf("count audit rows before explain: %v", err)
+	}
+	if auditBefore != 0 {
+		t.Errorf("audit rows before explain = %d, want 0", auditBefore)
+	}
+
+	// Accountant explain=1: live result, escaped provider HTML, audit row, provider got aggregated facts only.
+	resp, body = getWithClient(t, accountant, baseURL+"/summary?explain=1&from=2026-12-01&to=2027-01-01")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("accountant live explain status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	for _, want := range []string{
+		`data-brief-source="live"`,
+		`role="status"`,
+		"На сверке есть спорные записи, часть контейнеров ждёт осмотра, а повреждённым нужен ремонт.",
+		"&lt;script&gt;",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("accountant live explanation missing %q: %s", want, body)
+		}
+	}
+	if strings.Contains(body, "<script>alert('x')</script>") {
+		t.Errorf("provider HTML injection was not escaped: %s", body)
+	}
+	if strings.Contains(body, "Объяснить (ИИ)") == false {
+		t.Errorf("live explanation page missing explain action: %s", body)
+	}
+	for _, forbidden := range []string{"secret-web-key", provider.URL} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("summary page leaked provider detail %q", forbidden)
+		}
+	}
+	calls, bodies = providerStats()
+	if calls != 1 || len(bodies) != 1 {
+		t.Fatalf("provider calls after accountant explain = %d, want 1", calls)
+	}
+	if !strings.Contains(bodies[0], "repairs_pending") || !strings.Contains(bodies[0], "ремонты, ожидающие подтверждения доли, за выбранный период") {
+		t.Errorf("accountant provider facts missing repairs_pending: %s", bodies[0])
+	}
+	for _, forbidden := range []string{"ООО Компания", "200000", "3 000,00"} {
+		if strings.Contains(bodies[0], forbidden) {
+			t.Errorf("accountant provider facts leaked sensitive data %q: %s", forbidden, bodies[0])
+		}
+	}
+	audit := latestSummaryAudit(t, pool)
+	if audit.ActorID != env.accountantID || audit.Role != "accountant" || audit.Kind != "summary_brief" {
+		t.Errorf("accountant audit actor/role/kind = %d/%q/%q", audit.ActorID, audit.Role, audit.Kind)
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(audit.InputHash) {
+		t.Errorf("accountant audit input_hash = %q, want 64 lowercase hex", audit.InputHash)
+	}
+	if audit.Source != "live" || audit.ErrorCode != "" || audit.ResultCount != 3 || audit.Model != "demo-model" || audit.PromptVersion != "brief-v1" {
+		t.Errorf("accountant audit = %+v, want live/empty error/3 facts/demo-model/brief-v1", audit)
+	}
+	if wantProvider := strings.TrimPrefix(provider.URL, "http://"); audit.Provider != wantProvider {
+		t.Errorf("accountant audit provider = %q, want %q", audit.Provider, wantProvider)
+	}
+	if after := summaryReadOnlySnapshot(t, pool); after != before {
+		t.Errorf("summary explain changed read-only state:\nbefore=%s\nafter=%s", before, after)
+	}
+
+	// Dispatcher and terminal: no financial repairs_pending in facts or rendered text, baseline period link works.
+	for _, tc := range []struct {
+		name   string
+		client *http.Client
+	}{
+		{name: "dispatcher", client: dispatcher},
+		{name: "terminal", client: terminal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeCalls, _ := providerStats()
+			resp, body := getWithClient(t, tc.client, baseURL+"/summary?explain=1")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("%s explain status = %d, want 200; body=%s", tc.name, resp.StatusCode, body)
+			}
+			if !strings.Contains(body, `data-brief-source="live"`) || !strings.Contains(body, `role="status"`) {
+				t.Errorf("%s live page missing live source/status: %s", tc.name, body)
+			}
+			if !strings.Contains(body, `href="/summary?explain=1"`) {
+				t.Errorf("%s live page missing period-free explain link: %s", tc.name, body)
+			}
+			for _, forbidden := range []string{"ремонты, ожидающие подтверждения", "repairs_pending", "ООО Компания", "3 000,00"} {
+				if strings.Contains(body, forbidden) {
+					t.Errorf("%s summary exposed financial %q: %s", tc.name, forbidden, body)
+				}
+			}
+			afterCalls, bodies := providerStats()
+			if afterCalls != beforeCalls+1 {
+				t.Fatalf("%s provider calls = %d, want %d", tc.name, afterCalls, beforeCalls+1)
+			}
+			lastBody := bodies[len(bodies)-1]
+			for _, forbidden := range []string{"repairs_pending", "ремонты, ожидающие подтверждения", "ООО Компания", "200000"} {
+				if strings.Contains(lastBody, forbidden) {
+					t.Errorf("%s provider facts exposed financial %q: %s", tc.name, forbidden, lastBody)
+				}
+			}
+			if !strings.Contains(lastBody, "awaiting_survey") || !strings.Contains(lastBody, "damaged") {
+				t.Errorf("%s provider facts missing operational facts: %s", tc.name, lastBody)
+			}
+		})
+	}
+	if after := summaryReadOnlySnapshot(t, pool); after != before {
+		t.Errorf("summary explain for roles changed read-only state:\nbefore=%s\nafter=%s", before, after)
+	}
+
+	// Claimed fail-closed: invalid fact-check output falls back to template, generic notice, audit rules/error code.
+	fallbackProvider, fallbackStats := newSummaryFakeAIProvider(t, func(int) (int, string) {
+		return http.StatusOK, "Проверка на 05.06.2024 требует 2 ₽ и контейнер #42."
+	})
+	fallbackSvc := ai.NewService(ai.AIConfig{
+		Mode:           "live",
+		BaseURL:        fallbackProvider.URL,
+		APIKey:         "secret-fallback-key",
+		Model:          "demo-model",
+		TimeoutSeconds: 2,
+	}, ai.NewStore(pool))
+	fallbackBase := startSummaryAIServer(t, pool, fallbackSvc)
+	fallbackClient := newBrowser()
+	loginClient(t, fallbackClient, fallbackBase, "dispatcher", testDemoPassword)
+	resp, body = getWithClient(t, fallbackClient, fallbackBase+"/summary?explain=1")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("fallback explain status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	for _, want := range []string{
+		`data-brief-source="rules"`,
+		`role="status"`,
+		"шаблон",
+		"Требуют внимания:",
+		"ИИ-объяснение недоступно",
+		`data-brief-error`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("fallback summary missing %q: %s", want, body)
+		}
+	}
+	for _, forbidden := range []string{"05.06.2024", "2 ₽", "#42", "secret-fallback-key", fallbackProvider.URL, "provider failed"} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("fallback summary leaked %q: %s", forbidden, body)
+		}
+	}
+	fbCalls, _ := fallbackStats()
+	if fbCalls != 1 {
+		t.Errorf("fallback provider calls = %d, want 1", fbCalls)
+	}
+	audit = latestSummaryAudit(t, pool)
+	if audit.Source != "rules" || audit.ErrorCode != "live_fact_check_failed" || audit.Role != "dispatcher" {
+		t.Errorf("fallback audit = %+v, want rules/live_fact_check_failed/dispatcher", audit)
+	}
+	if after := summaryReadOnlySnapshot(t, pool); after != before {
+		t.Errorf("fallback explain changed read-only state:\nbefore=%s\nafter=%s", before, after)
+	}
+
+	// Provider error (500) also falls back without leaking provider details.
+	errorProvider, errorStats := newSummaryFakeAIProvider(t, func(int) (int, string) {
+		return http.StatusInternalServerError, ""
+	})
+	errorSvc := ai.NewService(ai.AIConfig{
+		Mode:           "live",
+		BaseURL:        errorProvider.URL,
+		APIKey:         "secret-error-key",
+		Model:          "demo-model",
+		TimeoutSeconds: 2,
+	}, ai.NewStore(pool))
+	errorBase := startSummaryAIServer(t, pool, errorSvc)
+	errorClient := newBrowser()
+	loginClient(t, errorClient, errorBase, "dispatcher", testDemoPassword)
+	resp, body = getWithClient(t, errorClient, errorBase+"/summary?explain=1")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("provider-error explain status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, `data-brief-source="rules"`) || !strings.Contains(body, "ИИ-объяснение недоступно") {
+		t.Errorf("provider-error summary did not fall back generically: %s", body)
+	}
+	for _, forbidden := range []string{"secret-error-key", errorProvider.URL, "provider failed"} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("provider-error summary leaked %q: %s", forbidden, body)
+		}
+	}
+	errCalls, _ := errorStats()
+	if errCalls != 1 {
+		t.Errorf("provider-error calls = %d, want 1", errCalls)
+	}
+	audit = latestSummaryAudit(t, pool)
+	if audit.Source != "rules" || audit.ErrorCode != "live_provider_error" {
+		t.Errorf("provider-error audit = %+v, want rules/live_provider_error", audit)
+	}
+	if after := summaryReadOnlySnapshot(t, pool); after != before {
+		t.Errorf("provider-error explain changed read-only state:\nbefore=%s\nafter=%s", before, after)
+	}
 }
 
 func repairInt64Ptr(v int64) *int64 {
