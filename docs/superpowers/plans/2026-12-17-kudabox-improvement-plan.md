@@ -23,6 +23,13 @@
 - Демо-данные только синтетические; live-ИИ только для синтетики/обезличенных запросов. Не трогать чужие незакоммиченные файлы; каждый PR — короткая ветка от свежего `main`.
 - Проверки для каждого кодового PR: `gofmt -l`, `go build ./...`, `go vet ./...`, `go test ./...`, `govulncheck ./...`, `bash -n scripts/smoke.sh` и smoke на mock-стеке (где применимо). Коммиты: `docs:`/`feat:`/`fix:`/`test:` + короткая суть.
 
+## Исполнитель и порядок ревью
+
+- **Исполнитель всех задач 1–20 — Илья.** Он единственный разработчик этой доработки.
+- **Анна в этой доработке не участвует** и не назначается ни на одну задачу или проверку.
+- **Владелец проекта проводит только ревью PR.** Обсуждение и приёмка изменений идут в PR; автор не аппрувит свой PR.
+- Каждый PR — одна задача или короткий срез с зелёными обязательными проверками; ветка от свежего `main`, без чужих незакоммиченных файлов.
+
 ## Review Focus (каждый получает тест в своей задаче)
 
 1. Фасетные счётчики при активном `availability`: выбранная корзина фильтрует строки, но остальные корзины остаются осмысленными; без `availability` сумма счётчиков равна числу строк.
@@ -37,6 +44,8 @@
 ## Phase 1 — M1: безопасный визуальный фундамент и контрактные исправления
 
 ### Task 1: CSS-токены из дизайн-примера, темы и недостающие классы
+
+**Assignee:** Илья
 
 **Files:**
 - Modify: `internal/web/static/styles.css`
@@ -54,6 +63,8 @@
 
 ### Task 2: Фасетные счётчики и честные пустые состояния парка
 
+**Assignee:** Илья
+
 **Files:**
 - Modify: `internal/web/handlers_containers.go`, `internal/web/templates/containers.html`
 - Test: `internal/web/handlers_containers_test.go`
@@ -69,6 +80,8 @@
 - [ ] **Step 5: Commit** `git add internal/web/handlers_containers.go internal/web/templates/containers.html internal/web/handlers_containers_test.go && git commit -m "fix: keep availability facets meaningful and distinguish empty fleet"`.
 
 ### Task 3: Импорт — итоги предпросмотра, безопасный выбор строк, скролл и возврат
+
+**Assignee:** Илья
 
 **Files:**
 - Modify: `internal/web/handlers_import.go`, `internal/web/handlers_import_events.go`, `internal/web/templates/import_registry.html`, `internal/web/templates/import_events.html`
@@ -86,6 +99,8 @@
 
 ### Task 4: CSP-чистота, отключение htmx-индикаторных стилей и глобальный тест
 
+**Assignee:** Илья
+
 **Files:**
 - Modify: `internal/web/templates/accruals.html`, `internal/web/templates/layout.html`, `internal/web/templates/import_registry.html`, `internal/web/templates/import_events.html`, `internal/web/static/styles.css`
 - Test: `internal/web/handlers_t9_full_test.go`
@@ -101,6 +116,8 @@
 - [ ] **Step 5: Commit** `git add internal/web/templates/accruals.html internal/web/templates/layout.html internal/web/templates/import_registry.html internal/web/templates/import_events.html internal/web/static/styles.css internal/web/handlers_t9_full_test.go && git commit -m "fix: remove inline styles and disable htmx indicator styles"`.
 
 ### Task 5: Осмотр — крупные карточки вердикта, CSP-безопасное превью, камера, статусы и noscript
+
+**Assignee:** Илья
 
 **Files:**
 - Modify: `internal/web/static/survey.js`, `internal/web/templates/survey_form.html`, `internal/web/handlers_survey.go`, `internal/web/static/styles.css`
@@ -121,6 +138,8 @@
 ## Phase 2 — M2: аутентифицированная оболочка и навигация
 
 ### Task 6: Единый app-shell по дизайн-примеру, навигация по ролям, поиск, тема и PWA-каркас
+
+**Assignee:** Илья
 
 **Files:**
 - Create: `internal/web/static/theme.js`, `internal/web/static/manifest.webmanifest`, `internal/web/static/icon-192.png`, `internal/web/static/icon-512.png`
@@ -145,6 +164,8 @@
 
 ### Task 7: Импорт в общем shell без формы на 403 и условный survey.js
 
+**Assignee:** Илья
+
 **Files:**
 - Modify: `internal/web/handlers_import.go`, `internal/web/handlers_import_events.go`, `internal/web/templates/import_registry.html`, `internal/web/templates/import_events.html`, `internal/web/templates/layout.html`
 - Test: `internal/web/handlers_import_test.go`, `internal/web/handlers_import_events_test.go`, `internal/web/handlers_t9_full_test.go`
@@ -160,6 +181,8 @@
 - [ ] **Step 5: Commit** `git add ... && git commit -m "feat: render import pages inside app shell"`.
 
 ### Task 8: Короткая обратная связь после действий через allowlist-cookie
+
+**Assignee:** Илья
 
 **Files:**
 - Create: `internal/web/flash.go`
@@ -182,6 +205,8 @@
 
 ### Task 9: Парк — ведомость по дизайн-примеру, таблички номеров, штампы и мобильные строки
 
+**Assignee:** Илья
+
 **Files:**
 - Modify: `internal/web/templates/containers.html`, `internal/web/static/styles.css`, `internal/web/handlers_containers.go`
 - Test: `internal/web/ui_contract_test.go` (или `handlers_containers_test.go`)
@@ -197,6 +222,8 @@
 - [ ] **Step 5: Commit** `git add internal/web/templates/containers.html internal/web/static/styles.css internal/web/handlers_containers.go internal/web/ui_contract_test.go && git commit -m "feat: turn fleet list into design-system ledger with status stamps"`.
 
 ### Task 10: Карточка контейнера — номер-табличка, provenance-ссылки, главное действие и раскрытие форм
+
+**Assignee:** Илья
 
 **Files:**
 - Modify: `internal/web/templates/container_card.html`, `internal/web/handlers_containers.go`, `internal/web/static/styles.css`
@@ -214,6 +241,8 @@
 
 ### Task 11: Импорт событий — структурированная форма разбора конфликта
 
+**Assignee:** Илья
+
 **Files:**
 - Modify: `internal/web/handlers_import_events.go`, `internal/web/templates/import_events.html`
 - Test: `internal/web/handlers_import_events_test.go`
@@ -230,6 +259,8 @@
 
 ### Task 12: Начисления и 1С — расчётная карточка и журнал обмена с payloads
 
+**Assignee:** Илья
+
 **Files:**
 - Modify: `internal/exchange/store.go`, `internal/web/handlers_leases.go`, `internal/web/templates/accruals.html`, `internal/web/static/styles.css`
 - Test: `internal/web/handlers_leases_test.go`, `internal/web/handlers_exchange_test.go` (или новые тесты в них)
@@ -245,6 +276,8 @@
 - [ ] **Step 5: Commit** `git add ... && git commit -m "feat: add accrual breakdown and exchange history view"`.
 
 ### Task 13: Сводка — стили по дизайну и детерминированный блок «Что важно сейчас»
+
+**Assignee:** Илья
 
 **Files:**
 - Modify: `internal/web/handlers_summary.go`, `internal/web/templates/summary.html`, `internal/web/static/styles.css`
@@ -265,6 +298,8 @@
 ## Phase 4 — M4: денежный контракт
 
 ### Task 14: Рубли в формах, совместимость с `*_minor` и единый формат вывода
+
+**Assignee:** Илья
 
 **Files:**
 - Create: `internal/web/money.go`
@@ -287,6 +322,8 @@
 
 ### Task 15: ADR-0005, конфиг AI и миграция аудита
 
+**Assignee:** Илья
+
 **Files:**
 - Create: `docs/decisions/ADR-0005-ai-assistant-boundaries.md`, `internal/db/migrations/0005_ai_audit.sql`, `internal/ai/store.go`
 - Modify: `internal/config/config.go`, `cmd/kudabox/main.go`, `config.yaml`, `.env.example`
@@ -303,6 +340,8 @@
 - [ ] **Step 5: Commit** `git add ... && git commit -m "feat: add AI mode config, unified audit log and ADR-0005"`.
 
 ### Task 16: Live-адаптер и ИИ-объяснение «Что важно сейчас» с проверкой фактов и fallback
+
+**Assignee:** Илья
 
 **Files:**
 - Create: `internal/ai/live.go`, `internal/ai/service.go`, `internal/ai/brief.go`
@@ -327,6 +366,8 @@
 
 ### Task 17: Браузерная/визуальная приёмка на заполненной синтетике
 
+**Assignee:** Илья
+
 **Files:**
 - Create: `docs/development/ui-acceptance.md`
 - Test: ручная/инструментальная проверка (Playwright MCP/браузер) без добавления Playwright в CI; при обнаружении дефектов — исправление в соответствующей задаче с регрессионным тестом.
@@ -342,6 +383,8 @@
 - [ ] **Step 5: Commit** `git add docs/development/ui-acceptance.md ... && git commit -m "test: record UI acceptance on synthetic fleet"`.
 
 ### Task 18: Документационный долг и фиксация доказательств
+
+**Assignee:** Илья
 
 **Files:**
 - Modify: `docs/workstreams/mvp.md`, `docs/development/acceptance-run.md`, `docs/index.md`, `docs/development/main-stabilization.md` (при необходимости), `docs/development/ui-acceptance.md`
@@ -364,6 +407,8 @@
 
 ### Task 19: OCR-конфиг, локальный адаптер распознавания и детерминированная проверка номера (опционально)
 
+**Assignee:** Илья
+
 **Files:**
 - Create: `internal/ai/ocr.go`, `internal/ai/ocr_test.go` (создать)
 - Modify: `internal/config/config.go`, `internal/config/config_test.go`, `docs/decisions/ADR-0005-ai-assistant-boundaries.md`, `cmd/kudabox/main.go`, `config.yaml`, `.env.example`, `internal/ai/store.go` (при необходимости типизация `kind=container_scan`)
@@ -384,6 +429,8 @@
 - [ ] **Step 5: Commit** `git add internal/ai/ocr.go internal/ai/ocr_test.go internal/ai/store.go internal/config/config.go internal/config/config_test.go docs/decisions/ADR-0005-ai-assistant-boundaries.md cmd/kudabox/main.go config.yaml .env.example && git commit -m "feat: add optional local OCR container-number reader"`.
 
 ### Task 20: UI и обработчик «Сканировать номер» на странице «Парк» (опционально)
+
+**Assignee:** Илья
 
 **Files:**
 - Modify: `internal/web/handlers_containers.go`, `internal/web/templates/containers.html`, `internal/web/static/styles.css`, `internal/web/server.go` (Deps OCR), `cmd/kudabox/main.go`, `docs/development/ui-acceptance.md`
