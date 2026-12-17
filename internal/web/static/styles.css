@@ -216,9 +216,16 @@ textarea:focus-visible {
 
 input[type="checkbox"],
 input[type="radio"] {
-  width: auto;
-  min-height: auto;
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  margin: 0;
+  padding: 12px;
   accent-color: var(--accent);
+  cursor: pointer;
+  vertical-align: middle;
 }
 
 button,
@@ -637,7 +644,7 @@ input[type="number"] {
 
 .sidebar a:hover {
   background: var(--sidebar-active-bg);
-  color: var(--ink-on-accent);
+  color: var(--sidebar-ink);
 }
 
 .sidebar a[aria-current="page"],
@@ -1456,8 +1463,7 @@ input[type="number"] {
   margin-top: 0;
 }
 
-.review[data-review-status="pending"],
-.review-item[data-review-status="pending"] {
+.review[data-review-status="pending"] {
   border-left-color: var(--warn-ink);
 }
 

@@ -156,6 +156,38 @@ func TestStylesDefineContractClasses(t *testing.T) {
 		}
 	}
 
+	for _, theme := range []struct {
+		Name   string
+		Tokens map[string]string
+	}{
+		{"light", rootTokens},
+		{"dark", darkTokens},
+	} {
+		ratio := contrastRatio(t, theme.Tokens["--sidebar-ink"], theme.Tokens["--sidebar-active-bg"])
+		if ratio < 4.5 {
+			t.Errorf("contrast %s sidebar-ink on sidebar-active-bg = %.2f:1, want >= 4.5:1", theme.Name, ratio)
+		}
+	}
+	sidebarHover := cssDeclarationBlock(t, css, ".sidebar a:hover")
+	if !regexp.MustCompile(`(?i)color\s*:\s*var\(--sidebar-ink\)`).MatchString(sidebarHover) {
+		t.Errorf(".sidebar a:hover must use var(--sidebar-ink) for readable contrast in both themes; got %q", strings.TrimSpace(sidebarHover))
+	}
+
+	for _, selector := range []string{`input[type="checkbox"]`, `input[type="radio"]`} {
+		block := cssDeclarationBlock(t, css, selector)
+		if regexp.MustCompile(`(?i)min-height\s*:\s*auto`).MatchString(block) {
+			t.Errorf("%s must not reset min-height to auto; 44px targets are required", selector)
+		}
+		for _, declaration := range []string{`width\s*:\s*44px`, `height\s*:\s*44px`, `min-width\s*:\s*44px`, `min-height\s*:\s*44px`} {
+			if !regexp.MustCompile(`(?i)` + declaration).MatchString(block) {
+				t.Errorf("%s missing 44px target declaration matching %s", selector, declaration)
+			}
+		}
+	}
+	if hasCSSSelector("/* .comment-only-selector {} */", ".comment-only-selector") {
+		t.Errorf("hasCSSSelector must ignore CSS comments")
+	}
+
 	requiredSelectors := []string{
 		".summary-tile-list",
 		".summary-tile",
@@ -211,7 +243,8 @@ func TestStylesDefineContractClasses(t *testing.T) {
 
 func cssDeclarationBlock(t *testing.T, css, selector string) string {
 	t.Helper()
-	location := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(selector) + `\s*\{`).FindStringIndex(css)
+	css = stripCSSComments(css)
+	location := regexp.MustCompile(`(?m)^\s*` + regexp.QuoteMeta(selector) + `\s*(?:,\s*[^{}]+)?\s*\{`).FindStringIndex(css)
 	if location == nil {
 		t.Fatalf("styles.css missing %s declaration block", selector)
 	}
@@ -291,8 +324,12 @@ func relativeLuminance(t *testing.T, hex string) float64 {
 	return 0.2126*channels[0] + 0.7152*channels[1] + 0.0722*channels[2]
 }
 
+func stripCSSComments(css string) string {
+	return regexp.MustCompile(`(?s)/\*.*?\*/`).ReplaceAllString(css, "")
+}
+
 func hasCSSSelector(css, selector string) bool {
-	return regexp.MustCompile(regexp.QuoteMeta(selector) + `(?:[^A-Za-z0-9_-]|$)`).MatchString(css)
+	return regexp.MustCompile(regexp.QuoteMeta(selector) + `(?:[^A-Za-z0-9_-]|$)`).MatchString(stripCSSComments(css))
 }
 
 func htmlHasClass(body, class string) bool {
