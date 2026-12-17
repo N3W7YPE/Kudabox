@@ -183,7 +183,9 @@ func (h *leaseHandlers) handleIssueLease(w http.ResponseWriter, r *http.Request)
 		IssuedOn:  strings.TrimSpace(r.PostFormValue("issued_on")),
 		FreeDays:  strings.TrimSpace(r.PostFormValue("free_days")),
 		RateMinor: strings.TrimSpace(r.PostFormValue("rate_minor")),
+		RateRub:   strings.TrimSpace(r.PostFormValue("rate_rub")),
 	}
+	_, rateRubPresent := r.PostForm["rate_rub"]
 	forms := cardFormSubmission{LeaseIssue: form}
 
 	operationToken, err := normalizedFormToken(strings.TrimSpace(r.PostFormValue("form_token")))
@@ -206,9 +208,9 @@ func (h *leaseHandlers) handleIssueLease(w http.ResponseWriter, r *http.Request)
 		h.renderLeaseFormError(w, r, number, role, forms, "lease-issue", http.StatusBadRequest, "Укажите неотрицательное число бесплатных дней")
 		return
 	}
-	rateMinor, err := strconv.ParseInt(form.RateMinor, 10, 64)
-	if err != nil || rateMinor < 0 {
-		h.renderLeaseFormError(w, r, number, role, forms, "lease-issue", http.StatusBadRequest, "Укажите неотрицательную ставку в копейках")
+	rateMinor, err := parseMoneyInput(form.RateRub, rateRubPresent, form.RateMinor, true)
+	if err != nil {
+		h.renderLeaseFormError(w, r, number, role, forms, "lease-issue", http.StatusBadRequest, "Укажите неотрицательную ставку в день в рублях")
 		return
 	}
 
@@ -419,10 +421,10 @@ func (h *leaseHandlers) renderAccrualsPage(w http.ResponseWriter, r *http.Reques
 			PeriodText:      formatAccrualPeriod(a.DateFrom, a.DateToExclusive, a.PeriodDays, a.DayRule),
 			PaidDays:        a.PaidDays,
 			FreeDaysApplied: a.FreeDaysApplied,
-			RateText:        formatMinorRUB(a.RateMinor),
-			BaseText:        formatMinorRUB(a.BaseMinor),
-			VatText:         formatMinorRUB(a.VatMinor),
-			TotalText:       formatMinorRUB(a.TotalMinor),
+			RateText:        formatMoneyMinor(a.RateMinor, "RUB"),
+			BaseText:        formatMoneyMinor(a.BaseMinor, "RUB"),
+			VatText:         formatMoneyMinor(a.VatMinor, "RUB"),
+			TotalText:       formatMoneyMinor(a.TotalMinor, "RUB"),
 			TotalMinor:      a.TotalMinor,
 			CanSendExchange: a.TotalMinor != 0,
 			DayRule:         string(a.DayRule),
@@ -565,14 +567,6 @@ func formatAccrualPeriod(dateFrom, dateToExclusive time.Time, periodDays int, ru
 	return fmt.Sprintf("%s — %s (до возврата)", from, dateToExclusive.Format("2006-01-02"))
 }
 
-func formatMinorRUB(minor int64) string {
-	sign := ""
-	if minor < 0 {
-		sign = "-"
-		minor = -minor
-	}
-	return fmt.Sprintf("%s%d,%02d ₽", sign, minor/100, minor%100)
-}
 func transportStatusRussian(s exchange.TransportState) string {
 	switch s {
 	case exchange.TransportPending:

@@ -485,7 +485,7 @@ echo "==> 8. Return lease as terminal & verify accrual"
 assert_status "terminal GET /containers/${CONTAINER_NUM}" "200" \
   "$(curl -sS -o "${TMP_DIR}/card_term.html" -w '%{http_code}' -b "${TMP_DIR}/cookie_terminal.txt" "${BASE_URL}/containers/${CONTAINER_NUM}")"
 
-assert_not_contains "terminal card hides rate 1200,00 ₽" "${TMP_DIR}/card_term.html" "1200,00 ₽"
+assert_not_contains "terminal card hides rate 1 200,00 ₽" "${TMP_DIR}/card_term.html" "1 200,00 ₽"
 assert_not_contains "terminal card hides lessee ООО Демо" "${TMP_DIR}/card_term.html" "ООО Демо"
 assert_not_contains "terminal card hides Финансы block" "${TMP_DIR}/card_term.html" "Финансы"
 
@@ -536,7 +536,7 @@ assert_status "accountant allowed GET /accruals" "200" \
   "$(curl -sS -o "${TMP_DIR}/accruals_init.html" -w '%{http_code}' -b "${TMP_DIR}/cookie_accountant.txt" "${BASE_URL}/accruals?container=${CONTAINER_NUM}")"
 
 assert_contains "accruals page shows mock mode badge" "${TMP_DIR}/accruals_init.html" "data-integration-mode=\"mock\""
-assert_contains "accrual shows 7320,00 ₽ (6000 + 22% VAT)" "${TMP_DIR}/accruals_init.html" "7320,00 ₽"
+assert_contains "accrual shows 7 320,00 ₽ (6 000 + 22% VAT)" "${TMP_DIR}/accruals_init.html" "7 320,00 ₽"
 
 ACCRUAL_ID="$(sed -n 's/.*action="\/accruals\/\([0-9][0-9]*\)\/exchange\/send".*/\1/p' "${TMP_DIR}/accruals_init.html" | tail -n 1)"
 if [[ -z "${ACCRUAL_ID}" ]]; then

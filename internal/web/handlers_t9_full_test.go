@@ -980,7 +980,7 @@ func TestAllMainPagesHaveStrictCSPAndNoInlineStyles(t *testing.T) {
 				ContainerNumber:  "CSQU3054383",
 				Lessee:           "ООО Альфа",
 				PeriodText:       "2026-12-03 — 2026-12-10",
-				TotalText:        "7320,00 ₽",
+				TotalText:        "7 320,00 ₽",
 				TotalMinor:       732000,
 				CanSendExchange:  true,
 				OperationVersion: 0,
@@ -1886,11 +1886,16 @@ func TestContainerCardErrorPanelsOpenAndKeepFormsInDOM(t *testing.T) {
 			`name="lessee"`,
 			`name="issued_on"`,
 			`name="free_days"`,
+			`name="rate_rub"`,
 			`name="rate_minor"`,
+			`name="rate_minor" value=""`,
 		} {
 			if !strings.Contains(content, want) {
 				t.Errorf("lease-issue error panel missing %q", want)
 			}
+		}
+		if strings.Contains(content, `value="120000"`) {
+			t.Errorf("lease-issue error panel prefilled hidden legacy value: %s", content)
 		}
 	})
 }

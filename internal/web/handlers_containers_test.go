@@ -554,7 +554,7 @@ func TestContainersListFiltersCountersResetAndCard(t *testing.T) {
 			t.Fatalf("terminal card status = %d, want 200", terminalResp.StatusCode)
 		}
 		for label, body := range map[string]string{"dispatcher": dispatcherBody, "terminal": terminalBody} {
-			for _, forbidden := range []string{"Финансы", "7 320,00", "4 800,00", "1 200,00", "732000", "480000", "120000", "ООО Тестовый"} {
+			for _, forbidden := range []string{"Финансы", "7 320,00", "4 800,00", "1 200,00", "732000", "480000", "120000", "ООО Тестовый", "rate_rub", "rate_minor", "cost_rub", "cost_minor", "company_share_rub", "company_share_minor"} {
 				if strings.Contains(body, forbidden) {
 					t.Errorf("%s card exposed finance %q", label, forbidden)
 				}

@@ -355,6 +355,7 @@ type leaseIssueFormState struct {
 	IssuedOn  string
 	FreeDays  string
 	RateMinor string
+	RateRub   string
 }
 
 type leaseReturnFormState struct {
@@ -375,8 +376,10 @@ type repairCompleteFormState struct {
 	ResultCondition   string
 	CompletedAt       string
 	CostMinor         string
+	CostRub           string
 	Payer             string
 	CompanyShareMinor string
+	CompanyShareRub   string
 }
 
 type repairConfirmShareFormState struct {
@@ -384,6 +387,7 @@ type repairConfirmShareFormState struct {
 	JobID             int64
 	Payer             string
 	CompanyShareMinor string
+	CompanyShareRub   string
 }
 
 type repairJobView struct {
@@ -1626,7 +1630,7 @@ func loadCardRepairJobs(ctx context.Context, tx pgx.Tx, containerID int64, role 
 				item.Payer = *payer
 			}
 			if companyShare != nil && FieldVisible(role, FieldCompanyShareMinor) {
-				item.ProposedShareValue = strconv.FormatInt(*companyShare, 10)
+				item.ProposedShareValue = formatRubInput(*companyShare)
 				if shareConfirmedAt != nil {
 					item.ShareConfirmed = true
 					item.ShareMinor = *companyShare

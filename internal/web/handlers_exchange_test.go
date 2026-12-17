@@ -73,7 +73,7 @@ func TestAccrualsTemplateExchangeControlsZeroAndNonZero(t *testing.T) {
 				ContainerNumber:  "CSQU3054383",
 				Lessee:           "ООО Альфа",
 				PeriodText:       "2026-12-03 — 2026-12-10 (до возврата)",
-				TotalText:        "7320,00 ₽",
+				TotalText:        "7 320,00 ₽",
 				TotalMinor:       732000,
 				CanSendExchange:  true,
 				OperationVersion: 0,
@@ -357,10 +357,10 @@ func TestAccrualsPageShowsExchangeHistoryAndPayloadsOnlyForFinancialRoles(t *tes
 		`Не отправлялось`,
 		`2026-12-03 — 2026-12-10 (до возврата)`,
 		`5 / 2`,
-		`1200,00 ₽`,
-		`6000,00 ₽`,
-		`1320,00 ₽`,
-		`7320,00 ₽`,
+		`1 200,00 ₽`,
+		`6 000,00 ₽`,
+		`1 320,00 ₽`,
+		`7 320,00 ₽`,
 		`action="` + sendPath + `"`,
 	} {
 		if !strings.Contains(initialBody, want) {
