@@ -455,6 +455,10 @@ input[type="number"] {
   box-shadow: inset 0 -1px 0 var(--border-subtle);
 }
 
+.plate:focus-visible {
+  box-shadow: var(--focus-ring);
+}
+
 .plate-sm {
   padding: 0.1rem 0.35rem;
   font-size: 0.8rem;
@@ -556,6 +560,14 @@ input[type="number"] {
   border-color: var(--info-border);
   background: var(--info-bg);
   color: var(--info-ink);
+}
+
+.status-badge.neutral,
+.status-badge.status-neutral,
+.status-badge[data-status="neutral"] {
+  border-color: var(--neutral-border);
+  background: var(--neutral-bg);
+  color: var(--neutral-ink);
 }
 
 .row-review {
@@ -1033,6 +1045,10 @@ input[type="number"] {
   min-width: 0;
 }
 
+.filters .field-search {
+  grid-column: 1 / -1;
+}
+
 .field-error,
 .form-error {
   color: var(--danger-ink);
@@ -1193,11 +1209,24 @@ input[type="number"] {
   background: var(--bg-hover);
 }
 
+.fleet-table tbody tr.row-review,
+.fleet-table tbody tr.row-review:hover {
+  background: var(--warn-bg);
+}
+
+.fleet-table tbody tr.row-review > :first-child {
+  box-shadow: inset 3px 0 0 var(--warn-ink);
+}
+
 .fleet-table th[scope="row"] a {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-weight: 700;
   white-space: nowrap;
+}
+
+.fleet-table th[scope="row"] a.plate {
+  text-decoration: none;
 }
 
 .fleet-table [data-availability="on_review"] {
@@ -1222,6 +1251,12 @@ input[type="number"] {
   margin: 0 0 0.75rem;
   color: var(--ink-muted);
   font-size: 0.875rem;
+}
+
+.review-note {
+  margin: 0.75rem 0 0;
+  color: var(--ink-secondary);
+  font-size: 0.9rem;
 }
 
 .timeline-table {
@@ -2069,6 +2104,126 @@ input[type="number"] {
   .card-action,
   .card-action .button-link {
     width: 100%;
+  }
+}
+
+@media (max-width: 719px) {
+  .fleet-table-wrap {
+    overflow-x: visible;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+
+  .fleet-table {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    border-collapse: separate;
+  }
+
+  .fleet-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .fleet-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .fleet-table tbody tr {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    padding: 0.75rem;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--r-md);
+    background: var(--bg-surface);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  }
+
+  .fleet-table tbody tr:hover {
+    background: var(--bg-surface);
+  }
+
+  .fleet-table tbody tr.row-review,
+  .fleet-table tbody tr.row-review:hover {
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+    border-left: 4px solid var(--warn-ink);
+    box-shadow: none;
+  }
+
+  .fleet-table tbody tr.row-review > :first-child {
+    box-shadow: none;
+  }
+
+  .fleet-table tbody th[scope="row"],
+  .fleet-table tbody td {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    text-align: left;
+    overflow-wrap: break-word;
+    word-break: break-word;
+  }
+
+  .fleet-table tbody th[scope="row"] {
+    margin: 0 0 0.5rem;
+    padding-bottom: 0.5rem;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .fleet-table tbody td {
+    padding: 0.35rem 0;
+  }
+
+  .fleet-table tbody td::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 0.15rem;
+    color: var(--ink-muted);
+    font-family: var(--font-sans);
+    font-size: 0.75rem;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+  }
+
+  .fleet-table th[scope="row"] a,
+  .fleet-table th[scope="row"] a.plate {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    max-width: 100%;
+    padding: 0.35rem 0.65rem;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .fleet-table .status-badge {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .review-note a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
   }
 }
 

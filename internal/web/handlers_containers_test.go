@@ -283,6 +283,45 @@ func hasContainerRow(body, number string) bool {
 	return strings.Contains(body, `data-container-number="`+number+`"`)
 }
 
+func containerRowHTML(t *testing.T, body, number string) string {
+	t.Helper()
+	pattern := regexp.MustCompile(`(?s)<tr[^>]*data-container-number="` + regexp.QuoteMeta(number) + `"[^>]*>.*?</tr>`)
+	row := pattern.FindString(body)
+	if row == "" {
+		t.Fatalf("row %s missing in body: %s", number, body)
+	}
+	return row
+}
+
+func containerRowOpenTag(t *testing.T, body, number string) string {
+	t.Helper()
+	pattern := regexp.MustCompile(`<tr[^>]*data-container-number="` + regexp.QuoteMeta(number) + `"[^>]*>`)
+	tag := pattern.FindString(body)
+	if tag == "" {
+		t.Fatalf("row tag %s missing in body: %s", number, body)
+	}
+	return tag
+}
+
+func containerCellHTML(t *testing.T, row, label string) string {
+	t.Helper()
+	pattern := regexp.MustCompile(`(?s)<td[^>]*data-label="` + regexp.QuoteMeta(label) + `"[^>]*>.*?</td>`)
+	cell := pattern.FindString(row)
+	if cell == "" {
+		t.Fatalf("cell %q missing in row: %s", label, row)
+	}
+	return cell
+}
+
+func assertCellStamp(t *testing.T, row, label, modifier, text string) {
+	t.Helper()
+	cell := containerCellHTML(t, row, label)
+	want := `<span class="status-badge status-` + modifier + `">` + text + `</span>`
+	if !strings.Contains(cell, want) {
+		t.Errorf("%s cell missing status stamp %q; cell=%s", label, want, cell)
+	}
+}
+
 func availabilityCountsByKey(t *testing.T, body string) map[string]int {
 	t.Helper()
 	counts := make(map[string]int)
@@ -535,6 +574,249 @@ func TestContainersListFiltersCountersResetAndCard(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestContainerListLedgerMarkupStatusStampsAndControls(t *testing.T) {
+	pool := startWebTestDB(t)
+	_ = seedContainerFixtures(t, pool)
+	baseURL := startContainerTestServer(t, pool)
+	dispatcher := newBrowser()
+	loginClient(t, dispatcher, baseURL, "dispatcher", testDemoPassword)
+
+	resp, body := getWithClient(t, dispatcher, baseURL+"/containers")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /containers status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+
+	for _, want := range []string{
+		`action="/containers" role="search" aria-label="Поиск и фильтры парка"`,
+		`id="q" name="q"`,
+		`id="facility" name="facility"`,
+		`id="load" name="load"`,
+		`id="trip" name="trip"`,
+		`id="tech" name="tech"`,
+		`id="availability" name="availability"`,
+		`<option value="full">`,
+		`<option value="empty">`,
+		`<option value="unknown">`,
+		`<option value="active">`,
+		`<option value="none">`,
+		`<option value="ok">`,
+		`<option value="damaged">`,
+		`<option value="awaiting_survey">`,
+		`<option value="in_repair">`,
+		`<option value="on_review">`,
+		`<option value="in_use">`,
+		`<option value="idle">`,
+		`<option value="unavailable">`,
+		`<button type="submit" class="primary">Применить</button>`,
+		`data-row-count="3"`,
+		`data-availability-count="idle" data-count="1"`,
+		`data-availability-count="on_review" data-count="1"`,
+		`data-availability-count="unavailable" data-count="1"`,
+		`data-availability-count="in_repair" data-count="0"`,
+		`data-availability-count="in_use" data-count="0"`,
+		`<div class="table-wrap fleet-table-wrap" tabindex="0" role="region" aria-label="Таблица контейнеров">`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /containers missing %q: %s", want, body)
+		}
+	}
+
+	tableWrapStart := strings.Index(body, `<div class="table-wrap fleet-table-wrap"`)
+	tableWrapEnd := strings.Index(body[tableWrapStart:], `</div>`)
+	tableStart := strings.Index(body, `<table class="fleet-table">`)
+	if tableWrapStart == -1 || tableWrapEnd == -1 || tableStart < tableWrapStart || tableStart > tableWrapStart+tableWrapEnd {
+		t.Fatalf("fleet table must live inside .table-wrap; body=%s", body)
+	}
+	if got := strings.Count(body, `<table`); got != 1 {
+		t.Errorf("containers page table count = %d, want 1", got)
+	}
+
+	for _, label := range []string{"Местонахождение", "Гружёность", "Перевозка", "Техсостояние", "Доступность"} {
+		if got := strings.Count(body, `data-label="`+label+`"`); got != 3 {
+			t.Errorf("data-label=%q count = %d, want 3", label, got)
+		}
+	}
+
+	rows := []struct {
+		number string
+		stamps [][3]string
+	}{
+		{
+			number: "CSQU3054383",
+			stamps: [][3]string{
+				{"Местонахождение", "info", "На площадке"},
+				{"Гружёность", "info", "Гружёный"},
+				{"Перевозка", "neutral", "Нет"},
+				{"Техсостояние", "ok", "Исправен"},
+				{"Доступность", "ok", "Простой"},
+			},
+		},
+		{
+			number: "CSQU3050080",
+			stamps: [][3]string{
+				{"Местонахождение", "info", "На площадке"},
+				{"Гружёность", "ok", "Порожний"},
+				{"Перевозка", "neutral", "Нет"},
+				{"Техсостояние", "danger", "Повреждён"},
+				{"Доступность", "neutral", "Недоступен"},
+			},
+		},
+		{
+			number: "TGHU1234567",
+			stamps: [][3]string{
+				{"Местонахождение", "info", "На площадке"},
+				{"Гружёность", "ok", "Порожний"},
+				{"Перевозка", "neutral", "Нет"},
+				{"Техсостояние", "ok", "Исправен"},
+				{"Доступность", "warn", "На сверке"},
+			},
+		},
+	}
+	for _, rowCase := range rows {
+		row := containerRowHTML(t, body, rowCase.number)
+		plate := `<a class="plate" href="/containers/` + rowCase.number + `">` + rowCase.number + `</a>`
+		if !strings.Contains(row, plate) {
+			t.Errorf("row %s missing plate link %q: %s", rowCase.number, plate, row)
+		}
+		for _, stamp := range rowCase.stamps {
+			assertCellStamp(t, row, stamp[0], stamp[1], stamp[2])
+		}
+	}
+
+	second := containerRowHTML(t, body, "CSQU3050080")
+	if !strings.Contains(second, `data-axis="availability"`) || !strings.Contains(second, `data-availability="unavailable"`) || !strings.Contains(second, `data-reason="damaged"`) {
+		t.Errorf("second row missing availability data attributes: %s", second)
+	}
+	if !strings.Contains(second, `· Повреждён`) {
+		t.Errorf("second row missing muted reason detail: %s", second)
+	}
+	third := containerRowHTML(t, body, "TGHU1234567")
+	if !strings.Contains(third, `data-axis="availability"`) || !strings.Contains(third, `data-availability="on_review"`) || !strings.Contains(third, `data-reason="needs_review"`) {
+		t.Errorf("third row missing availability data attributes: %s", third)
+	}
+	if !strings.Contains(third, `· На сверке`) {
+		t.Errorf("third row missing muted availability reason detail: %s", third)
+	}
+
+	for _, forbidden := range []string{`type="checkbox"`, `Пустой парк`, `Демо 404`, `style=`} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("GET /containers must not contain %q", forbidden)
+		}
+	}
+}
+
+func TestBuildListRowCopiesHasPendingReviewAndFields(t *testing.T) {
+	facilityID := int64(7)
+	lastFacilityID := int64(8)
+	state := domain.AxisState{
+		LocationMode:   "at_facility",
+		FacilityID:     &facilityID,
+		LastFacilityID: &lastFacilityID,
+		LoadStatus:     "full",
+		TripStatus:     "active",
+		TripNumber:     "TRIP-2048",
+		TechCondition:  "damaged",
+	}
+	for _, tc := range []struct {
+		name    string
+		pending bool
+		bucket  domain.Bucket
+	}{
+		{name: "pending review row", pending: true, bucket: domain.BucketOnReview},
+		{name: "axis conflict on_review without pending review", pending: false, bucket: domain.BucketOnReview},
+		{name: "non-review row", pending: false, bucket: domain.BucketIdle},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := fleetSnapshotRow{
+				ID:                 11,
+				Number:             "CSQU3054383",
+				LocationMode:       "at_facility",
+				FacilityID:         &facilityID,
+				FacilityName:       "Терминал Северный",
+				LastFacilityID:     &lastFacilityID,
+				LastFacilityName:   "Терминал Южный",
+				LoadStatus:         "full",
+				TripStatus:         "active",
+				TripNumber:         "TRIP-2048",
+				TechCondition:      "damaged",
+				HasPendingReview:   tc.pending,
+				AvailabilityReason: "needs_review",
+				Version:            5,
+			}
+			row := buildListRow(snapshot, state, tc.bucket)
+			if row.HasPendingReview != tc.pending {
+				t.Errorf("HasPendingReview = %v, want %v", row.HasPendingReview, tc.pending)
+			}
+			if row.ID != snapshot.ID || row.Number != snapshot.Number ||
+				row.LocationMode != state.LocationMode || row.LocationLabel != "На площадке" ||
+				row.FacilityName != snapshot.FacilityName || row.LastFacilityName != snapshot.LastFacilityName ||
+				row.LoadStatus != state.LoadStatus || row.LoadLabel != "Гружёный" ||
+				row.TripStatus != state.TripStatus || row.TripLabel != "Активна" || row.TripNumber != state.TripNumber ||
+				row.TechCondition != state.TechCondition || row.TechLabel != "Повреждён" ||
+				row.AvailabilityBucket != string(tc.bucket) || row.AvailabilityLabel != ruAvailabilityBucket(tc.bucket) ||
+				row.AvailabilityReason != snapshot.AvailabilityReason || row.AvailabilityReasonLabel != "На сверке" {
+				t.Errorf("buildListRow fields changed unexpectedly: %+v", row)
+			}
+		})
+	}
+}
+
+func TestContainerListReviewHighlightAndNoteOnlyForPendingReview(t *testing.T) {
+	pool := startWebTestDB(t)
+	env := seedContainerFixtures(t, pool)
+	ctx := context.Background()
+	conflictID := createFixtureContainer(t, pool, "TGHU7654321", "22G1")
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO container_state (
+			container_id, location_mode, load_status, trip_status, trip_number,
+			tech_condition, availability_reason, version
+		) VALUES ($1, 'unknown', 'unknown', 'none', 'CONFLICT-TRIP', 'unknown', '', 0)`,
+		conflictID); err != nil {
+		t.Fatalf("insert axis-conflict state without pending review: %v", err)
+	}
+	if env.thirdContainerID == 0 {
+		t.Fatal("fixture third container id missing")
+	}
+	baseURL := startContainerTestServer(t, pool)
+	dispatcher := newBrowser()
+	loginClient(t, dispatcher, baseURL, "dispatcher", testDemoPassword)
+
+	resp, body := getWithClient(t, dispatcher, baseURL+"/containers")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /containers status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+
+	pendingTag := containerRowOpenTag(t, body, "TGHU1234567")
+	if !strings.Contains(pendingTag, `class="row-review"`) {
+		t.Errorf("pending review row missing row-review class; tag=%s", pendingTag)
+	}
+	pendingRow := containerRowHTML(t, body, "TGHU1234567")
+	if !strings.Contains(pendingRow, `data-availability="on_review"`) {
+		t.Errorf("pending review row missing data-availability on_review: %s", pendingRow)
+	}
+
+	conflictTag := containerRowOpenTag(t, body, "TGHU7654321")
+	if strings.Contains(conflictTag, `class="row-review"`) {
+		t.Errorf("axis-conflict on_review row without pending review must not get row-review; tag=%s", conflictTag)
+	}
+	conflictRow := containerRowHTML(t, body, "TGHU7654321")
+	if !strings.Contains(conflictRow, `data-availability="on_review"`) {
+		t.Errorf("axis-conflict row should still be on_review bucket: %s", conflictRow)
+	}
+	assertCellStamp(t, conflictRow, "Доступность", "warn", "На сверке")
+
+	for _, want := range []string{
+		"Жёлтая подсветка",
+		"контейнеры с событиями на сверке",
+		`href="/containers?availability=on_review"`,
+		"Показать все на сверке",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /containers missing review explanation %q: %s", want, body)
+		}
+	}
 }
 
 func TestContainerListFacetCountsIgnoreSelectedAvailability(t *testing.T) {

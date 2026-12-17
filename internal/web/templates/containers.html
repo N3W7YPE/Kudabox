@@ -88,7 +88,7 @@
 </section>
 
 {{if .Rows}}
-<div class="table-wrap" tabindex="0" role="region" aria-label="Таблица контейнеров">
+<div class="table-wrap fleet-table-wrap" tabindex="0" role="region" aria-label="Таблица контейнеров">
   <table class="fleet-table">
     <caption class="visually-hidden">Контейнеры парка с текущими осями состояния и доступностью</caption>
     <thead>
@@ -103,24 +103,25 @@
     </thead>
     <tbody>
       {{range .Rows}}
-      <tr data-container-number="{{.Number}}">
-        <th scope="row"><a href="/containers/{{.Number}}">{{.Number}}</a></th>
-        <td data-axis="location" data-value="{{.LocationMode}}">
-          {{.LocationLabel}}{{if .FacilityName}}: {{.FacilityName}}{{end}}{{if and .LastFacilityName (ne .LastFacilityName .FacilityName)}} <span class="muted">· последняя: {{.LastFacilityName}}</span>{{end}}
+      <tr data-container-number="{{.Number}}"{{if .HasPendingReview}} class="row-review"{{end}}>
+        <th scope="row"><a class="plate" href="/containers/{{.Number}}">{{.Number}}</a></th>
+        <td data-label="Местонахождение" data-axis="location" data-value="{{.LocationMode}}">
+          <span class="status-badge {{.LocationBadgeClass}}">{{.LocationLabel}}</span>{{if .FacilityName}}: {{.FacilityName}}{{end}}{{if and .LastFacilityName (ne .LastFacilityName .FacilityName)}} <span class="muted">· последняя: {{.LastFacilityName}}</span>{{end}}
         </td>
-        <td data-axis="load" data-value="{{.LoadStatus}}">{{.LoadLabel}}</td>
-        <td data-axis="trip" data-value="{{.TripStatus}}">
-          {{.TripLabel}}{{if .TripNumber}} <span class="muted">· {{.TripNumber}}</span>{{end}}
+        <td data-label="Гружёность" data-axis="load" data-value="{{.LoadStatus}}"><span class="status-badge {{.LoadBadgeClass}}">{{.LoadLabel}}</span></td>
+        <td data-label="Перевозка" data-axis="trip" data-value="{{.TripStatus}}">
+          <span class="status-badge {{.TripBadgeClass}}">{{.TripLabel}}</span>{{if .TripNumber}} <span class="muted">· {{.TripNumber}}</span>{{end}}
         </td>
-        <td data-axis="tech" data-value="{{.TechCondition}}">{{.TechLabel}}</td>
-        <td data-axis="availability" data-availability="{{.AvailabilityBucket}}" data-reason="{{.AvailabilityReason}}">
-          {{.AvailabilityLabel}}{{if .AvailabilityReason}} <span class="muted">· {{.AvailabilityReasonLabel}}</span>{{end}}
+        <td data-label="Техсостояние" data-axis="tech" data-value="{{.TechCondition}}"><span class="status-badge {{.TechBadgeClass}}">{{.TechLabel}}</span></td>
+        <td data-label="Доступность" data-axis="availability" data-availability="{{.AvailabilityBucket}}" data-reason="{{.AvailabilityReason}}">
+          <span class="status-badge {{.AvailabilityBadgeClass}}">{{.AvailabilityLabel}}</span>{{if .AvailabilityReason}} <span class="muted">· {{.AvailabilityReasonLabel}}</span>{{end}}
         </td>
       </tr>
       {{end}}
     </tbody>
   </table>
 </div>
+<p class="review-note">Жёлтая подсветка — контейнеры с событиями на сверке. <a href="/containers?availability=on_review">Показать все на сверке</a></p>
 {{else if .EmptyFleet}}
 <section class="empty-state" role="status">
   <h2>В реестре пока нет контейнеров</h2>

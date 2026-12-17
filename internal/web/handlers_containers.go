@@ -175,6 +175,7 @@ type containerListRow struct {
 	AvailabilityLabel       string
 	AvailabilityReason      string
 	AvailabilityReasonLabel string
+	HasPendingReview        bool
 }
 
 type containerListPage struct {
@@ -792,6 +793,66 @@ func buildListRow(r fleetSnapshotRow, state domain.AxisState, bucket domain.Buck
 		AvailabilityLabel:       ruAvailabilityBucket(bucket),
 		AvailabilityReason:      r.AvailabilityReason,
 		AvailabilityReasonLabel: ruAvailabilityReason(r.AvailabilityReason),
+		HasPendingReview:        r.HasPendingReview,
+	}
+}
+
+func (r containerListRow) LocationBadgeClass() string {
+	switch r.LocationMode {
+	case "at_facility":
+		return "status-info"
+	case "in_transit":
+		return "status-warn"
+	default:
+		return "status-neutral"
+	}
+}
+
+func (r containerListRow) LoadBadgeClass() string {
+	switch r.LoadStatus {
+	case "full":
+		return "status-info"
+	case "empty":
+		return "status-ok"
+	default:
+		return "status-neutral"
+	}
+}
+
+func (r containerListRow) TripBadgeClass() string {
+	switch r.TripStatus {
+	case "active":
+		return "status-info"
+	default:
+		return "status-neutral"
+	}
+}
+
+func (r containerListRow) TechBadgeClass() string {
+	switch r.TechCondition {
+	case "ok":
+		return "status-ok"
+	case "damaged", "in_repair":
+		return "status-danger"
+	case "awaiting_survey":
+		return "status-warn"
+	default:
+		return "status-neutral"
+	}
+}
+
+func (r containerListRow) AvailabilityBadgeClass() string {
+	switch r.AvailabilityBucket {
+	case "idle":
+		return "status-ok"
+	case "in_use":
+		return "status-info"
+	case "on_review":
+		return "status-warn"
+	case "in_repair":
+		return "status-danger"
+	default:
+		return "status-neutral"
 	}
 }
 
