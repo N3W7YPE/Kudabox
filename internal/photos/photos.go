@@ -94,6 +94,81 @@ func (s *Store) SetReferenceChecker(fn func(storedPath string) (bool, error)) {
 	s.mu.Unlock()
 }
 
+// ValidateAndReencodeImage проверяет изображение JPEG/PNG в памяти по тем же
+// лимитам, что и загрузка фотографии, и возвращает перекодированные байты без
+// EXIF/GPS и прочих метаданных. Файлы и каталоги на диске не создаются.
+func ValidateAndReencodeImage(data []byte, maxBytes int64) ([]byte, error) {
+	normalized, _, _, err := validateAndReencodeImage(data, maxBytes)
+	return normalized, err
+}
+
+func validateAndReencodeImage(data []byte, maxBytes int64) ([]byte, string, string, error) {
+	if maxBytes <= 0 {
+		maxBytes = MaxBytes
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, "", "", ErrImageTooLarge
+	}
+	if len(data) == 0 {
+		return nil, "", "", ErrInvalidImage
+	}
+	if isHEIC(data) {
+		return nil, "", "", ErrUnsupportedImage
+	}
+
+	format, _, ext, ok := detectSupportedFormat(data)
+	if !ok {
+		return nil, "", "", ErrInvalidImage
+	}
+
+	var (
+		cfg image.Config
+		err error
+	)
+	switch format {
+	case "jpeg":
+		cfg, err = jpeg.DecodeConfig(bytes.NewReader(data))
+	case "png":
+		cfg, err = png.DecodeConfig(bytes.NewReader(data))
+	}
+	if err != nil {
+		return nil, "", "", fmt.Errorf("%w: %v", ErrInvalidImage, err)
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, "", "", ErrInvalidImage
+	}
+	if int64(cfg.Width) > MaxDimension || int64(cfg.Height) > MaxDimension ||
+		int64(cfg.Width)*int64(cfg.Height) > MaxPixels {
+		return nil, "", "", ErrTooManyPixels
+	}
+
+	var img image.Image
+	switch format {
+	case "jpeg":
+		img, err = jpeg.Decode(bytes.NewReader(data))
+	case "png":
+		img, err = png.Decode(bytes.NewReader(data))
+	}
+	if err != nil {
+		return nil, "", "", fmt.Errorf("%w: %v", ErrInvalidImage, err)
+	}
+
+	var normalized bytes.Buffer
+	switch format {
+	case "jpeg":
+		err = jpeg.Encode(&normalized, img, &jpeg.Options{Quality: 85})
+	case "png":
+		err = png.Encode(&normalized, img)
+	}
+	if err != nil {
+		return nil, "", "", fmt.Errorf("encode normalized photo: %w", err)
+	}
+	if int64(normalized.Len()) > maxBytes {
+		return nil, "", "", ErrImageTooLarge
+	}
+	return normalized.Bytes(), format, ext, nil
+}
+
 // SaveTemp читает загрузку с ограничением байт, проверяет формат и размеры до
 // полного декодирования, перекодирует JPEG/PNG стандартной библиотекой (с
 // удалением метаданных) и сохраняет временный файл на том же томе, что PHOTO_DIR.
@@ -114,59 +189,9 @@ func (s *Store) SaveTemp(r io.Reader, maxBytes int64) (string, error) {
 	if int64(len(data)) > maxBytes {
 		return "", ErrImageTooLarge
 	}
-	if len(data) == 0 {
-		return "", ErrInvalidImage
-	}
-	if isHEIC(data) {
-		return "", ErrUnsupportedImage
-	}
-
-	format, _, ext, ok := detectSupportedFormat(data)
-	if !ok {
-		return "", ErrInvalidImage
-	}
-
-	var cfg image.Config
-	switch format {
-	case "jpeg":
-		cfg, err = jpeg.DecodeConfig(bytes.NewReader(data))
-	case "png":
-		cfg, err = png.DecodeConfig(bytes.NewReader(data))
-	}
+	normalized, _, ext, err := validateAndReencodeImage(data, maxBytes)
 	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidImage, err)
-	}
-	if cfg.Width <= 0 || cfg.Height <= 0 {
-		return "", ErrInvalidImage
-	}
-	if int64(cfg.Width) > MaxDimension || int64(cfg.Height) > MaxDimension ||
-		int64(cfg.Width)*int64(cfg.Height) > MaxPixels {
-		return "", ErrTooManyPixels
-	}
-
-	var img image.Image
-	switch format {
-	case "jpeg":
-		img, err = jpeg.Decode(bytes.NewReader(data))
-	case "png":
-		img, err = png.Decode(bytes.NewReader(data))
-	}
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidImage, err)
-	}
-
-	var normalized bytes.Buffer
-	switch format {
-	case "jpeg":
-		err = jpeg.Encode(&normalized, img, &jpeg.Options{Quality: 85})
-	case "png":
-		err = png.Encode(&normalized, img)
-	}
-	if err != nil {
-		return "", fmt.Errorf("encode normalized photo: %w", err)
-	}
-	if int64(normalized.Len()) > maxBytes {
-		return "", ErrImageTooLarge
+		return "", err
 	}
 
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
@@ -190,7 +215,7 @@ func (s *Store) SaveTemp(r io.Reader, maxBytes int64) (string, error) {
 		_ = f.Close()
 		return "", fmt.Errorf("chmod staged photo: %w", err)
 	}
-	if _, err := f.Write(normalized.Bytes()); err != nil {
+	if _, err := f.Write(normalized); err != nil {
 		_ = f.Close()
 		return "", fmt.Errorf("write staged photo: %w", err)
 	}

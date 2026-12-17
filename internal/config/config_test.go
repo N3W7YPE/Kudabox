@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,9 @@ var configEnvKeys = []string{
 	"AI_API_KEY",
 	"AI_MODEL",
 	"AI_TIMEOUT_SECONDS",
+	"OCR_MODE",
+	"OCR_TESSERACT_PATH",
+	"OCR_TIMEOUT_SECONDS",
 }
 
 const validConfigYAML = `database_url: postgres://kudabox:kudabox@localhost:5432/kudabox?sslmode=disable
@@ -395,6 +399,269 @@ func TestLoadRejectsInvalidAIMode(t *testing.T) {
 			path := writeConfig(t, validConfigYAML)
 			if _, err := Load(path); err == nil {
 				t.Fatalf("Load() error = nil, want error for AI_MODE %q", mode)
+			}
+		})
+	}
+}
+
+func withOCRLookPath(t *testing.T, fn func(string) (string, error)) {
+	t.Helper()
+	old := ocrLookPath
+	ocrLookPath = fn
+	t.Cleanup(func() {
+		ocrLookPath = old
+	})
+}
+
+func writeTestExecutable(t *testing.T, dir, name string, mode os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o600); err != nil {
+		t.Fatalf("write test executable: %v", err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatalf("chmod test executable: %v", err)
+	}
+	return path
+}
+
+func TestLoadOCRDefaultsToOffWithDefaultTimeout(t *testing.T) {
+	setMockIntegrationEnv(t)
+
+	path := writeConfig(t, validConfigYAML)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.OCR.Mode != "off" {
+		t.Errorf("OCR.Mode = %q, want off", cfg.OCR.Mode)
+	}
+	if cfg.OCR.TimeoutSeconds != 10 {
+		t.Errorf("OCR.TimeoutSeconds = %d, want 10", cfg.OCR.TimeoutSeconds)
+	}
+	if cfg.OCR.TesseractPath != "" {
+		t.Errorf("OCR.TesseractPath = %q, want empty", cfg.OCR.TesseractPath)
+	}
+}
+
+func TestLoadOCROffModeNormalizesAndNeedsNoBinaryOrLookup(t *testing.T) {
+	cases := []struct {
+		name string
+		mode string
+	}{
+		{name: "empty", mode: ""},
+		{name: "whitespace", mode: "   "},
+		{name: "explicit off with spaces", mode: " off "},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			setMockIntegrationEnv(t)
+			t.Setenv("OCR_MODE", tt.mode)
+			t.Setenv("OCR_TESSERACT_PATH", filepath.Join(t.TempDir(), "missing-tesseract"))
+			var lookupCalls int
+			withOCRLookPath(t, func(string) (string, error) {
+				lookupCalls++
+				return "", errors.New("lookup must not run in off mode")
+			})
+
+			path := writeConfig(t, validConfigYAML)
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.OCR.Mode != "off" {
+				t.Errorf("OCR.Mode = %q, want off", cfg.OCR.Mode)
+			}
+			if cfg.OCR.TimeoutSeconds != 10 {
+				t.Errorf("OCR.TimeoutSeconds = %d, want 10", cfg.OCR.TimeoutSeconds)
+			}
+			if lookupCalls != 0 {
+				t.Errorf("OCR lookup calls = %d, want 0 in off mode", lookupCalls)
+			}
+		})
+	}
+}
+
+func TestLoadOCRLocalValidatesTesseractBinaryFailClosed(t *testing.T) {
+	t.Run("missing PATH binary fails", func(t *testing.T) {
+		setMockIntegrationEnv(t)
+		t.Setenv("OCR_MODE", "local")
+		var lookedUp string
+		withOCRLookPath(t, func(name string) (string, error) {
+			lookedUp = name
+			return "", errors.New("tesseract not found")
+		})
+
+		path := writeConfig(t, validConfigYAML)
+		if _, err := Load(path); err == nil {
+			t.Fatal("Load() error = nil, want fail-closed error when tesseract is missing from PATH")
+		}
+		if lookedUp != "tesseract" {
+			t.Errorf("lookup name = %q, want tesseract", lookedUp)
+		}
+	})
+
+	t.Run("existing PATH binary succeeds", func(t *testing.T) {
+		setMockIntegrationEnv(t)
+		t.Setenv("OCR_MODE", "local")
+		t.Setenv("OCR_TIMEOUT_SECONDS", "15")
+		var lookedUp string
+		withOCRLookPath(t, func(name string) (string, error) {
+			lookedUp = name
+			return "/synthetic/bin/tesseract", nil
+		})
+
+		path := writeConfig(t, validConfigYAML)
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if lookedUp != "tesseract" {
+			t.Errorf("lookup name = %q, want tesseract", lookedUp)
+		}
+		if cfg.OCR.Mode != "local" || cfg.OCR.TesseractPath != "" || cfg.OCR.TimeoutSeconds != 15 {
+			t.Errorf("OCR = %+v, want local mode with timeout 15 and empty path", cfg.OCR)
+		}
+	})
+
+	t.Run("missing explicit path fails without PATH lookup", func(t *testing.T) {
+		setMockIntegrationEnv(t)
+		t.Setenv("OCR_MODE", "local")
+		t.Setenv("OCR_TESSERACT_PATH", filepath.Join(t.TempDir(), "missing-tesseract"))
+		var lookupCalls int
+		withOCRLookPath(t, func(string) (string, error) {
+			lookupCalls++
+			return "/synthetic/bin/tesseract", nil
+		})
+
+		path := writeConfig(t, validConfigYAML)
+		if _, err := Load(path); err == nil {
+			t.Fatal("Load() error = nil, want error for missing OCR_TESSERACT_PATH")
+		}
+		if lookupCalls != 0 {
+			t.Errorf("lookup calls = %d, want 0 when explicit path is configured", lookupCalls)
+		}
+	})
+
+	t.Run("explicit directory path fails", func(t *testing.T) {
+		setMockIntegrationEnv(t)
+		dir := t.TempDir()
+		t.Setenv("OCR_MODE", "local")
+		t.Setenv("OCR_TESSERACT_PATH", dir)
+
+		path := writeConfig(t, validConfigYAML)
+		if _, err := Load(path); err == nil {
+			t.Fatal("Load() error = nil, want error when OCR_TESSERACT_PATH is a directory")
+		}
+	})
+
+	t.Run("non-executable explicit file fails", func(t *testing.T) {
+		setMockIntegrationEnv(t)
+		nonExec := writeTestExecutable(t, t.TempDir(), "tesseract", 0o600)
+		t.Setenv("OCR_MODE", "local")
+		t.Setenv("OCR_TESSERACT_PATH", nonExec)
+
+		path := writeConfig(t, validConfigYAML)
+		if _, err := Load(path); err == nil {
+			t.Fatal("Load() error = nil, want error when OCR_TESSERACT_PATH is not executable")
+		}
+	})
+
+	t.Run("executable explicit file succeeds", func(t *testing.T) {
+		setMockIntegrationEnv(t)
+		execPath := writeTestExecutable(t, t.TempDir(), "tesseract", 0o755)
+		t.Setenv("OCR_MODE", "local")
+		t.Setenv("OCR_TESSERACT_PATH", execPath)
+		var lookupCalls int
+		withOCRLookPath(t, func(string) (string, error) {
+			lookupCalls++
+			return "", errors.New("lookup must not run when explicit path is configured")
+		})
+
+		path := writeConfig(t, validConfigYAML)
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load() error = %v", err)
+		}
+		if cfg.OCR.Mode != "local" || cfg.OCR.TesseractPath != execPath {
+			t.Errorf("OCR = %+v, want mode local and path %q", cfg.OCR, execPath)
+		}
+		if lookupCalls != 0 {
+			t.Errorf("lookup calls = %d, want 0", lookupCalls)
+		}
+	})
+}
+
+func TestLoadOCRTimeoutValidation(t *testing.T) {
+	cases := []struct {
+		name       string
+		envTimeout string
+		want       int
+		wantErr    bool
+	}{
+		{name: "zero defaults to 10", envTimeout: "0", want: 10},
+		{name: "empty defaults to 10", envTimeout: " ", want: 10},
+		{name: "minimum 1", envTimeout: "1", want: 1},
+		{name: "maximum 60", envTimeout: "60", want: 60},
+		{name: "negative rejected", envTimeout: "-1", wantErr: true},
+		{name: "above maximum rejected", envTimeout: "61", wantErr: true},
+		{name: "non numeric rejected", envTimeout: "ten", wantErr: true},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			setMockIntegrationEnv(t)
+			t.Setenv("OCR_TIMEOUT_SECONDS", tt.envTimeout)
+
+			path := writeConfig(t, validConfigYAML)
+			cfg, err := Load(path)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Load() error = nil, want error for OCR_TIMEOUT_SECONDS=%q", tt.envTimeout)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.OCR.TimeoutSeconds != tt.want {
+				t.Errorf("OCR.TimeoutSeconds = %d, want %d", cfg.OCR.TimeoutSeconds, tt.want)
+			}
+			if cfg.OCR.Mode != "off" {
+				t.Errorf("OCR.Mode = %q, want off", cfg.OCR.Mode)
+			}
+		})
+	}
+}
+
+func TestLoadOCRFromYAML(t *testing.T) {
+	setMockIntegrationEnv(t)
+	execPath := writeTestExecutable(t, t.TempDir(), "fake-tesseract", 0o755)
+
+	path := writeConfig(t, validConfigYAML+`ocr:
+  mode: local
+  tesseract_path: "`+execPath+`"
+  timeout_seconds: 30
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.OCR.Mode != "local" || cfg.OCR.TesseractPath != execPath || cfg.OCR.TimeoutSeconds != 30 {
+		t.Errorf("OCR = %+v, want mode local path %q timeout 30", cfg.OCR, execPath)
+	}
+}
+
+func TestLoadRejectsInvalidOCRMode(t *testing.T) {
+	for _, mode := range []string{"cloud", "staging", "LOCAL", "ON"} {
+		t.Run(strings.ToLower(mode), func(t *testing.T) {
+			setMockIntegrationEnv(t)
+			execPath := writeTestExecutable(t, t.TempDir(), "tesseract", 0o755)
+			t.Setenv("OCR_MODE", mode)
+			t.Setenv("OCR_TESSERACT_PATH", execPath)
+
+			path := writeConfig(t, validConfigYAML)
+			if _, err := Load(path); err == nil {
+				t.Fatalf("Load() error = nil, want error for OCR_MODE %q", mode)
 			}
 		})
 	}

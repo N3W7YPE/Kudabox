@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 
@@ -23,9 +24,18 @@ const (
 	// AIModeLive включает внешнего ИИ-провайдера для read-only объяснений.
 	AIModeLive = "live"
 
+	// OCRModeOff отключает скан номера контейнера; форма недоступна.
+	OCRModeOff = "off"
+	// OCRModeLocal включает локальный OCR через tesseract на хосте.
+	OCRModeLocal = "local"
+
 	defaultAITimeoutSeconds = 10
 	minAITimeoutSeconds     = 1
 	maxAITimeoutSeconds     = 60
+
+	defaultOCRTimeoutSeconds = 10
+	minOCRTimeoutSeconds     = 1
+	maxOCRTimeoutSeconds     = 60
 )
 
 // Legacy1C хранит параметры подключения к 1С:Фреш в режиме live.
@@ -45,15 +55,23 @@ type AIConfig struct {
 	TimeoutSeconds int    `yaml:"timeout_seconds"`
 }
 
+// OCRConfig хранит параметры опционального локального OCR-контура.
+type OCRConfig struct {
+	Mode           string `yaml:"mode"`
+	TesseractPath  string `yaml:"tesseract_path"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+}
+
 // Config хранит параметры запуска сервиса.
 type Config struct {
-	DatabaseURL     string   `yaml:"database_url"`
-	ListenAddr      string   `yaml:"listen_addr"`
-	PhotoDir        string   `yaml:"photo_dir"`
-	IntegrationMode string   `yaml:"integration_mode"`
-	Mock1CURL       string   `yaml:"mock1c_url"`
-	Legacy1C        Legacy1C `yaml:"legacy_1c"`
-	AI              AIConfig `yaml:"ai"`
+	DatabaseURL     string    `yaml:"database_url"`
+	ListenAddr      string    `yaml:"listen_addr"`
+	PhotoDir        string    `yaml:"photo_dir"`
+	IntegrationMode string    `yaml:"integration_mode"`
+	Mock1CURL       string    `yaml:"mock1c_url"`
+	Legacy1C        Legacy1C  `yaml:"legacy_1c"`
+	AI              AIConfig  `yaml:"ai"`
+	OCR             OCRConfig `yaml:"ocr"`
 }
 
 // Load читает конфигурацию из path, применяет env-override и проверяет режим интеграции.
@@ -102,6 +120,20 @@ func applyEnvOverrides(cfg *Config) error {
 			cfg.AI.TimeoutSeconds = timeout
 		}
 	}
+	override(&cfg.OCR.Mode, "OCR_MODE")
+	override(&cfg.OCR.TesseractPath, "OCR_TESSERACT_PATH")
+	if value, ok := os.LookupEnv("OCR_TIMEOUT_SECONDS"); ok {
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			cfg.OCR.TimeoutSeconds = 0
+		} else {
+			timeout, err := strconv.Atoi(trimmed)
+			if err != nil {
+				return fmt.Errorf("OCR_TIMEOUT_SECONDS must be an integer: %w", err)
+			}
+			cfg.OCR.TimeoutSeconds = timeout
+		}
+	}
 	return nil
 }
 
@@ -136,7 +168,10 @@ func validate(cfg *Config) error {
 	default:
 		return fmt.Errorf("INTEGRATION_MODE must be %q or %q, got %q", ModeLive, ModeMock, cfg.IntegrationMode)
 	}
-	return validateAI(cfg)
+	if err := validateAI(cfg); err != nil {
+		return err
+	}
+	return validateOCR(cfg)
 }
 
 func validateAI(cfg *Config) error {
@@ -171,6 +206,54 @@ func validateAI(cfg *Config) error {
 	default:
 		return fmt.Errorf("AI_MODE must be %q or %q, got %q", AIModeOff, AIModeLive, cfg.AI.Mode)
 	}
+}
+
+func validateOCR(cfg *Config) error {
+	cfg.OCR.Mode = strings.TrimSpace(cfg.OCR.Mode)
+	if cfg.OCR.Mode == "" {
+		cfg.OCR.Mode = OCRModeOff
+	}
+	cfg.OCR.TesseractPath = strings.TrimSpace(cfg.OCR.TesseractPath)
+	if cfg.OCR.TimeoutSeconds == 0 {
+		cfg.OCR.TimeoutSeconds = defaultOCRTimeoutSeconds
+	}
+	if cfg.OCR.TimeoutSeconds < minOCRTimeoutSeconds || cfg.OCR.TimeoutSeconds > maxOCRTimeoutSeconds {
+		return fmt.Errorf("OCR_TIMEOUT_SECONDS must be between %d and %d seconds, got %d",
+			minOCRTimeoutSeconds, maxOCRTimeoutSeconds, cfg.OCR.TimeoutSeconds)
+	}
+	switch cfg.OCR.Mode {
+	case OCRModeOff:
+		return nil
+	case OCRModeLocal:
+		return validateOCRBinary(cfg.OCR.TesseractPath, ocrLookPath)
+	default:
+		return fmt.Errorf("OCR_MODE must be %q or %q, got %q", OCRModeOff, OCRModeLocal, cfg.OCR.Mode)
+	}
+}
+
+var ocrLookPath = exec.LookPath
+
+func validateOCRBinary(path string, lookPath func(string) (string, error)) error {
+	if path != "" {
+		info, err := os.Stat(path)
+		if err != nil {
+			return fmt.Errorf("OCR_TESSERACT_PATH %q is not accessible: %w", path, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("OCR_TESSERACT_PATH %q must be a regular file", path)
+		}
+		if info.Mode().Perm()&0o111 == 0 {
+			return fmt.Errorf("OCR_TESSERACT_PATH %q is not executable", path)
+		}
+		return nil
+	}
+	if lookPath == nil {
+		return errors.New("OCR_MODE=local requires tesseract in PATH or an executable OCR_TESSERACT_PATH")
+	}
+	if _, err := lookPath("tesseract"); err != nil {
+		return errors.New("OCR_MODE=local requires tesseract in PATH or an executable OCR_TESSERACT_PATH")
+	}
+	return nil
 }
 
 func validateURL(raw string, requireHTTPS bool) error {
