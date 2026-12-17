@@ -459,9 +459,10 @@
         <input id="lease_issue_free_days" name="free_days" type="number" min="0" step="1" value="{{.LeaseIssueForm.FreeDays}}" required>
       </div>
       <div class="field">
-        <label for="lease_issue_rate_minor">Ставка в день (коп.)</label>
-        <input id="lease_issue_rate_minor" name="rate_minor" type="number" min="0" step="1" value="{{.LeaseIssueForm.RateMinor}}" placeholder="120000" required>
-        <p class="hint">Указывается в копейках (например, 120000 = 1 200,00 ₽).</p>
+        <label for="lease_issue_rate_rub">Ставка в день, ₽</label>
+        <input id="lease_issue_rate_rub" name="rate_rub" type="text" inputmode="decimal" value="{{.LeaseIssueForm.RateRub}}" placeholder="1 200,00" required autocomplete="off">
+        <input type="hidden" name="rate_minor" value="">
+        <p class="hint">В рублях: например, 1 200,50 или 1200.5.</p>
       </div>
       <button type="submit" class="primary">Выдать в аренду</button>
     </form>
@@ -574,18 +575,20 @@
         <p class="hint">Если пусто — будет записано текущее время; завершение должно быть позже передачи в ремонт.</p>
       </div>
       <div class="field">
-        <label for="repair_cost_minor">Стоимость ремонта (коп.)</label>
-        <input id="repair_cost_minor" name="cost_minor" type="number" min="0" step="1" value="{{.RepairCompleteForm.CostMinor}}" required>
-        <p class="hint">Указывается в копейках (например, 600000 = 6 000,00 ₽).</p>
+        <label for="repair_cost_rub">Стоимость ремонта, ₽</label>
+        <input id="repair_cost_rub" name="cost_rub" type="text" inputmode="decimal" value="{{.RepairCompleteForm.CostRub}}" placeholder="6 000,00" required autocomplete="off">
+        <input type="hidden" name="cost_minor" value="">
+        <p class="hint">В рублях: например, 6 000,00 или 6000.5.</p>
       </div>
       <div class="field">
         <label for="repair_payer">Плательщик</label>
         <input id="repair_payer" name="payer" type="text" value="{{.RepairCompleteForm.Payer}}" required autocomplete="off">
       </div>
       <div class="field">
-        <label for="repair_company_share_minor">Предлагаемая доля компании (коп., необязательно)</label>
-        <input id="repair_company_share_minor" name="company_share_minor" type="number" min="0" step="1" value="{{.RepairCompleteForm.CompanyShareMinor}}">
-        <p class="hint">Если оставить пустым, доля компании ожидает подтверждения бухгалтером.</p>
+        <label for="repair_company_share_rub">Предлагаемая доля компании, ₽ (необязательно)</label>
+        <input id="repair_company_share_rub" name="company_share_rub" type="text" inputmode="decimal" value="{{.RepairCompleteForm.CompanyShareRub}}" placeholder="4 800,00" autocomplete="off">
+        <input type="hidden" name="company_share_minor" value="">
+        <p class="hint">В рублях. Оставьте пустым, чтобы доля компании ожидала подтверждения бухгалтером; 0 допустим.</p>
       </div>
       <button type="submit" class="primary">Завершить ремонт</button>
     </form>
@@ -630,8 +633,10 @@
             <input id="repair_confirm_payer_{{.ID}}" name="payer" type="text" value="{{if eq $.RepairConfirmForm.JobID .ID}}{{$.RepairConfirmForm.Payer}}{{else}}{{.Payer}}{{end}}" required autocomplete="off">
           </div>
           <div class="field">
-            <label for="repair_confirm_share_{{.ID}}">Доля компании (коп., 0 допускается)</label>
-            <input id="repair_confirm_share_{{.ID}}" name="company_share_minor" type="number" min="0" step="1" value="{{if eq $.RepairConfirmForm.JobID .ID}}{{$.RepairConfirmForm.CompanyShareMinor}}{{else}}{{.ProposedShareValue}}{{end}}" required>
+            <label for="repair_confirm_share_{{.ID}}">Доля компании, ₽ (0 допускается)</label>
+            <input id="repair_confirm_share_{{.ID}}" name="company_share_rub" type="text" inputmode="decimal" value="{{if eq $.RepairConfirmForm.JobID .ID}}{{$.RepairConfirmForm.CompanyShareRub}}{{else}}{{.ProposedShareValue}}{{end}}" placeholder="4 800,00" required autocomplete="off">
+            <input type="hidden" name="company_share_minor" value="">
+            <p class="hint">В рублях: например, 4 800,00. Пустое значение недопустимо; 0 подтверждает нулевую долю.</p>
           </div>
           <button type="submit" class="primary">Подтвердить долю компании</button>
         </form>

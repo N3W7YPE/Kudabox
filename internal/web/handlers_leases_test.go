@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"kudabox/internal/containers"
 	"kudabox/internal/domain"
 	"kudabox/internal/exchange"
@@ -56,12 +58,22 @@ func TestLeaseRBACBoundaries(t *testing.T) {
 	}
 }
 
-func TestFormatMinorRUB(t *testing.T) {
-	if got := formatMinorRUB(732000); got != "7320,00 ₽" {
-		t.Fatalf("formatMinorRUB(732000) = %q, want 7320,00 ₽", got)
+func TestFormatMoneyMinor(t *testing.T) {
+	cases := []struct {
+		minor int64
+		want  string
+	}{
+		{732000, "7 320,00 ₽"},
+		{108197, "1 081,97 ₽"},
+		{600000, "6 000,00 ₽"},
+		{132000, "1 320,00 ₽"},
+		{480000, "4 800,00 ₽"},
+		{0, "0,00 ₽"},
 	}
-	if got := formatMinorRUB(108197); got != "1081,97 ₽" {
-		t.Fatalf("formatMinorRUB(108197) = %q, want 1081,97 ₽", got)
+	for _, tc := range cases {
+		if got := formatMoneyMinor(tc.minor, "RUB"); got != tc.want {
+			t.Errorf("formatMoneyMinor(%d, RUB) = %q, want %q", tc.minor, got, tc.want)
+		}
 	}
 }
 
@@ -81,6 +93,29 @@ func TestContainerCardTemplateRendersLeaseFormsByRole(t *testing.T) {
 		TechAxis:     cardAxis{ValueCode: "ok", ValueLabel: "Исправен"},
 	}
 
+	t.Run("fresh lease issue form shows ruble input and empty hidden legacy", func(t *testing.T) {
+		data := baseData
+		data.CanIssueLease = true
+
+		var buf bytes.Buffer
+		if err := containerCardTemplate.ExecuteTemplate(&buf, "layout", data); err != nil {
+			t.Fatalf("render fresh lease card template: %v", err)
+		}
+		body := buf.String()
+		for _, want := range []string{
+			`name="rate_rub" type="text" inputmode="decimal"`,
+			`name="rate_minor" value=""`,
+			"Ставка в день, ₽",
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("fresh lease form missing %q", want)
+			}
+		}
+		if strings.Contains(body, `value="120000"`) {
+			t.Errorf("fresh lease form prefilled legacy minor value: %s", body)
+		}
+	})
+
 	t.Run("lease manager sees issue form with csrf and version token and accruals link", func(t *testing.T) {
 		data := baseData
 		data.CanIssueLease = true
@@ -91,6 +126,7 @@ func TestContainerCardTemplateRendersLeaseFormsByRole(t *testing.T) {
 			IssuedOn:  "2026-12-03",
 			FreeDays:  "2",
 			RateMinor: "120000",
+			RateRub:   "1 200,00",
 		}
 		data.FormErrors = map[string]string{"lease-issue": "Ошибка проверки"}
 
@@ -106,13 +142,18 @@ func TestContainerCardTemplateRendersLeaseFormsByRole(t *testing.T) {
 			`name="form_token" value="form-1"`,
 			`value="ООО Тест"`,
 			`value="2026-12-03"`,
-			`value="120000"`,
+			`name="rate_rub" type="text" inputmode="decimal"`,
+			`value="1 200,00"`,
+			`name="rate_minor" value=""`,
 			`Ошибка проверки`,
 			`/accruals?container=CSQU3054383`,
 		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("rendered issue card missing %q", want)
 			}
+		}
+		if strings.Contains(body, `value="120000"`) {
+			t.Errorf("rendered issue card exposed legacy rate_minor value: %s", body)
 		}
 		if strings.Contains(body, `/return"`) {
 			t.Errorf("lease manager card unexpectedly contains return form")
@@ -147,7 +188,7 @@ func TestContainerCardTemplateRendersLeaseFormsByRole(t *testing.T) {
 				t.Errorf("rendered return card missing %q", want)
 			}
 		}
-		for _, forbidden := range []string{`lease/issue`, `/accruals`, `rate_minor`, `Финансы`} {
+		for _, forbidden := range []string{`lease/issue`, `/accruals`, `rate_minor`, `rate_rub`, `cost_minor`, `cost_rub`, `company_share_minor`, `company_share_rub`, `Финансы`} {
 			if strings.Contains(body, forbidden) {
 				t.Errorf("terminal return card exposed %q", forbidden)
 			}
@@ -199,10 +240,10 @@ func TestAccrualsTemplateRendersFilters(t *testing.T) {
 			PeriodText:      "2026-12-03 — 2026-12-10 (до возврата)",
 			PaidDays:        5,
 			FreeDaysApplied: 2,
-			RateText:        "1200,00 ₽",
-			BaseText:        "6000,00 ₽",
-			VatText:         "1320,00 ₽",
-			TotalText:       "7320,00 ₽",
+			RateText:        "1 200,00 ₽",
+			BaseText:        "6 000,00 ₽",
+			VatText:         "1 320,00 ₽",
+			TotalText:       "7 320,00 ₽",
 			DayRule:         "return_day_free",
 			DayRuleLabel:    "День возврата не оплачивается",
 			VatMode:         "vat_on_top",
@@ -226,7 +267,7 @@ func TestAccrualsTemplateRendersFilters(t *testing.T) {
 		`2026-12-03 — 2026-12-10 (до возврата)`,
 		`День возврата не оплачивается`,
 		`НДС сверху`,
-		`7320,00 ₽`,
+		`7 320,00 ₽`,
 		`#event-11`,
 		`#event-12`,
 		`Сбросить`,
@@ -256,10 +297,10 @@ func TestAccrualsTemplateRendersCardBreakdownAndExchangePayloads(t *testing.T) {
 			PeriodText:           "2026-12-03 — 2026-12-10 (до возврата)",
 			PaidDays:             5,
 			FreeDaysApplied:      2,
-			RateText:             "1200,00 ₽",
-			BaseText:             "6000,00 ₽",
-			VatText:              "1320,00 ₽",
-			TotalText:            "7320,00 ₽",
+			RateText:             "1 200,00 ₽",
+			BaseText:             "6 000,00 ₽",
+			VatText:              "1 320,00 ₽",
+			TotalText:            "7 320,00 ₽",
 			TotalMinor:           732000,
 			CanSendExchange:      true,
 			OperationVersion:     2,
@@ -320,10 +361,10 @@ func TestAccrualsTemplateRendersCardBreakdownAndExchangePayloads(t *testing.T) {
 		`A-0007`,
 		`2026-12-03 — 2026-12-10 (до возврата)`,
 		`5 / 2`,
-		`1200,00 ₽`,
-		`6000,00 ₽`,
-		`1320,00 ₽`,
-		`7320,00 ₽`,
+		`1 200,00 ₽`,
+		`6 000,00 ₽`,
+		`1 320,00 ₽`,
+		`7 320,00 ₽`,
 		`#event-11`,
 		`#event-12`,
 		`Выставлен`,
@@ -575,7 +616,7 @@ func TestLeaseBrowserFlowRBACCSRFAndStaleVersion(t *testing.T) {
 	returnPath := match[1]
 	v2 := parseOperationVersion(t, termCard)
 	returnFormToken := hiddenInputValue(t, termCard, "form_token")
-	for _, forbidden := range []string{"Финансы", "ООО Демо Арендатор", "120000", "1 200,00"} {
+	for _, forbidden := range []string{"Финансы", "ООО Демо Арендатор", "120000", "1 200,00", "rate_rub", "rate_minor", "cost_rub", "cost_minor", "company_share_rub", "company_share_minor"} {
 		if strings.Contains(termCard, forbidden) {
 			t.Fatalf("terminal card exposed protected field %q", forbidden)
 		}
@@ -738,7 +779,7 @@ func TestLeaseBrowserFlowRBACCSRFAndStaleVersion(t *testing.T) {
 	if accResp.StatusCode != http.StatusOK {
 		t.Fatalf("lease_mgr GET /accruals status = %d, want 200", accResp.StatusCode)
 	}
-	for _, want := range []string{"CSQU3054383", "ООО Демо Арендатор", "6000,00 ₽", "1320,00 ₽", "7320,00 ₽", "#event-"} {
+	for _, want := range []string{"CSQU3054383", "ООО Демо Арендатор", "1 200,00 ₽", "6 000,00 ₽", "1 320,00 ₽", "7 320,00 ₽", "#event-"} {
 		if !strings.Contains(accBody, want) {
 			t.Errorf("accruals page missing %q: %s", want, accBody)
 		}
@@ -767,6 +808,146 @@ func TestLeaseBrowserFlowRBACCSRFAndStaleVersion(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("demoted lease_mgr issue status = %d, want 403", resp.StatusCode)
 	}
+}
+
+func TestLeaseIssueRubleAndLegacyMoneyInputs(t *testing.T) {
+	pool := startWebTestDB(t)
+	env := newWebFixtureEnv(t, pool)
+	baseURL := startContainerTestServer(t, pool)
+	ctx := context.Background()
+	fact := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	rubContainerID, _ := createInventoryFixtureContainer(t, env, "CSQU3054383", "at_facility", &env.northID, "empty", "none", "", "ok", fact)
+	legacyContainerID, _ := createInventoryFixtureContainer(t, env, "CSQU3050080", "at_facility", &env.northID, "empty", "none", "", "ok", fact)
+
+	leaseMgr := newBrowser()
+	loginClient(t, leaseMgr, baseURL, "lease_mgr", testDemoPassword)
+	csrf := sessionCSRFForUser(t, pool, "lease_mgr")
+
+	_, card := getWithClient(t, leaseMgr, baseURL+"/containers/CSQU3054383")
+	for _, want := range []string{
+		`name="rate_rub" type="text" inputmode="decimal"`,
+		`name="rate_minor" value=""`,
+		"Ставка в день, ₽",
+	} {
+		if !strings.Contains(card, want) {
+			t.Errorf("fresh lease card missing %q", want)
+		}
+	}
+	version := parseOperationVersion(t, card)
+	formToken := hiddenInputValue(t, card, "form_token")
+
+	// Invalid visible rubles preserve the raw string and win over conflicting legacy minor.
+	resp, errorBody := postFormRead(t, leaseMgr, baseURL+"/containers/CSQU3054383/lease/issue", url.Values{
+		"csrf_token":        {csrf},
+		"operation_version": {version},
+		"form_token":        {formToken},
+		"lessee":            {"ООО Черновик"},
+		"issued_on":         {"2026-12-03"},
+		"free_days":         {"2"},
+		"rate_rub":          {"1 200,505"},
+		"rate_minor":        {"999999"},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid ruble lease issue status = %d, want 400; body=%s", resp.StatusCode, errorBody)
+	}
+	for _, want := range []string{`value="1 200,505"`, `name="rate_minor" value=""`, "в рублях"} {
+		if !strings.Contains(errorBody, want) {
+			t.Errorf("invalid ruble lease error body missing %q: %s", want, errorBody)
+		}
+	}
+	if strings.Contains(errorBody, `value="999999"`) {
+		t.Errorf("lease error body leaked legacy minor value: %s", errorBody)
+	}
+	if got := countLeasesForContainer(t, pool, rubContainerID); got != 0 {
+		t.Fatalf("lease rows after invalid ruble input = %d, want 0", got)
+	}
+
+	// Valid visible rubles take priority over a conflicting legacy minor field.
+	_, card = getWithClient(t, leaseMgr, baseURL+"/containers/CSQU3054383")
+	version = parseOperationVersion(t, card)
+	formToken = hiddenInputValue(t, card, "form_token")
+	resp = postForm(t, leaseMgr, baseURL+"/containers/CSQU3054383/lease/issue", url.Values{
+		"csrf_token":        {csrf},
+		"operation_version": {version},
+		"form_token":        {formToken},
+		"lessee":            {"ООО Рубли"},
+		"issued_on":         {"2026-12-03"},
+		"free_days":         {"2"},
+		"rate_rub":          {"1200"},
+		"rate_minor":        {"999999"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/containers/CSQU3054383" {
+		t.Fatalf("valid ruble lease issue = %d Location=%q, want 303 /containers/CSQU3054383", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	var storedRate int64
+	if err := pool.QueryRow(ctx, `SELECT daily_rate_minor FROM leases WHERE container_id = $1 AND status = 'active'`, rubContainerID).Scan(&storedRate); err != nil {
+		t.Fatalf("load lease rate after ruble issue: %v", err)
+	}
+	if storedRate != 120000 {
+		t.Fatalf("stored daily_rate_minor after rate_rub=1200 = %d, want 120000", storedRate)
+	}
+	_, cardAfterRub := getWithClient(t, leaseMgr, baseURL+"/containers/CSQU3054383")
+	if !strings.Contains(cardAfterRub, "1 200,00 ₽") {
+		t.Errorf("lease card after ruble issue missing grouped rate 1 200,00 ₽")
+	}
+
+	// Invalid legacy input fails without fallback or accidental lease creation.
+	_, legacyCard := getWithClient(t, leaseMgr, baseURL+"/containers/CSQU3050080")
+	legacyVersion := parseOperationVersion(t, legacyCard)
+	legacyToken := hiddenInputValue(t, legacyCard, "form_token")
+	resp, legacyErrorBody := postFormRead(t, leaseMgr, baseURL+"/containers/CSQU3050080/lease/issue", url.Values{
+		"csrf_token":        {csrf},
+		"operation_version": {legacyVersion},
+		"form_token":        {legacyToken},
+		"lessee":            {"ООО Ошибка"},
+		"issued_on":         {"2026-12-03"},
+		"free_days":         {"2"},
+		"rate_minor":        {"120000.5"},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid legacy lease issue status = %d, want 400; body=%s", resp.StatusCode, legacyErrorBody)
+	}
+	if !strings.Contains(legacyErrorBody, `name="rate_minor" value=""`) {
+		t.Errorf("legacy error form did not keep hidden legacy empty")
+	}
+	if got := countLeasesForContainer(t, pool, legacyContainerID); got != 0 {
+		t.Fatalf("lease rows after invalid legacy input = %d, want 0", got)
+	}
+
+	// Legacy rate_minor without rate_rub remains supported.
+	_, legacyCard = getWithClient(t, leaseMgr, baseURL+"/containers/CSQU3050080")
+	legacyVersion = parseOperationVersion(t, legacyCard)
+	legacyToken = hiddenInputValue(t, legacyCard, "form_token")
+	resp = postForm(t, leaseMgr, baseURL+"/containers/CSQU3050080/lease/issue", url.Values{
+		"csrf_token":        {csrf},
+		"operation_version": {legacyVersion},
+		"form_token":        {legacyToken},
+		"lessee":            {"ООО Легаси"},
+		"issued_on":         {"2026-12-03"},
+		"free_days":         {"2"},
+		"rate_minor":        {"120000"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/containers/CSQU3050080" {
+		t.Fatalf("legacy lease issue = %d Location=%q, want 303 /containers/CSQU3050080", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	if err := pool.QueryRow(ctx, `SELECT daily_rate_minor FROM leases WHERE container_id = $1 AND status = 'active'`, legacyContainerID).Scan(&storedRate); err != nil {
+		t.Fatalf("load lease rate after legacy issue: %v", err)
+	}
+	if storedRate != 120000 {
+		t.Fatalf("stored daily_rate_minor after legacy rate_minor=120000 = %d, want 120000", storedRate)
+	}
+}
+
+func countLeasesForContainer(t *testing.T, pool *pgxpool.Pool, containerID int64) int {
+	t.Helper()
+	var count int
+	if err := pool.QueryRow(context.Background(), `SELECT count(*) FROM leases WHERE container_id = $1`, containerID).Scan(&count); err != nil {
+		t.Fatalf("count leases for container %d: %v", containerID, err)
+	}
+	return count
 }
 
 func TestSafeContainerCardReturnPath(t *testing.T) {

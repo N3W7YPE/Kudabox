@@ -555,3 +555,299 @@ func TestRepairCompletionConflictMessageAndState(t *testing.T) {
 		t.Fatalf("effective availability after completion conflict = %q, want needs_review", effectiveReason)
 	}
 }
+
+func TestRepairMoneyInputsRublesLegacyAndOptionalShare(t *testing.T) {
+	pool := startWebTestDB(t)
+	env := newWebFixtureEnv(t, pool)
+	baseURL := startContainerTestServer(t, pool)
+	ctx := context.Background()
+	contact := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+
+	createInventoryFixtureContainer(t, env, "CSQU3054383", "at_facility", &env.northID, "empty", "none", "", "damaged", contact)
+	createInventoryFixtureContainer(t, env, "CSQU3050080", "at_facility", &env.northID, "empty", "none", "", "damaged", contact)
+	createInventoryFixtureContainer(t, env, "TGHU1234567", "at_facility", &env.northID, "empty", "none", "", "damaged", contact)
+
+	terminal := newBrowser()
+	loginClient(t, terminal, baseURL, "terminal", testDemoPassword)
+	accountant := newBrowser()
+	loginClient(t, accountant, baseURL, "accountant", testDemoPassword)
+	terminalCSRF := sessionCSRFForUser(t, pool, "terminal")
+	accountantCSRF := sessionCSRFForUser(t, pool, "accountant")
+
+	dispatchJob := func(number string) int64 {
+		t.Helper()
+		_, card := getWithClient(t, terminal, baseURL+"/containers/"+number)
+		version := parseOperationVersion(t, card)
+		formToken := hiddenInputValue(t, card, "form_token")
+		resp := postForm(t, terminal, baseURL+"/containers/"+number+"/repair/dispatch", url.Values{
+			"csrf_token":             {terminalCSRF},
+			"contractor_facility_id": {strconv.FormatInt(env.contractorID, 10)},
+			"dispatched_at":          {"2026-12-11T09:00"},
+			"operation_version":      {version},
+			"form_token":             {formToken},
+		})
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusSeeOther {
+			t.Fatalf("dispatch %s status = %d, want 303", number, resp.StatusCode)
+		}
+		var jobID int64
+		if err := pool.QueryRow(ctx, `SELECT id FROM repair_jobs WHERE container_id = $1 AND completed_at IS NULL`, createContainerLookupID(t, pool, number)).Scan(&jobID); err != nil {
+			t.Fatalf("load active repair job for %s: %v", number, err)
+		}
+		return jobID
+	}
+	completeForm := func(number string, jobID int64, fields url.Values) (*http.Response, string) {
+		t.Helper()
+		_, card := getWithClient(t, terminal, baseURL+"/containers/"+number)
+		fields.Set("csrf_token", terminalCSRF)
+		fields.Set("operation_version", parseOperationVersion(t, card))
+		fields.Set("form_token", hiddenInputValue(t, card, "form_token"))
+		return postFormRead(t, terminal, baseURL+"/repair/"+strconv.FormatInt(jobID, 10)+"/complete", fields)
+	}
+
+	// A: invalid visible cost wins over valid legacy and preserves raw visible strings.
+	jobA := dispatchJob("CSQU3054383")
+	resp, errorBody := completeForm("CSQU3054383", jobA, url.Values{
+		"result_condition":    {"ok"},
+		"completed_at":        {"2026-12-11T12:00"},
+		"cost_rub":            {"abc"},
+		"cost_minor":          {"600000"},
+		"payer":               {"ООО Компания"},
+		"company_share_rub":   {"1 000,50"},
+		"company_share_minor": {"999999"},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid ruble completion status = %d, want 400; body=%s", resp.StatusCode, errorBody)
+	}
+	for _, want := range []string{
+		`value="abc"`,
+		`value="1 000,50"`,
+		`name="cost_minor" value=""`,
+		`name="company_share_minor" value=""`,
+		"в рублях",
+	} {
+		if !strings.Contains(errorBody, want) {
+			t.Errorf("invalid completion error body missing %q: %s", want, errorBody)
+		}
+	}
+	for _, forbidden := range []string{`value="600000"`, `value="999999"`} {
+		if strings.Contains(errorBody, forbidden) {
+			t.Errorf("invalid completion error body leaked legacy value %q: %s", forbidden, errorBody)
+		}
+	}
+	var completedAt *time.Time
+	if err := pool.QueryRow(ctx, `SELECT completed_at FROM repair_jobs WHERE id = $1`, jobA).Scan(&completedAt); err != nil {
+		t.Fatalf("load job after invalid completion: %v", err)
+	}
+	if completedAt != nil {
+		t.Fatalf("invalid completion set completed_at = %v, want NULL", completedAt)
+	}
+
+	// A: visible rub cost with empty visible optional share ignores legacy share -> NULL pending.
+	resp, completeBody := completeForm("CSQU3054383", jobA, url.Values{
+		"result_condition":    {"ok"},
+		"completed_at":        {"2026-12-11T12:00"},
+		"cost_rub":            {"6 000,00"},
+		"company_share_rub":   {""},
+		"company_share_minor": {"480000"},
+		"payer":               {"ООО Компания"},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("valid ruble completion status = %d, want 303; body=%s", resp.StatusCode, completeBody)
+	}
+	var (
+		costMinor     *int64
+		shareMinor    *int64
+		confirmedAt   *time.Time
+		confirmedBy   *int64
+		completedTime *time.Time
+	)
+	if err := pool.QueryRow(ctx, `
+		SELECT completed_at, cost_minor, company_share_minor, share_confirmed_by, share_confirmed_at
+		FROM repair_jobs WHERE id = $1`, jobA).Scan(&completedTime, &costMinor, &shareMinor, &confirmedBy, &confirmedAt); err != nil {
+		t.Fatalf("load completed job A: %v", err)
+	}
+	if completedTime == nil || costMinor == nil || *costMinor != 600000 {
+		t.Fatalf("completed job A = completed_at %v cost %v, want completed and 600000", completedTime, costMinor)
+	}
+	if shareMinor != nil || confirmedAt != nil || confirmedBy != nil {
+		t.Fatalf("cleared optional share became %v confirmed by %v at %v, want NULL pending", shareMinor, confirmedBy, confirmedAt)
+	}
+
+	// A: accountant sees visible ruble share input with empty hidden legacy.
+	_, accountantCard := getWithClient(t, accountant, baseURL+"/containers/CSQU3054383")
+	for _, want := range []string{
+		`action="/repair/` + strconv.FormatInt(jobA, 10) + `/confirm-share"`,
+		`name="company_share_rub" type="text" inputmode="decimal"`,
+		`name="company_share_minor" value=""`,
+		"Доля компании, ₽",
+	} {
+		if !strings.Contains(accountantCard, want) {
+			t.Errorf("accountant card missing %q", want)
+		}
+	}
+
+	// A: confirm-share required rejects empty visible even with legacy value.
+	confirmEmpty := url.Values{
+		"csrf_token":          {accountantCSRF},
+		"operation_version":   {parseOperationVersion(t, accountantCard)},
+		"form_token":          {hiddenInputValue(t, accountantCard, "form_token")},
+		"payer":               {"ООО Компания"},
+		"company_share_rub":   {""},
+		"company_share_minor": {"480000"},
+	}
+	resp, confirmErrorBody := postFormRead(t, accountant, baseURL+"/repair/"+strconv.FormatInt(jobA, 10)+"/confirm-share", confirmEmpty)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty required confirm-share status = %d, want 400; body=%s", resp.StatusCode, confirmErrorBody)
+	}
+	for _, want := range []string{`name="company_share_minor" value=""`, "в рублях"} {
+		if !strings.Contains(confirmErrorBody, want) {
+			t.Errorf("empty confirm-share error body missing %q: %s", want, confirmErrorBody)
+		}
+	}
+	if strings.Contains(confirmErrorBody, `value="480000"`) {
+		t.Errorf("empty confirm-share error body leaked legacy value: %s", confirmErrorBody)
+	}
+	if err := pool.QueryRow(ctx, `SELECT company_share_minor, share_confirmed_at FROM repair_jobs WHERE id = $1`, jobA).Scan(&shareMinor, &confirmedAt); err != nil {
+		t.Fatalf("reload job A after rejected confirm: %v", err)
+	}
+	if shareMinor != nil || confirmedAt != nil {
+		t.Fatalf("rejected confirm changed share to %v confirmed_at %v", shareMinor, confirmedAt)
+	}
+
+	// A: accountant confirms rubles (4 800 -> 480000); card shows grouped amount.
+	_, accountantCard = getWithClient(t, accountant, baseURL+"/containers/CSQU3054383")
+	resp = postForm(t, accountant, baseURL+"/repair/"+strconv.FormatInt(jobA, 10)+"/confirm-share", url.Values{
+		"csrf_token":        {accountantCSRF},
+		"operation_version": {parseOperationVersion(t, accountantCard)},
+		"form_token":        {hiddenInputValue(t, accountantCard, "form_token")},
+		"payer":             {"ООО Компания"},
+		"company_share_rub": {"4 800"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/containers/CSQU3054383" {
+		t.Fatalf("valid ruble confirm-share = %d Location=%q, want 303 /containers/CSQU3054383", resp.StatusCode, resp.Header.Get("Location"))
+	}
+	if err := pool.QueryRow(ctx, `SELECT company_share_minor, share_confirmed_by, share_confirmed_at FROM repair_jobs WHERE id = $1`, jobA).Scan(&shareMinor, &confirmedBy, &confirmedAt); err != nil {
+		t.Fatalf("reload job A after confirm: %v", err)
+	}
+	if shareMinor == nil || *shareMinor != 480000 || confirmedBy == nil || confirmedAt == nil {
+		t.Fatalf("confirmed job A share = %v by %v at %v, want 480000 confirmed", shareMinor, confirmedBy, confirmedAt)
+	}
+	_, accountantCard = getWithClient(t, accountant, baseURL+"/containers/CSQU3054383")
+	if !strings.Contains(accountantCard, "4 800,00 ₽") {
+		t.Errorf("accountant card after confirm missing grouped 4 800,00 ₽")
+	}
+
+	// B: decimal rub cost and explicit 0 proposal -> proposed share pointer 0, pending confirmation.
+	jobB := dispatchJob("CSQU3050080")
+	resp, completeBody = completeForm("CSQU3050080", jobB, url.Values{
+		"result_condition":  {"ok"},
+		"completed_at":      {"2026-12-11T12:00"},
+		"cost_rub":          {"1 000,50"},
+		"company_share_rub": {"0"},
+		"payer":             {"ООО Компания"},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("valid zero-share ruble completion status = %d, want 303; body=%s", resp.StatusCode, completeBody)
+	}
+	if err := pool.QueryRow(ctx, `SELECT cost_minor, company_share_minor, share_confirmed_at FROM repair_jobs WHERE id = $1`, jobB).Scan(&costMinor, &shareMinor, &confirmedAt); err != nil {
+		t.Fatalf("load completed job B: %v", err)
+	}
+	if costMinor == nil || *costMinor != 100050 {
+		t.Fatalf("job B cost_minor = %v, want pointer 100050", costMinor)
+	}
+	if shareMinor == nil || *shareMinor != 0 || confirmedAt != nil {
+		t.Fatalf("job B proposed share = %v confirmed_at %v, want pointer 0 pending", shareMinor, confirmedAt)
+	}
+
+	// B: fresh confirm form prefills visible rubles from proposed share 0, hidden legacy empty.
+	_, accountantCardB := getWithClient(t, accountant, baseURL+"/containers/CSQU3050080")
+	if !strings.Contains(accountantCardB, `value="0,00"`) {
+		t.Errorf("accountant card B confirm-share missing visible proposed prefill value=0,00")
+	}
+	if !strings.Contains(accountantCardB, `name="company_share_minor" value=""`) {
+		t.Errorf("accountant card B confirm-share hidden legacy not empty")
+	}
+	if !strings.Contains(accountantCardB, "1 000,50 ₽") {
+		t.Errorf("accountant card B missing grouped repair cost 1 000,50 ₽")
+	}
+	resp = postForm(t, accountant, baseURL+"/repair/"+strconv.FormatInt(jobB, 10)+"/confirm-share", url.Values{
+		"csrf_token":        {accountantCSRF},
+		"operation_version": {parseOperationVersion(t, accountantCardB)},
+		"form_token":        {hiddenInputValue(t, accountantCardB, "form_token")},
+		"payer":             {"ООО Компания"},
+		"company_share_rub": {"0"},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("valid zero confirm-share status = %d, want 303", resp.StatusCode)
+	}
+	if err := pool.QueryRow(ctx, `SELECT company_share_minor, share_confirmed_by, share_confirmed_at FROM repair_jobs WHERE id = $1`, jobB).Scan(&shareMinor, &confirmedBy, &confirmedAt); err != nil {
+		t.Fatalf("reload job B after zero confirm: %v", err)
+	}
+	if shareMinor == nil || *shareMinor != 0 || confirmedBy == nil || confirmedAt == nil {
+		t.Fatalf("job B confirmed share = %v by %v at %v, want 0 confirmed", shareMinor, confirmedBy, confirmedAt)
+	}
+
+	// C: rub share above cost rejected and raw strings preserved; legacy cost_minor/share_minor still works.
+	jobC := dispatchJob("TGHU1234567")
+	resp, aboveCostBody := completeForm("TGHU1234567", jobC, url.Values{
+		"result_condition":  {"ok"},
+		"completed_at":      {"2026-12-11T12:00"},
+		"cost_rub":          {"1000"},
+		"company_share_rub": {"1000,01"},
+		"payer":             {"ООО Компания"},
+	})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("rub share above cost status = %d, want 400; body=%s", resp.StatusCode, aboveCostBody)
+	}
+	for _, want := range []string{`value="1000"`, `value="1000,01"`, `name="cost_minor" value=""`, `name="company_share_minor" value=""`} {
+		if !strings.Contains(aboveCostBody, want) {
+			t.Errorf("above-cost error body missing %q: %s", want, aboveCostBody)
+		}
+	}
+	var jobCCompleted *time.Time
+	if err := pool.QueryRow(ctx, `SELECT completed_at FROM repair_jobs WHERE id = $1`, jobC).Scan(&jobCCompleted); err != nil {
+		t.Fatalf("reload job C after above-cost: %v", err)
+	}
+	if jobCCompleted != nil {
+		t.Fatalf("above-cost completion changed completed_at to %v, want NULL", jobCCompleted)
+	}
+
+	resp, legacyCompleteBody := completeForm("TGHU1234567", jobC, url.Values{
+		"result_condition":    {"ok"},
+		"completed_at":        {"2026-12-11T12:00"},
+		"cost_minor":          {"600000"},
+		"company_share_minor": {"480000"},
+		"payer":               {"ООО Компания"},
+	})
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("legacy completion status = %d, want 303; body=%s", resp.StatusCode, legacyCompleteBody)
+	}
+	if err := pool.QueryRow(ctx, `SELECT cost_minor, company_share_minor, share_confirmed_at FROM repair_jobs WHERE id = $1`, jobC).Scan(&costMinor, &shareMinor, &confirmedAt); err != nil {
+		t.Fatalf("load legacy completed job C: %v", err)
+	}
+	if costMinor == nil || *costMinor != 600000 || shareMinor == nil || *shareMinor != 480000 || confirmedAt != nil {
+		t.Fatalf("legacy job C = cost %v share %v confirmed_at %v, want 600000/480000 pending", costMinor, shareMinor, confirmedAt)
+	}
+	_, accountantCardC := getWithClient(t, accountant, baseURL+"/containers/TGHU1234567")
+	if !strings.Contains(accountantCardC, `value="4 800,00"`) {
+		t.Errorf("accountant card C confirm-share missing visible proposed prefill value=4 800,00")
+	}
+	if !strings.Contains(accountantCardC, `name="company_share_minor" value=""`) {
+		t.Errorf("accountant card C confirm-share hidden legacy not empty")
+	}
+	if !strings.Contains(accountantCardC, "6 000,00 ₽") {
+		t.Errorf("accountant card C missing grouped repair cost 6 000,00 ₽")
+	}
+}
+
+func createContainerLookupID(t *testing.T, pool *pgxpool.Pool, number string) int64 {
+	t.Helper()
+	var id int64
+	if err := pool.QueryRow(context.Background(), `SELECT id FROM containers WHERE container_number = $1`, number).Scan(&id); err != nil {
+		t.Fatalf("lookup container %s id: %v", number, err)
+	}
+	return id
+}

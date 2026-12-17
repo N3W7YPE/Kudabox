@@ -197,9 +197,13 @@ func (h *repairHandlers) handleCompleteRepair(w http.ResponseWriter, r *http.Req
 		ResultCondition:   strings.ToLower(strings.TrimSpace(r.PostFormValue("result_condition"))),
 		CompletedAt:       strings.TrimSpace(r.PostFormValue("completed_at")),
 		CostMinor:         strings.TrimSpace(r.PostFormValue("cost_minor")),
+		CostRub:           strings.TrimSpace(r.PostFormValue("cost_rub")),
 		Payer:             strings.TrimSpace(r.PostFormValue("payer")),
 		CompanyShareMinor: strings.TrimSpace(r.PostFormValue("company_share_minor")),
+		CompanyShareRub:   strings.TrimSpace(r.PostFormValue("company_share_rub")),
 	}
+	_, costRubPresent := r.PostForm["cost_rub"]
+	_, shareRubPresent := r.PostForm["company_share_rub"]
 	forms := cardFormSubmission{RepairComplete: form}
 	if err := AuthorizeRequest(r, ActionCompleteRepair, RecordScope{
 		ContainerID:       job.ContainerID,
@@ -217,26 +221,33 @@ func (h *repairHandlers) handleCompleteRepair(w http.ResponseWriter, r *http.Req
 		h.renderRepairFormError(w, r, number, role, forms, "repair-complete", http.StatusBadRequest, "Укажите дату и время завершения ремонта")
 		return
 	}
-	costMinor, err := strconv.ParseInt(form.CostMinor, 10, 64)
-	if err != nil || costMinor < 0 {
-		h.renderRepairFormError(w, r, number, role, forms, "repair-complete", http.StatusBadRequest, "Укажите неотрицательную стоимость ремонта в копейках")
+	costMinor, err := parseMoneyInput(form.CostRub, costRubPresent, form.CostMinor, true)
+	if err != nil {
+		h.renderRepairFormError(w, r, number, role, forms, "repair-complete", http.StatusBadRequest, "Укажите неотрицательную стоимость ремонта в рублях")
 		return
 	}
 	if form.Payer == "" {
 		h.renderRepairFormError(w, r, number, role, forms, "repair-complete", http.StatusBadRequest, "Укажите плательщика")
 		return
 	}
+	shareValue, shareErr := parseMoneyInput(form.CompanyShareRub, shareRubPresent, form.CompanyShareMinor, false)
+	if shareErr != nil {
+		h.renderRepairFormError(w, r, number, role, forms, "repair-complete", http.StatusBadRequest, "Укажите неотрицательную предлагаемую долю компании в рублях")
+		return
+	}
+	shareProvided := false
+	if shareRubPresent {
+		shareProvided = strings.TrimSpace(form.CompanyShareRub) != ""
+	} else {
+		shareProvided = strings.TrimSpace(form.CompanyShareMinor) != ""
+	}
 	var companyShare *int64
-	if form.CompanyShareMinor != "" {
-		value, parseShareErr := strconv.ParseInt(form.CompanyShareMinor, 10, 64)
-		if parseShareErr != nil || value < 0 {
-			h.renderRepairFormError(w, r, number, role, forms, "repair-complete", http.StatusBadRequest, "Укажите неотрицательную предлагаемую долю компании")
-			return
-		}
-		if value > costMinor {
+	if shareProvided {
+		if shareValue > costMinor {
 			h.renderRepairFormError(w, r, number, role, forms, "repair-complete", http.StatusBadRequest, "Доля компании не может превышать стоимость ремонта")
 			return
 		}
+		value := shareValue
 		companyShare = &value
 	}
 	operationToken, err := normalizedFormToken(strings.TrimSpace(r.PostFormValue("form_token")))
@@ -306,7 +317,9 @@ func (h *repairHandlers) handleConfirmShare(w http.ResponseWriter, r *http.Reque
 		JobID:             jobID,
 		Payer:             strings.TrimSpace(r.PostFormValue("payer")),
 		CompanyShareMinor: strings.TrimSpace(r.PostFormValue("company_share_minor")),
+		CompanyShareRub:   strings.TrimSpace(r.PostFormValue("company_share_rub")),
 	}
+	_, shareRubPresent := r.PostForm["company_share_rub"]
 	forms := cardFormSubmission{RepairConfirm: form}
 	if err := AuthorizeRequest(r, ActionConfirmRepairShare, RecordScope{
 		ContainerID:       job.ContainerID,
@@ -319,13 +332,9 @@ func (h *repairHandlers) handleConfirmShare(w http.ResponseWriter, r *http.Reque
 		h.renderRepairFormError(w, r, number, role, forms, "repair-confirm-share", http.StatusBadRequest, "Укажите плательщика")
 		return
 	}
-	if form.CompanyShareMinor == "" {
-		h.renderRepairFormError(w, r, number, role, forms, "repair-confirm-share", http.StatusBadRequest, "Укажите долю компании (0 допускается)")
-		return
-	}
-	shareMinor, err := strconv.ParseInt(form.CompanyShareMinor, 10, 64)
-	if err != nil || shareMinor < 0 {
-		h.renderRepairFormError(w, r, number, role, forms, "repair-confirm-share", http.StatusBadRequest, "Укажите неотрицательную долю компании в копейках")
+	shareMinor, err := parseMoneyInput(form.CompanyShareRub, shareRubPresent, form.CompanyShareMinor, true)
+	if err != nil {
+		h.renderRepairFormError(w, r, number, role, forms, "repair-confirm-share", http.StatusBadRequest, "Укажите неотрицательную долю компании в рублях (0 допускается)")
 		return
 	}
 	if job.CostMinor != nil && shareMinor > *job.CostMinor {

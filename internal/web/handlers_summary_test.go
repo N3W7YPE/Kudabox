@@ -692,9 +692,11 @@ func TestRepairWorkflowHTTPAndSummaryExpenseConfirmation(t *testing.T) {
 		`action="/repair/` + strconv.FormatInt(jobID, 10) + `/complete"`,
 		`name="result_condition"`,
 		`name="completed_at"`,
-		`name="cost_minor"`,
+		`name="cost_rub" type="text" inputmode="decimal"`,
+		`name="cost_minor" value=""`,
 		`name="payer"`,
-		`name="company_share_minor"`,
+		`name="company_share_rub" type="text" inputmode="decimal"`,
+		`name="company_share_minor" value=""`,
 		"Завершить ремонт",
 	} {
 		if !strings.Contains(cardBody, want) {
@@ -842,7 +844,8 @@ func TestRepairWorkflowHTTPAndSummaryExpenseConfirmation(t *testing.T) {
 	confirmPath := "/repair/" + strconv.FormatInt(jobID, 10) + "/confirm-share"
 	for _, want := range []string{
 		`action="` + confirmPath + `"`,
-		`name="company_share_minor"`,
+		`name="company_share_rub" type="text" inputmode="decimal"`,
+		`name="company_share_minor" value=""`,
 		"Подтвердить долю компании",
 		`id="repair-` + strconv.FormatInt(jobID, 10) + `"`,
 	} {
@@ -996,8 +999,10 @@ func TestRepairWorkflowHTTPAndSummaryExpenseConfirmation(t *testing.T) {
 		`data-pending-repair-count="0"`,
 		`data-repair-id="` + strconv.FormatInt(jobID, 10) + `"`,
 		`href="/containers/CSQU3054383#repair-` + strconv.FormatInt(jobID, 10) + `"`,
-		"4 800,00",
-		"0,00",
+		"6 000,00 ₽",
+		"1 000,00 ₽",
+		"4 800,00 ₽",
+		"0,00 ₽",
 	} {
 		if !strings.Contains(summaryAfterConfirm, want) {
 			t.Errorf("summary after confirm missing %q: %s", want, summaryAfterConfirm)
