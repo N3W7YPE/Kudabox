@@ -1,8 +1,12 @@
 # Kudabox — браузерная/визуальная приёмка UI на синтетическом парке (Task 17)
 
-**Дата:** 17.12.2026.  
-**Ветка:** `feat/ui-task17-acceptance` от `main` `af9be127f4065a27a20c5768407721d811cd50d411bdeb6d8ed2c308d6349718` (задачи плана 1–16 влиты).  
-**Объём:** только Task 17 плана `2026-12-17-kudabox-improvement-plan`; по ходу приёмки найдены и исправлены два UI-дефекта в объёме плана (см. §4). Новые функции вне плана не добавлялись, Playwright/Node в репозиторий и CI не добавлялись.
+**Дата:** 17.12.2026.
+
+**Ветка Task 17:** `feat/ui-task17-acceptance` от `main` `af9be127f4065a27a20c5768407721d811cd50d411bdeb6d8ed2c308d6349718` (задачи плана 1–16 влиты); PR #43 (`93a717c`, merge `7a3ecfd`).
+
+**Статус Task 19/20:** Task 19 — PR #44 (`3d0d6be`, merge `895bc74`); Task 20 — PR #45 (`0f9baf5`, merge `3335e3a`, ветка проверялась от `main` `7a3ecfd`).
+
+**Объём:** Task 17 плана `2026-12-17-kudabox-improvement-plan` (и дополнительно §2.8 — локальная проверка опционального OCR Task 20); по ходу приёмки найдены и исправлены два UI-дефекта в объёме плана (см. §4). Новые функции вне плана не добавлялись, Playwright/Node в репозиторий и CI не добавлялись. Ручные и внешние ворота остаются `NOT RUN` (§6).
 
 ## 1. Методика, инструмент и стенд
 
@@ -133,7 +137,7 @@
 
 ### 2.8. Опциональный скан номера контейнера (Task 20, `OCR_MODE=local`, локальный tesseract)
 
-- **Статус и ветка.** OCR-адаптер Task 19 влит в `main` (`7a3ecfd`); форма/обработчик Task 20 проверены на ветке `feat/ui-task20-scan` от этого `main` (локально, без push/PR). По умолчанию `OCR_MODE=off`: на `/containers` отсутствуют `form.scan-form`, `#scan_photo`, `#scan-result` и `<script src="/static/scan.js">`; `/static/scan.js` → `404`; `POST /containers/scan` с валидным заголовком `X-CSRF-Token` → `404`, а без заголовка → `403` от CSRF-middleware; обычные поиск/фильтры/таблица не изменены.
+- **Статус и ветка.** OCR-адаптер Task 19 влит в `main` (`895bc74`, PR #44; коммит `3d0d6be`); форма/обработчик Task 20 проверены на ветке `feat/ui-task20-scan` от `main` `7a3ecfd` и влиты PR #45 (`0f9baf5`, merge `3335e3a`). По умолчанию `OCR_MODE=off`: на `/containers` отсутствуют `form.scan-form`, `#scan_photo`, `#scan-result` и `<script src="/static/scan.js">`; `/static/scan.js` → `404`; `POST /containers/scan` с валидным заголовком `X-CSRF-Token` → `404`, а без заголовка → `403` от CSRF-middleware; обычные поиск/фильтры/таблица не изменены.
 - **Локальный стенд.** Зарезервированные порты `18130` (приложение), `55450` (PostgreSQL), `18131` (mock-1C); podman-контейнер `kudabox-task20-postgres` (`postgres:16-alpine`), после проверки остановлен и удалён. Приложение запущено с `OCR_MODE=local OCR_TESSERACT_PATH=/home/adlf/.local/bin/tesseract`, `AI_MODE=off`; `scripts/smoke.sh` — **PASS** (130 `OK:`, 0 `FAIL`). Локальный `tesseract 5.5.5` (языки `eng`/`osd`) установлен на хосте; **в `Dockerfile`/Compose он не запечён**, путь в репозитории не хардкодился (только переменная окружения стенда).
 - **Синтетическое изображение.** PNG `760×260` с текстом `CSQU3054383` (сгенерирован ImageMagick локально): `/tmp/opencode/kudabox-task20-run/scan.png`; `tesseract ... --psm 7 -l eng` распознаёт `CSQU3054383`.
 - **Chrome DevTools MCP, роль `dispatcher`, реальный локальный `tesseract`:**
@@ -237,3 +241,4 @@ Playwright/Node в CI не добавлялись; `go.mod`/`go.sum` не мен
 - Снимки: `/tmp/opencode/kudabox-task17-screens/` (143 PNG), курируемые — `docs/development/ui-acceptance/` (28 PNG).
 - Метрики и логи прогона: `/tmp/opencode/kudabox-task17-run/` (132 JSON метрик, `smoke.log`, `go-test.log`, `govulncheck.log`).
 - Task 20 (опциональный OCR-скан): отчёт `/tmp/opencode/kudabox-ui-task20/.superpowers/sdd/2026-12-17-kudabox-improvement-plan/task-20-report.md` (вне Git); снимки `/tmp/opencode/kudabox-task20-screens/` (9 PNG); синтетическое фото и логи стенда `/tmp/opencode/kudabox-task20-run/` (вне Git).
+- Статусы MVP и доработки/ссылки на PR — [workstreams/mvp.md](../workstreams/mvp.md) и [acceptance-run.md](acceptance-run.md); границы ИИ/OCR — [ADR-0005](../decisions/ADR-0005-ai-assistant-boundaries.md).

@@ -1,6 +1,6 @@
 # ADR-0002 — Технологический стек
 
-Статус: принято владельцем, 14.12.2026; уточнено по ревью 15.12.2026 (R-01, R-02, R-08, R-10, R-14).
+Статус: принято владельцем, 14.12.2026; уточнено по ревью 15.12.2026 (R-01, R-02, R-08, R-10, R-14); уточнено владельцем 17.12.2026 (исключение для устанавливаемой mobile-first PWA-оболочки, см. поправку ниже).
 Обоснование и альтернативы по каждому пункту: `docs/research/tech-stack-go.md` (10 разделов, источники с датами), `DONE_REVIEW.md`.
 
 ## Решение
@@ -17,7 +17,11 @@
 | 1С:Фреш — протокол | Mock: HTTP-контракт `POST /accruals`, `GET /invoices/by-accrual/{id}`, Idempotency-Key, canonical states, persistent DB/volume, first-observed invoice + append-only history. Live: стандартный HTTP+JSON OData-адаптер; стандартный OData 3 не имеет нативного `Idempotency-Key`/upsert — preflight lookup по утверждённому external-ID или провайдерскому расширению, сверка по `Ref_Key`, `Post()` отдельно, чтение `Number`/`Posted`; 2xx — только транспортное подтверждение; неоднозначность → `needs_reconciliation`, без авто-повтора при отсутствии уникальной сверки |
 | Тестирование | stdlib `testing`; интеграционные — testcontainers-go (реальный PostgreSQL, не in-memory fake) |
 | Развёртывание | docker-compose: app + postgres + mock-1c с запросами start-up readiness, named volumes для БД/фото/mock; `/healthz` (liveness) + `/readyz` (DB ping + migration state); CI: go vet, go test, govulncheck |
-| Frontend | Серверные страницы; SPA и PWA отвергнуты; мобильная камера требует HTTPS (localhost — исключение разработки) |
+| Frontend | Серверные страницы; SPA отвергнут; service worker, офлайн-кэш и фоновая/офлайн-очередь отвергнуты; мобильная камера требует HTTPS (localhost — исключение разработки). Устанавливаемая mobile-first PWA-оболочка (manifest, иконки, `theme-color`, `viewport-fit=cover`, bottom nav) разрешена исключением владельца от 17.12.2026 — см. поправку ниже |
+
+## Поправка от 17.12.2026 — устанавливаемая PWA-оболочка
+
+Владелец одобрил 17.12.2026 явное исключение из первоначального запрета PWA: разрешена только **устанавливаемая mobile-first PWA-оболочка** — `manifest` (`/static/manifest.webmanifest`), иконки 192/512, `theme-color #162231`, `viewport-fit=cover`, `apple-mobile-web-app-capable`, мобильный topbar и нижняя навигация 58 px с `env(safe-area-inset-bottom)`. Серверная модель страниц не меняется: **SPA, service worker, офлайн-кэш, фоновая/офлайн-очередь записей и фото по-прежнему отвергнуты** и не реализуются. Основание — [дизайн программы доработки 17.12.2026, п. 2.3](../superpowers/specs/2026-12-17-kudabox-improvement-design.md) и [план доработки, Task 6](../superpowers/plans/2026-12-17-kudabox-improvement-plan.md); фактическая проверка оболочки на синтетическом парке — [ui-acceptance.md](../development/ui-acceptance.md) §2.2.
 
 ## Отвергнутые альтернативы (сводно)
 
