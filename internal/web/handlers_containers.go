@@ -182,6 +182,7 @@ type containerListPage struct {
 	FilterFacilityOption int64
 	Facilities           []facilityOption
 	HasFilters           bool
+	EmptyFleet           bool
 	Chips                []listChip
 	Counters             []availabilityCounter
 	Rows                 []containerListRow
@@ -666,14 +667,18 @@ func (h *containerHandlers) handleList(w http.ResponseWriter, r *http.Request) {
 
 	rows := make([]containerListRow, 0, len(snapshot))
 	bucketCounts := map[domain.Bucket]int{}
+	filterWithoutAvailability := filter
+	filterWithoutAvailability.Availability = ""
 	for _, item := range snapshot {
 		state := effectiveAxisState(item)
 		bucket := classifySnapshotRow(item)
+		if matchesListFilter(item, state, bucket, filterWithoutAvailability, selectedFacilityID) {
+			bucketCounts[bucket]++
+		}
 		if !matchesListFilter(item, state, bucket, filter, selectedFacilityID) {
 			continue
 		}
 		rows = append(rows, buildListRow(item, state, bucket))
-		bucketCounts[bucket]++
 	}
 
 	chips := buildListChips(filter)
@@ -704,6 +709,7 @@ func (h *containerHandlers) handleList(w http.ResponseWriter, r *http.Request) {
 		FilterFacilityOption: selectedFacilityID,
 		Facilities:           facilities,
 		HasFilters:           filter.active(),
+		EmptyFleet:           len(snapshot) == 0 && !filter.active(),
 		Chips:                chips,
 		Counters:             counters,
 		Rows:                 rows,

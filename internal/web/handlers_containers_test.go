@@ -251,10 +251,11 @@ func sessionCSRFForUser(t *testing.T, pool *pgxpool.Pool, username string) strin
 }
 
 var (
-	rowCountPattern     = regexp.MustCompile(`data-row-count="([0-9]+)"`)
-	availabilityCountRe = regexp.MustCompile(`data-availability-count="[^"]+" data-count="([0-9]+)"`)
-	operationVersionRe  = regexp.MustCompile(`name="operation_version"\s+value="([0-9]+)"`)
-	containerRowPattern = regexp.MustCompile(`<tr[^>]*data-container-number="([^"]+)"`)
+	rowCountPattern        = regexp.MustCompile(`data-row-count="([0-9]+)"`)
+	availabilityCountRe    = regexp.MustCompile(`data-availability-count="[^"]+" data-count="([0-9]+)"`)
+	availabilityKeyCountRe = regexp.MustCompile(`data-availability-count="([^"]+)" data-count="([0-9]+)"`)
+	operationVersionRe     = regexp.MustCompile(`name="operation_version"\s+value="([0-9]+)"`)
+	containerRowPattern    = regexp.MustCompile(`<tr[^>]*data-container-number="([^"]+)"`)
 )
 
 func parseRowCount(t *testing.T, body string) (displayed, rows int, countersSum int) {
@@ -280,6 +281,19 @@ func parseRowCount(t *testing.T, body string) (displayed, rows int, countersSum 
 
 func hasContainerRow(body, number string) bool {
 	return strings.Contains(body, `data-container-number="`+number+`"`)
+}
+
+func availabilityCountsByKey(t *testing.T, body string) map[string]int {
+	t.Helper()
+	counts := make(map[string]int)
+	for _, match := range availabilityKeyCountRe.FindAllStringSubmatch(body, -1) {
+		n, err := strconv.Atoi(match[2])
+		if err != nil {
+			t.Fatalf("parse availability count for %s: %v", match[1], err)
+		}
+		counts[match[1]] = n
+	}
+	return counts
 }
 
 func parseOperationVersion(t *testing.T, body string) string {
@@ -518,6 +532,136 @@ func TestContainersListFiltersCountersResetAndCard(t *testing.T) {
 				if !strings.Contains(body, want) {
 					t.Errorf("%s card missing finance %q: %s", username, want, body)
 				}
+			}
+		}
+	})
+}
+
+func TestContainerListFacetCountsIgnoreSelectedAvailability(t *testing.T) {
+	pool := startWebTestDB(t)
+	env := seedContainerFixtures(t, pool)
+	baseURL := startContainerTestServer(t, pool)
+
+	dispatcher := newBrowser()
+	loginClient(t, dispatcher, baseURL, "dispatcher", testDemoPassword)
+
+	t.Run("selected availability filters rows while other facet counters stay meaningful", func(t *testing.T) {
+		resp, body := getWithClient(t, dispatcher, baseURL+"/containers?availability=idle")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET idle filter status = %d, want 200", resp.StatusCode)
+		}
+		if !hasContainerRow(body, "CSQU3054383") || hasContainerRow(body, "CSQU3050080") || hasContainerRow(body, "TGHU1234567") {
+			t.Fatalf("idle filter rows wrong: %s", body)
+		}
+		displayed, rows, _ := parseRowCount(t, body)
+		if displayed != 1 || rows != 1 {
+			t.Fatalf("idle filter displayed=%d rows=%d, want 1/1", displayed, rows)
+		}
+		counts := availabilityCountsByKey(t, body)
+		want := map[string]int{
+			"idle": 1, "on_review": 1, "unavailable": 1, "in_repair": 0, "in_use": 0,
+		}
+		if len(counts) != len(want) {
+			t.Errorf("availability counters = %v, want keys %v", counts, want)
+		}
+		for key, wantCount := range want {
+			if counts[key] != wantCount {
+				t.Errorf("availability counter %s = %d, want %d", key, counts[key], wantCount)
+			}
+		}
+	})
+
+	t.Run("counters without availability selection match rows", func(t *testing.T) {
+		resp, body := getWithClient(t, dispatcher, baseURL+"/containers")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /containers status = %d, want 200", resp.StatusCode)
+		}
+		displayed, rows, countersSum := parseRowCount(t, body)
+		if displayed != 3 || rows != 3 || countersSum != 3 {
+			t.Fatalf("full fleet displayed=%d rows=%d counters=%d, want all 3", displayed, rows, countersSum)
+		}
+	})
+
+	t.Run("other active filters still constrain facet counters", func(t *testing.T) {
+		query := url.Values{
+			"facility":     {strconv.FormatInt(env.southID, 10)},
+			"availability": {"idle"},
+		}
+		resp, body := getWithClient(t, dispatcher, baseURL+"/containers?"+query.Encode())
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET facility+availability status = %d, want 200", resp.StatusCode)
+		}
+		if hasContainerRow(body, "CSQU3050080") {
+			t.Fatalf("south+idle should not return an unavailable container row: %s", body)
+		}
+		if !strings.Contains(body, "Ничего не найдено") || !strings.Contains(body, "Сбросить фильтры") {
+			t.Fatalf("filtered empty state missing while availability counter remains: %s", body)
+		}
+		counts := availabilityCountsByKey(t, body)
+		if counts["unavailable"] != 1 {
+			t.Errorf("unavailable counter with south facility = %d, want 1; all=%v", counts["unavailable"], counts)
+		}
+		for _, key := range []string{"idle", "on_review", "in_repair", "in_use"} {
+			if counts[key] != 0 {
+				t.Errorf("%s counter with south facility = %d, want 0; all=%v", key, counts[key], counts)
+			}
+		}
+	})
+}
+
+func TestContainerListEmptyFleetState(t *testing.T) {
+	pool := startWebTestDB(t)
+	baseURL := startContainerTestServer(t, pool)
+	dispatcher := newBrowser()
+	loginClient(t, dispatcher, baseURL, "dispatcher", testDemoPassword)
+
+	t.Run("dispatcher empty fleet shows registry import guidance", func(t *testing.T) {
+		resp, body := getWithClient(t, dispatcher, baseURL+"/containers")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /containers empty fleet status = %d, want 200", resp.StatusCode)
+		}
+		if !strings.Contains(body, "В реестре пока нет контейнеров") {
+			t.Fatalf("empty fleet state message missing: %s", body)
+		}
+		if !strings.Contains(body, `href="/imports/registry"`) {
+			t.Fatalf("dispatcher empty fleet import link missing: %s", body)
+		}
+		for _, forbidden := range []string{"Ничего не найдено", "Сбросить фильтры"} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("empty fleet state should not show %q: %s", forbidden, body)
+			}
+		}
+	})
+
+	t.Run("filtered empty state on empty fleet stays filtered empty", func(t *testing.T) {
+		resp, body := getWithClient(t, dispatcher, baseURL+"/containers?q=none")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /containers?q=none status = %d, want 200", resp.StatusCode)
+		}
+		if strings.Contains(body, "В реестре пока нет контейнеров") {
+			t.Errorf("filtered empty state should not claim an empty fleet: %s", body)
+		}
+		if !strings.Contains(body, "Ничего не найдено") || !strings.Contains(body, "Сбросить фильтры") {
+			t.Fatalf("filtered empty state missing: %s", body)
+		}
+	})
+
+	t.Run("non-dispatcher empty fleet omits import link", func(t *testing.T) {
+		terminal := newBrowser()
+		loginClient(t, terminal, baseURL, "terminal", testDemoPassword)
+		resp, body := getWithClient(t, terminal, baseURL+"/containers")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("terminal GET /containers status = %d, want 200", resp.StatusCode)
+		}
+		if !strings.Contains(body, "В реестре пока нет контейнеров") {
+			t.Fatalf("terminal empty fleet state message missing: %s", body)
+		}
+		if strings.Contains(body, `href="/imports/registry"`) {
+			t.Errorf("terminal should not receive registry import link: %s", body)
+		}
+		for _, forbidden := range []string{"Ничего не найдено", "Сбросить фильтры"} {
+			if strings.Contains(body, forbidden) {
+				t.Errorf("terminal empty fleet state should not show %q: %s", forbidden, body)
 			}
 		}
 	})
