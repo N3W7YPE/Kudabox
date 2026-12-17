@@ -1,15 +1,9 @@
-<!doctype html>
-<html lang="ru">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="htmx-config" content='{"includeIndicatorStyles":false}'>
-<title>Импорт событий контейнеров</title>
-<link rel="stylesheet" href="/static/styles.css">
-<script src="/static/htmx.min.js" defer></script>
-</head>
-<body>
-<main class="import-page">
+{{define "content"}}
+<div class="import-page">
+<nav class="top-nav" aria-label="Импорт">
+<a href="/imports/registry">Реестр</a>
+<a href="/imports/events" aria-current="page">События</a>
+</nav>
 <h1>Импорт событий контейнеров</h1>
 <p><a href="/containers">← К парку контейнеров</a></p>
 {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
@@ -130,6 +124,5 @@
 {{else if .ReturnTo}}
 <p><a href="{{.ReturnTo}}">Вернуться в карточку контейнера</a></p>
 {{end}}
-</main>
-</body>
-</html>
+</div>
+{{end}}

@@ -20,7 +20,7 @@ import (
 	"kudabox/internal/imports"
 )
 
-//go:embed templates/import_events.html
+//go:embed templates/layout.html templates/import_events.html
 var importEventsTemplateFS embed.FS
 
 const importEventsTemplatePath = "templates/import_events.html"
@@ -67,7 +67,7 @@ func NewEventsImportHandler(importer *imports.EventsImporter, currentAuthor func
 	if currentAuthor == nil {
 		return nil, errors.New("web: events import handler requires current author resolver")
 	}
-	tmpl, err := template.New("import_events.html").ParseFS(importEventsTemplateFS, importEventsTemplatePath)
+	tmpl, err := template.New("layout").ParseFS(importEventsTemplateFS, "templates/layout.html", importEventsTemplatePath)
 	if err != nil {
 		return nil, fmt.Errorf("parse import events template: %w", err)
 	}
@@ -129,6 +129,8 @@ type importEventsOutcomeView struct {
 }
 
 type importEventsPage struct {
+	Title        string
+	Shell        shellData
 	Stage        string
 	Error        string
 	CSRFToken    string
@@ -182,14 +184,17 @@ func eventsReviewStatusLabel(status string) string {
 	}
 }
 
-func (h *EventsImportHandler) newPage(r *http.Request, stage string) importEventsPage {
+func (h *EventsImportHandler) newPage(r *http.Request, role, stage string) importEventsPage {
 	maxMB := (h.Limit.MaxBytes + (1 << 20) - 1) >> 20
 	if maxMB < 1 {
 		maxMB = 1
 	}
+	csrf := optionalCSRFToken(r)
 	return importEventsPage{
+		Title:      "Импорт событий контейнеров",
+		Shell:      shellDataFor(role, ruRole(role), csrf, cookieTheme(r), nil),
 		Stage:      stage,
-		CSRFToken:  optionalCSRFToken(r),
+		CSRFToken:  csrf,
 		Producer:   imports.DefaultEventsProducer,
 		MaxBytesMB: maxMB,
 		MaxRows:    h.Limit.MaxRows,
@@ -197,9 +202,25 @@ func (h *EventsImportHandler) newPage(r *http.Request, stage string) importEvent
 	}
 }
 
+func (h *EventsImportHandler) newErrorPage(r *http.Request, stage string) importEventsPage {
+	page := h.newPage(r, "", stage)
+	page.Shell.ShowShell = false
+	page.Shell.ShowLogout = false
+	page.Shell.IncludeSurveyJS = false
+	return page
+}
+
 func (h *EventsImportHandler) render(w http.ResponseWriter, status int, page importEventsPage) {
+	if status == http.StatusForbidden {
+		page.Stage = "error"
+	}
+	if status == http.StatusForbidden || page.Stage == "error" || page.Error != "" {
+		page.Shell.ShowShell = false
+		page.Shell.ShowLogout = false
+		page.Shell.IncludeSurveyJS = false
+	}
 	var buf bytes.Buffer
-	if err := h.tmpl.ExecuteTemplate(&buf, "import_events.html", page); err != nil {
+	if err := h.tmpl.ExecuteTemplate(&buf, "layout", page); err != nil {
 		http.Error(w, "Не удалось сформировать страницу импорта событий.", http.StatusInternalServerError)
 		return
 	}
@@ -213,7 +234,7 @@ func (h *EventsImportHandler) renderError(w http.ResponseWriter, r *http.Request
 }
 
 func (h *EventsImportHandler) renderErrorWithReturn(w http.ResponseWriter, r *http.Request, status int, stage, message, returnTo string) {
-	page := h.newPage(r, stage)
+	page := h.newErrorPage(r, stage)
 	page.Error = message
 	page.ReturnTo = returnTo
 	h.render(w, status, page)
@@ -293,10 +314,11 @@ func (h *EventsImportHandler) handleEventsForm(w http.ResponseWriter, r *http.Re
 		http.Error(w, "Импорт событий недоступен.", http.StatusInternalServerError)
 		return
 	}
-	if _, _, ok := h.dispatcherAuthor(w, r); !ok {
+	_, role, ok := h.dispatcherAuthor(w, r)
+	if !ok {
 		return
 	}
-	h.render(w, http.StatusOK, h.newPage(r, "upload"))
+	h.render(w, http.StatusOK, h.newPage(r, role, "upload"))
 }
 
 func (h *EventsImportHandler) handleEventsPreview(w http.ResponseWriter, r *http.Request) {
@@ -304,7 +326,7 @@ func (h *EventsImportHandler) handleEventsPreview(w http.ResponseWriter, r *http
 		http.Error(w, "Импорт событий недоступен.", http.StatusInternalServerError)
 		return
 	}
-	authorID, _, ok := h.dispatcherAuthor(w, r)
+	authorID, role, ok := h.dispatcherAuthor(w, r)
 	if !ok {
 		return
 	}
@@ -358,7 +380,7 @@ func (h *EventsImportHandler) handleEventsPreview(w http.ResponseWriter, r *http
 		h.renderServiceError(w, r, "preview", err)
 		return
 	}
-	page := h.newPage(r, "preview")
+	page := h.newPage(r, role, "preview")
 	page.BatchID = batchID
 	page.FileName = header.Filename
 	page.FileSHA256 = hash
@@ -394,7 +416,7 @@ func (h *EventsImportHandler) handleEventsConfirm(w http.ResponseWriter, r *http
 		http.Error(w, "Импорт событий недоступен.", http.StatusInternalServerError)
 		return
 	}
-	authorID, _, ok := h.dispatcherAuthor(w, r)
+	authorID, role, ok := h.dispatcherAuthor(w, r)
 	if !ok {
 		return
 	}
@@ -425,7 +447,7 @@ func (h *EventsImportHandler) handleEventsConfirm(w http.ResponseWriter, r *http
 		h.renderServiceError(w, r, "upload", err)
 		return
 	}
-	page := h.newPage(r, "confirm")
+	page := h.newPage(r, role, "confirm")
 	page.BatchID = batchID
 	for _, outcome := range outcomes {
 		page.Outcomes = append(page.Outcomes, importEventsOutcomeView{
@@ -479,7 +501,7 @@ func (h *EventsImportHandler) handleReviewAccept(w http.ResponseWriter, r *http.
 		h.renderServiceError(w, r, "review", err)
 		return
 	}
-	page := h.newPage(r, "review")
+	page := h.newPage(r, role, "review")
 	page.Message = fmt.Sprintf("Решение по записи конфликта №%d сохранено.", reviewID)
 	h.render(w, http.StatusOK, page)
 }
@@ -513,7 +535,7 @@ func (h *EventsImportHandler) handleReviewReject(w http.ResponseWriter, r *http.
 		http.Redirect(w, r, returnTo, http.StatusSeeOther)
 		return
 	}
-	page := h.newPage(r, "review")
+	page := h.newPage(r, role, "review")
 	page.Message = fmt.Sprintf("Запись конфликта №%d отклонена.", reviewID)
 	h.render(w, http.StatusOK, page)
 }

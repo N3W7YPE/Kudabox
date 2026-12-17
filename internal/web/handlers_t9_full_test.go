@@ -816,7 +816,17 @@ func TestProductionImportPagesUseExternalStylesheetAndStrictCSP(t *testing.T) {
 
 	styleTag := regexp.MustCompile(`(?i)<style`)
 	styleAttr := regexp.MustCompile(`(?i)\sstyle\s*=`)
-	for _, path := range []string{"/imports/registry", "/imports/events"} {
+	dispatcherCSRF := sessionCSRFForUser(t, pool, "dispatcher")
+	importPages := []struct {
+		path       string
+		title      string
+		formAction string
+	}{
+		{"/imports/registry", "Импорт реестра контейнеров", "/imports/registry/preview"},
+		{"/imports/events", "Импорт событий контейнеров", "/imports/events/preview"},
+	}
+	for _, page := range importPages {
+		path := page.path
 		resp, body := getWithClient(t, dispatcher, baseURL+path)
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s status = %d, want 200; body=%s", path, resp.StatusCode, body)
@@ -839,6 +849,31 @@ func TestProductionImportPagesUseExternalStylesheetAndStrictCSP(t *testing.T) {
 		}
 		if !strings.Contains(body, `href="/containers"`) || !strings.Contains(body, "← К парку контейнеров") {
 			t.Errorf("GET %s page missing back link to /containers", path)
+		}
+		if !strings.Contains(body, `<title>`+page.title+`</title>`) {
+			t.Errorf("GET %s page missing title %q", path, page.title)
+		}
+		assertImportShell(t, body, "Диспетчер")
+		inner := importMainContent(t, body)
+		assertImportSubnav(t, inner, path)
+		for _, want := range []string{
+			`<div class="import-page">`,
+			`<form method="post" action="` + page.formAction + `"`,
+			`hx-target="main"`,
+			`hx-select="main"`,
+			`name="csrf_token" value="` + dispatcherCSRF + `"`,
+		} {
+			if !strings.Contains(inner, want) {
+				t.Errorf("GET %s layout main missing %q", path, want)
+			}
+		}
+		for _, banned := range []string{
+			`<script src="/static/survey.js"`,
+			`<script src="/static/scan.js"`,
+		} {
+			if strings.Contains(body, banned) {
+				t.Errorf("GET %s page must not include %s", path, banned)
+			}
 		}
 	}
 
@@ -1067,9 +1102,17 @@ func TestProductionRegistryImportRoutesWithSessionRBACAndCSRF(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("anonymous GET /imports/registry status = %d, want 401", resp.StatusCode)
 	}
-	resp, _ = getWithClient(t, accountant, baseURL+"/imports/registry")
+	if strings.Contains(body, "<form") {
+		t.Errorf("anonymous GET /imports/registry body must not render a form: %s", body)
+	}
+	resp, forbiddenBody := getWithClient(t, accountant, baseURL+"/imports/registry")
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("accountant GET /imports/registry status = %d, want 403", resp.StatusCode)
+	}
+	for _, banned := range []string{"<form", `action="/logout"`, `id="shell_q"`, `class="app-shell"`, `survey.js`, `scan.js`} {
+		if strings.Contains(forbiddenBody, banned) {
+			t.Errorf("accountant GET /imports/registry forbidden body must not contain %q", banned)
+		}
 	}
 	resp, page := getWithClient(t, dispatcher, baseURL+"/imports/registry")
 	if resp.StatusCode != http.StatusOK {
@@ -1116,6 +1159,14 @@ func TestProductionRegistryImportRoutesWithSessionRBACAndCSRF(t *testing.T) {
 	previewCSRF := hiddenInputValue(t, previewBody, "csrf_token")
 	if previewCSRF != csrf {
 		t.Fatalf("registry preview hidden csrf = %q, want %q", previewCSRF, csrf)
+	}
+	assertImportShell(t, previewBody, "Диспетчер")
+	previewMain := importMainContent(t, previewBody)
+	assertImportSubnav(t, previewMain, "/imports/registry")
+	for _, want := range []string{`action="/imports/registry/confirm"`, "data-import-summary", `<div class="scroll">`} {
+		if !strings.Contains(previewMain, want) {
+			t.Errorf("registry preview layout main missing %q", want)
+		}
 	}
 
 	var batchID int64
@@ -1178,6 +1229,14 @@ func TestProductionRegistryImportRoutesWithSessionRBACAndCSRF(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `data-status="created"`) ||
 		!strings.Contains(body, `href="/containers"`) || !strings.Contains(body, `<div class="scroll">`) {
 		t.Fatalf("registry confirm status = %d, want 200 created with back link and scroll wrapper; body=%s", resp.StatusCode, body)
+	}
+	assertImportShell(t, body, "Диспетчер")
+	confirmMain := importMainContent(t, body)
+	assertImportSubnav(t, confirmMain, "/imports/registry")
+	for _, want := range []string{`data-status="created"`, `<div class="scroll">`, `href="/imports/registry"`} {
+		if !strings.Contains(confirmMain, want) {
+			t.Errorf("registry confirm layout main missing %q", want)
+		}
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM containers`).Scan(&containerCount); err != nil {
 		t.Fatal(err)
@@ -1246,19 +1305,33 @@ func TestProductionEventsImportReviewRoutesAndAvailabilityIntegration(t *testing
 	loginClient(t, accountant, baseURL, "accountant", testDemoPassword)
 	anonymous := newBrowser()
 
-	resp, _ := getWithClient(t, anonymous, baseURL+"/imports/events")
+	resp, anonymousBody := getWithClient(t, anonymous, baseURL+"/imports/events")
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("anonymous GET /imports/events status = %d, want 401", resp.StatusCode)
 	}
-	resp, _ = getWithClient(t, accountant, baseURL+"/imports/events")
+	if strings.Contains(anonymousBody, "<form") {
+		t.Errorf("anonymous GET /imports/events body must not render a form: %s", anonymousBody)
+	}
+	resp, forbiddenBody := getWithClient(t, accountant, baseURL+"/imports/events")
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("accountant GET /imports/events status = %d, want 403", resp.StatusCode)
+	}
+	for _, banned := range []string{"<form", `action="/logout"`, `id="shell_q"`, `class="app-shell"`, `survey.js`, `scan.js`} {
+		if strings.Contains(forbiddenBody, banned) {
+			t.Errorf("accountant GET /imports/events forbidden body must not contain %q", banned)
+		}
 	}
 	resp, eventsPage := getWithClient(t, dispatcher, baseURL+"/imports/events")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("dispatcher GET /imports/events status = %d, want 200; body=%s", resp.StatusCode, eventsPage)
 	}
-	for _, want := range []string{`action="/imports/events/preview"`, CSRFHeaderName, `name="csrf_token"`, "/static/htmx.min.js"} {
+	assertImportShell(t, eventsPage, "Диспетчер")
+	eventsMain := importMainContent(t, eventsPage)
+	assertImportSubnav(t, eventsMain, "/imports/events")
+	for _, want := range []string{`action="/imports/events/preview"`, `hx-target="main"`, `hx-select="main"`, CSRFHeaderName, `name="csrf_token"`, "/static/htmx.min.js"} {
+		if !strings.Contains(eventsMain, want) && want != "/static/htmx.min.js" {
+			t.Errorf("events upload layout main missing %q", want)
+		}
 		if !strings.Contains(eventsPage, want) {
 			t.Errorf("events upload page missing %q", want)
 		}
@@ -1365,6 +1438,14 @@ func TestProductionEventsImportReviewRoutesAndAvailabilityIntegration(t *testing
 	if hiddenInputValue(t, previewBody, "csrf_token") != csrf {
 		t.Fatalf("events preview hidden csrf mismatch")
 	}
+	assertImportShell(t, previewBody, "Диспетчер")
+	previewMain := importMainContent(t, previewBody)
+	assertImportSubnav(t, previewMain, "/imports/events")
+	for _, want := range []string{`action="/imports/events/confirm"`, "data-import-summary", `<div class="scroll">`} {
+		if !strings.Contains(previewMain, want) {
+			t.Errorf("events preview layout main missing %q", want)
+		}
+	}
 	resp, body = confirmEvents(dispatcher, "", batchA1, rowA1)
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("events confirm missing csrf status = %d, want 403", resp.StatusCode)
@@ -1373,6 +1454,14 @@ func TestProductionEventsImportReviewRoutesAndAvailabilityIntegration(t *testing
 	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `data-status="created"`) ||
 		!strings.Contains(body, `href="/containers"`) {
 		t.Fatalf("events confirm A1 status = %d, want 200 created with back link; body=%s", resp.StatusCode, body)
+	}
+	assertImportShell(t, body, "Диспетчер")
+	confirmMain := importMainContent(t, body)
+	assertImportSubnav(t, confirmMain, "/imports/events")
+	for _, want := range []string{`data-status="created"`, `<div class="scroll">`, `href="/imports/events"`} {
+		if !strings.Contains(confirmMain, want) {
+			t.Errorf("events confirm layout main missing %q", want)
+		}
 	}
 	var createdEventAID int64
 	if err := pool.QueryRow(ctx, `SELECT created_event_id FROM import_rows WHERE id = $1`, rowA1[0]).Scan(&createdEventAID); err != nil {
