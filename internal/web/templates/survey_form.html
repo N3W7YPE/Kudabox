@@ -17,7 +17,6 @@
     <p class="form-error">Подтверждённый возврат не найден.</p>
     {{end}}
     <p class="hint">Можно приложить одно фото в формате JPEG или PNG размером до {{.PhotoMaxMB}} МБ. На телефоне можно выбрать фото из галереи или сделать снимок камерой.</p>
-    {{if .Error}}<p class="form-error" role="alert">{{.Error}}</p>{{end}}
   </section>
 
   <section class="event-form-section" aria-labelledby="survey-form-heading">
@@ -28,6 +27,7 @@
       enctype="multipart/form-data"
       class="event-form survey-form"
       data-survey-form
+      {{if .Error}}aria-describedby="survey_error"{{end}}
       hx-post="/containers/{{.Number}}/survey"
       hx-encoding="multipart/form-data"
       hx-headers='{"X-CSRF-Token":"{{.CSRFToken}}"}'
@@ -40,15 +40,38 @@
       <input type="hidden" name="form_token" value="{{.FormToken}}">
       <input type="hidden" name="return_event_id" value="{{.ReturnEventID}}">
 
-      <div class="field">
-        <label for="survey_verdict">Вердикт осмотра</label>
-        <select id="survey_verdict" name="verdict" required>
-          <option value="">— выберите —</option>
-          <option value="wear"{{if eq .Form.Verdict "wear"}} selected{{end}}>Нормальный износ (исправен)</option>
-          <option value="damage"{{if eq .Form.Verdict "damage"}} selected{{end}}>Повреждение</option>
-          <option value="bad_repair"{{if eq .Form.Verdict "bad_repair"}} selected{{end}}>Некачественный ремонт</option>
-        </select>
-      </div>
+      {{if .Error}}<p id="survey_error" class="form-error" role="alert">{{.Error}}</p>{{end}}
+      <noscript>
+        <p class="noscript-warning">Для отправки формы с фото нужен JavaScript: защита CSRF для multipart-запросов требует заголовок X-CSRF-Token, который добавляет htmx. Включите JavaScript и повторите отправку.</p>
+      </noscript>
+
+      <fieldset id="survey_verdict" class="verdict-grid">
+        <legend>Вердикт осмотра</legend>
+        <label class="verdict-card verdict-card-ok" for="survey_verdict_wear">
+          <input type="radio" id="survey_verdict_wear" name="verdict" value="wear"{{if eq .Form.Verdict "wear"}} checked{{end}} required>
+          <span class="verdict-stamp" aria-hidden="true">OK</span>
+          <span class="verdict-copy">
+            <span class="verdict-title">Нормальный износ</span>
+            <span class="verdict-detail">Исправен</span>
+          </span>
+        </label>
+        <label class="verdict-card verdict-card-dmg" for="survey_verdict_damage">
+          <input type="radio" id="survey_verdict_damage" name="verdict" value="damage"{{if eq .Form.Verdict "damage"}} checked{{end}} required>
+          <span class="verdict-stamp" aria-hidden="true">DMG</span>
+          <span class="verdict-copy">
+            <span class="verdict-title">Повреждение</span>
+            <span class="verdict-detail">Есть повреждение</span>
+          </span>
+        </label>
+        <label class="verdict-card verdict-card-chk" for="survey_verdict_bad_repair">
+          <input type="radio" id="survey_verdict_bad_repair" name="verdict" value="bad_repair"{{if eq .Form.Verdict "bad_repair"}} checked{{end}} required>
+          <span class="verdict-stamp" aria-hidden="true">CHK</span>
+          <span class="verdict-copy">
+            <span class="verdict-title">Некачественный ремонт</span>
+            <span class="verdict-detail">Требует проверки</span>
+          </span>
+        </label>
+      </fieldset>
 
       <div class="field">
         <label for="survey_damage_type">Тип повреждения (SCF/IICL, если есть)</label>

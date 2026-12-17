@@ -13,6 +13,7 @@ import (
 	"net/textproto"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -179,6 +180,158 @@ func surveyFormHidden(t *testing.T, body string) map[string]string {
 	return out
 }
 
+func surveyFormRange(t *testing.T, body string) (formStart, tagEnd, formEnd int) {
+	t.Helper()
+	attrIndex := strings.Index(body, "data-survey-form")
+	if attrIndex == -1 {
+		t.Fatalf("body missing data-survey-form: %s", body)
+	}
+	formStart = strings.LastIndex(body[:attrIndex], "<form")
+	if formStart == -1 {
+		t.Fatalf("body missing <form before data-survey-form: %s", body)
+	}
+	tagEndRel := strings.Index(body[formStart:], ">")
+	if tagEndRel == -1 {
+		t.Fatalf("unterminated survey form open tag: %s", body)
+	}
+	tagEnd = formStart + tagEndRel
+	closeRel := strings.Index(body[tagEnd:], "</form>")
+	if closeRel == -1 {
+		t.Fatalf("survey form missing closing tag: %s", body)
+	}
+	formEnd = tagEnd + closeRel
+	return formStart, tagEnd, formEnd
+}
+
+func assertSurveyErrorContract(t *testing.T, body string) {
+	t.Helper()
+	if got := strings.Count(body, `id="survey_error"`); got != 1 {
+		t.Errorf("survey error page has %d elements with id survey_error, want exactly 1; body=%s", got, body)
+	}
+	if got := strings.Count(body, `role="alert"`); got != 1 {
+		t.Errorf("survey error page has %d role=alert elements, want exactly 1; body=%s", got, body)
+	}
+	formStart, tagEnd, formEnd := surveyFormRange(t, body)
+	errorIndex := strings.Index(body, `id="survey_error"`)
+	if errorIndex <= tagEnd || errorIndex >= formEnd {
+		t.Fatalf("survey_error must be rendered inside the survey form; formStart=%d tagEnd=%d formEnd=%d errorIndex=%d body=%s", formStart, tagEnd, formEnd, errorIndex, body)
+	}
+	if !strings.Contains(body[formStart:tagEnd+1], `aria-describedby="survey_error"`) {
+		t.Errorf("survey form missing aria-describedby=survey_error on error; body=%s", body)
+	}
+	errorTail := body[errorIndex:]
+	openEnd := strings.Index(errorTail, ">")
+	closeRel := strings.Index(errorTail, "</p>")
+	if openEnd == -1 || closeRel == -1 || closeRel <= openEnd || strings.TrimSpace(errorTail[openEnd+1:closeRel]) == "" {
+		t.Errorf("survey_error element has no visible alert text; body=%s", body)
+	}
+}
+
+func assertVerdictCard(t *testing.T, body, inputID, stamp, title string) {
+	t.Helper()
+	marker := `for="` + inputID + `"`
+	index := strings.Index(body, marker)
+	if index == -1 {
+		t.Errorf("survey form missing verdict card label %s", marker)
+		return
+	}
+	closeRel := strings.Index(body[index:], "</label>")
+	if closeRel == -1 {
+		t.Errorf("verdict card %s missing closing label", inputID)
+		return
+	}
+	block := body[index : index+closeRel]
+	for _, want := range []string{`type="radio"`, `id="` + inputID + `"`, `name="verdict"`, "required", ">" + stamp + "<", title} {
+		if !strings.Contains(block, want) {
+			t.Errorf("verdict card %s missing %q; block=%s", inputID, want, block)
+		}
+	}
+}
+
+func TestSurveyStaticAssetsUseDataURLPreviewAndNoLegacyBlobURLs(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.Handle("GET /static/", staticFileServer())
+	ts := startTestServer(t, mux)
+
+	resp, script := getWithClient(t, newBrowser(), ts.URL+"/static/survey.js")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /static/survey.js status = %d, want 200", resp.StatusCode)
+	}
+	for _, want := range []string{
+		"FileReader",
+		"readAsDataURL",
+		"Выберите файл JPEG или PNG.",
+		"Не удалось выбрать фото камерой. Выберите файл JPEG или PNG из галереи.",
+		"Отправляется…",
+		"Ошибка отправки. Проверьте соединение и повторите отправку.",
+		"Не удалось прочитать файл. Выберите файл JPEG или PNG.",
+		"survey_photo_status",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("GET /static/survey.js missing %q", want)
+		}
+	}
+	for _, banned := range []string{"createObjectURL", "revokeObjectURL", "blob:"} {
+		if strings.Contains(script, banned) {
+			t.Errorf("GET /static/survey.js must not contain %q", banned)
+		}
+	}
+	cameraEmptyGuard := regexp.MustCompile(`(?s)camera\.addEventListener\("change", function \(\) \{.*?if \(!file\) \{\s*return;\s*\}\s*var transferred`)
+	if !cameraEmptyGuard.MatchString(script) {
+		t.Errorf("camera change handler must return without touching main/preview/status when no camera file is present")
+	}
+
+	resp, css := getWithClient(t, newBrowser(), ts.URL+"/static/styles.css")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /static/styles.css status = %d, want 200", resp.StatusCode)
+	}
+	for _, want := range []string{".verdict-grid", ".verdict-card"} {
+		if !strings.Contains(css, want) {
+			t.Errorf("GET /static/styles.css missing %q", want)
+		}
+	}
+	verdictGridBlock := cssDeclarationBlock(t, css, ".survey-form .verdict-grid")
+	if !strings.Contains(verdictGridBlock, "minmax(300px, 1fr)") {
+		t.Errorf(".survey-form .verdict-grid must use readable desktop columns minmax(300px, 1fr); got %q", strings.TrimSpace(verdictGridBlock))
+	}
+	verdictTitleBlock := cssDeclarationBlock(t, css, ".verdict-title")
+	if strings.Contains(verdictTitleBlock, "overflow-wrap: anywhere") {
+		t.Errorf(".verdict-title must not break Russian words mid-word with overflow-wrap: anywhere; got %q", strings.TrimSpace(verdictTitleBlock))
+	}
+	if !strings.Contains(verdictTitleBlock, "overflow-wrap: break-word") {
+		t.Errorf(".verdict-title missing overflow-wrap: break-word; got %q", strings.TrimSpace(verdictTitleBlock))
+	}
+	mobileBlock := cssDeclarationBlock(t, css, "@media (max-width: 640px)")
+	for _, want := range []string{
+		".verdict-card",
+		"display: grid;",
+		"grid-template-areas:",
+		`"radio stamp"`,
+		`"copy copy"`,
+		"grid-area: copy;",
+	} {
+		if !strings.Contains(mobileBlock, want) {
+			t.Errorf("narrow-screen verdict card layout missing %q; media block=%s", want, mobileBlock)
+		}
+	}
+	hintBlock := cssDeclarationBlock(t, css, ".survey-form .hint")
+	if !strings.Contains(hintBlock, "overflow-wrap: anywhere") {
+		t.Errorf(".survey-form .hint must wrap long photo status/filenames; got %q", strings.TrimSpace(hintBlock))
+	}
+	if !strings.Contains(css, ".survey-form > noscript") {
+		t.Errorf("styles.css missing .survey-form > noscript grid span selector")
+	} else {
+		noscriptBlock := cssDeclarationBlock(t, css, ".survey-form > noscript")
+		if !strings.Contains(noscriptBlock, "grid-column: 1 / -1") {
+			t.Errorf(".survey-form > noscript must span the form grid; got %q", strings.TrimSpace(noscriptBlock))
+		}
+	}
+	noscriptWarningBlock := cssDeclarationBlock(t, css, ".noscript-warning")
+	if strings.Contains(noscriptWarningBlock, "grid-column") {
+		t.Errorf(".noscript-warning must not set grid-column (noscript element is the grid item); got %q", strings.TrimSpace(noscriptWarningBlock))
+	}
+}
+
 func surveyFields(hidden map[string]string, verdict, damageType, cedexCode, description string) map[string]string {
 	return map[string]string{
 		"csrf_token":        hidden["csrf_token"],
@@ -265,17 +418,78 @@ func TestSurveySuccessPhotoRouteAndCardAction(t *testing.T) {
 	for _, want := range []string{
 		`accept="image/jpeg,image/png"`,
 		`name="photo"`,
-		`capture="environment"`,
+		`id="survey_photo"`,
+		`id="survey_photo_camera"`,
+		`id="survey_photo_preview_wrap"`,
 		`id="survey_photo_preview"`,
+		`id="survey_photo_retake"`,
+		`id="survey_photo_status"`,
+		`role="status"`,
+		`aria-live="polite"`,
+		`capture="environment"`,
 		"Выбрать другое фото",
 		"Оформить осмотр",
+		`<button type="submit" class="primary">Сохранить осмотр</button>`,
+		`<fieldset id="survey_verdict" class="verdict-grid">`,
+		`id="survey_verdict_wear"`,
+		`id="survey_verdict_damage"`,
+		`id="survey_verdict_bad_repair"`,
+		`type="radio"`,
+		`name="verdict"`,
+		`value="wear"`,
+		`value="damage"`,
+		`value="bad_repair"`,
+		`name="damage_type"`,
+		`name="cedex_code"`,
+		`name="description"`,
 		`hx-post="/containers/CSQU3054383/survey"`,
 		`hx-encoding="multipart/form-data"`,
+		`hx-headers=`,
+		`hx-target="body"`,
+		`hx-swap="innerHTML"`,
+		`hx-disabled-elt="find button[type='submit']"`,
 		`X-CSRF-Token`,
 	} {
 		if !strings.Contains(formBody, want) {
 			t.Errorf("survey form missing %q", want)
 		}
+	}
+	if strings.Contains(formBody, `<select id="survey_verdict"`) {
+		t.Errorf("survey form still renders legacy verdict select")
+	}
+	radioLines := 0
+	for _, line := range strings.Split(formBody, "\n") {
+		if !strings.Contains(line, `name="verdict"`) {
+			continue
+		}
+		radioLines++
+		if !strings.Contains(line, `type="radio"`) || !strings.Contains(line, "required") {
+			t.Errorf("verdict radio must be type=radio required: %s", strings.TrimSpace(line))
+		}
+	}
+	if radioLines != 3 {
+		t.Errorf("survey form has %d verdict radios, want 3", radioLines)
+	}
+	assertVerdictCard(t, formBody, "survey_verdict_wear", "OK", "Нормальный износ")
+	assertVerdictCard(t, formBody, "survey_verdict_damage", "DMG", "Повреждение")
+	assertVerdictCard(t, formBody, "survey_verdict_bad_repair", "CHK", "Некачественный ремонт")
+	noscriptStart := strings.Index(formBody, "<noscript>")
+	noscriptEnd := strings.Index(formBody, "</noscript>")
+	if noscriptStart == -1 || noscriptEnd == -1 || noscriptEnd <= noscriptStart {
+		t.Fatalf("survey form missing noscript warning")
+	}
+	formStart, _, formEnd := surveyFormRange(t, formBody)
+	if noscriptStart <= formStart || noscriptStart >= formEnd {
+		t.Fatalf("survey noscript warning must be inside the survey form")
+	}
+	noscript := strings.ToLower(formBody[noscriptStart:noscriptEnd])
+	for _, want := range []string{"javascript", "csrf", "htmx"} {
+		if !strings.Contains(noscript, want) {
+			t.Errorf("survey noscript warning missing %q: %s", want, noscript)
+		}
+	}
+	if strings.Contains(formBody, `id="survey_error"`) || strings.Contains(formBody, `aria-describedby="survey_error"`) {
+		t.Errorf("survey success page must not render error markup")
 	}
 
 	fields := surveyFields(hidden, "damage", "SCF-10", "CEDEX-42", "Вмятина на двери")
@@ -491,14 +705,14 @@ func TestSurveyValidationErrorsPreserveInputAndRejectUnsafeUploads(t *testing.T)
 			fields:     surveyFields(hidden, "damage", "SCF-10", "C-1", "Описание без фото"),
 			photo:      nil,
 			wantStatus: http.StatusBadRequest,
-			wantBody:   []string{"Описание без фото", `value="damage" selected`, "SCF-10", "C-1", "Выберите фото"},
+			wantBody:   []string{"Описание без фото", `value="damage" checked`, "SCF-10", "C-1", "Выберите фото"},
 		},
 		{
 			name:       "heic rejected with clear message and preserved text",
 			fields:     surveyFields(hidden, "wear", "", "", "HEIC описание"),
 			photo:      &surveyUpload{field: "photo", filename: "photo.heic", contentType: "image/heic", data: surveyHEICBytes()},
 			wantStatus: http.StatusBadRequest,
-			wantBody:   []string{"HEIC описание", "HEIC", "JPEG"},
+			wantBody:   []string{"HEIC описание", "HEIC", "JPEG", `value="wear" checked`},
 		},
 		{
 			name:       "spoofed mime rejected and text preserved",
@@ -533,7 +747,7 @@ func TestSurveyValidationErrorsPreserveInputAndRejectUnsafeUploads(t *testing.T)
 			}(),
 			photo:      &surveyUpload{field: "photo", filename: "ok.jpg", contentType: "image/jpeg", data: jpegFixture},
 			wantStatus: http.StatusConflict,
-			wantBody:   []string{"Устаревшая форма", `value="bad_repair" selected`},
+			wantBody:   []string{"Устаревшая форма", `value="bad_repair" checked`},
 		},
 		{
 			name: "missing operation version rejected",
@@ -558,6 +772,7 @@ func TestSurveyValidationErrorsPreserveInputAndRejectUnsafeUploads(t *testing.T)
 					t.Errorf("response body missing %q; body=%s", want, body)
 				}
 			}
+			assertSurveyErrorContract(t, body)
 			if surveyStagingFileCount(t, env.photoDir) != 0 {
 				t.Fatal("failed survey left staging temp file")
 			}
