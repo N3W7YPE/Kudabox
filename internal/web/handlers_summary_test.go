@@ -146,6 +146,276 @@ func parseSummaryTiles(t *testing.T, body string) map[string]struct {
 	return out
 }
 
+var (
+	summaryImportantLinkPattern  = regexp.MustCompile(`(?s)<a([^>]*)>(.*?)</a>`)
+	summaryImportantHrefPattern  = regexp.MustCompile(`href="([^"]+)"`)
+	summaryImportantKeyPattern   = regexp.MustCompile(`data-important-key="([^"]+)"`)
+	summaryImportantCountPattern = regexp.MustCompile(`data-important-count="([0-9]+)"`)
+	summaryImportantLabelPattern = regexp.MustCompile(`(?s)class="important-now-label"[^>]*>(.*?)</span>`)
+	htmlTagPattern               = regexp.MustCompile(`<[^>]+>`)
+	summaryAsOfPattern           = regexp.MustCompile(`Рассчитано по снимку парка и сводке на <time datetime="([^"]+)">([^<]+)</time>`)
+)
+
+type parsedImportantItem struct {
+	Href  string
+	Label string
+	Count int
+}
+
+func parseSummaryImportantItems(t *testing.T, body string) map[string]parsedImportantItem {
+	t.Helper()
+	out := map[string]parsedImportantItem{}
+	for _, match := range summaryImportantLinkPattern.FindAllStringSubmatch(body, -1) {
+		attrs, inner := match[1], match[2]
+		keyMatch := summaryImportantKeyPattern.FindStringSubmatch(attrs)
+		if keyMatch == nil {
+			continue
+		}
+		hrefMatch := summaryImportantHrefPattern.FindStringSubmatch(attrs)
+		countMatch := summaryImportantCountPattern.FindStringSubmatch(attrs)
+		if hrefMatch == nil || countMatch == nil {
+			t.Fatalf("important item %q missing href or count attributes: %s", keyMatch[1], match[0])
+		}
+		count, err := strconv.Atoi(countMatch[1])
+		if err != nil {
+			t.Fatalf("parse important item count %q: %v", countMatch[1], err)
+		}
+		label := ""
+		if labelMatch := summaryImportantLabelPattern.FindStringSubmatch(inner); labelMatch != nil {
+			label = strings.TrimSpace(htmlTagPattern.ReplaceAllString(labelMatch[1], ""))
+		}
+		out[keyMatch[1]] = parsedImportantItem{
+			Href:  strings.ReplaceAll(hrefMatch[1], "&amp;", "&"),
+			Label: label,
+			Count: count,
+		}
+	}
+	return out
+}
+
+func TestBuildImportantItemsCountsLabelsHrefsAndPeriodLink(t *testing.T) {
+	snapshot := []fleetSnapshotRow{
+		{TechCondition: "awaiting_survey"},
+		{TechCondition: "damaged"},
+		{TechCondition: "damaged"},
+		{TechCondition: "ok"},
+	}
+	counts := map[domain.Bucket]int{
+		domain.BucketOnReview: 4,
+		domain.BucketInRepair: 2,
+	}
+	expense := summaryExpenseView{
+		Visible:      true,
+		From:         "2026-12-01",
+		To:           "2027-01-01",
+		PendingCount: 3,
+	}
+
+	items := buildImportantItems(snapshot, counts, expense, true)
+	want := []importantItem{
+		{Key: "on_review", Label: "контейнеры на сверке/конфликте", Count: 4, Href: "/containers?availability=on_review"},
+		{Key: "awaiting_survey", Label: "контейнеры, ждущие осмотра", Count: 1, Href: "/containers?tech=awaiting_survey"},
+		{Key: "damaged", Label: "повреждённые контейнеры", Count: 2, Href: "/containers?tech=damaged"},
+		{Key: "in_repair", Label: "контейнеры в ремонте", Count: 2, Href: "/containers?availability=in_repair"},
+		{Key: "repairs_pending", Label: "ремонты, ожидающие подтверждения доли, за выбранный период", Count: 3, Href: "/summary?from=2026-12-01&to=2027-01-01#summary-expenses-heading"},
+	}
+	if len(items) != len(want) {
+		t.Fatalf("buildImportantItems returned %d items, want %d: %+v", len(items), len(want), items)
+	}
+	for i := range want {
+		if items[i] != want[i] {
+			t.Errorf("item[%d] = %+v, want %+v", i, items[i], want[i])
+		}
+	}
+
+	// Zero buckets and zero pending repairs are omitted.
+	empty := buildImportantItems(nil, map[domain.Bucket]int{}, summaryExpenseView{PendingCount: 0}, true)
+	if len(empty) != 0 {
+		t.Fatalf("buildImportantItems with zero counts = %+v, want none", empty)
+	}
+
+	// Non-financial roles never receive repairs_pending.
+	hidden := buildImportantItems(nil, map[domain.Bucket]int{}, summaryExpenseView{PendingCount: 2}, false)
+	if len(hidden) != 0 {
+		t.Fatalf("buildImportantItems for non-finance role = %+v, want none", hidden)
+	}
+
+	// Empty period keeps the anchor without query parameters.
+	anchorOnly := buildImportantItems(nil, map[domain.Bucket]int{}, summaryExpenseView{PendingCount: 1}, true)
+	if len(anchorOnly) != 1 {
+		t.Fatalf("buildImportantItems pending only = %+v, want 1 item", anchorOnly)
+	}
+	if anchorOnly[0].Key != "repairs_pending" || anchorOnly[0].Href != "/summary#summary-expenses-heading" {
+		t.Errorf("empty-period pending item = %+v, want repairs_pending anchor /summary#summary-expenses-heading", anchorOnly[0])
+	}
+	if !strings.Contains(anchorOnly[0].Label, "за выбранный период") {
+		t.Errorf("pending repair label = %q, want explicit «за выбранный период»", anchorOnly[0].Label)
+	}
+}
+
+func TestSummaryImportantNowDeterministicItemsParityOverlapAndRoles(t *testing.T) {
+	pool := startWebTestDB(t)
+	env := newWebFixtureEnv(t, pool)
+	baseURL := startContainerTestServer(t, pool)
+	fact := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	kl := time.FixedZone("Europe/Kaliningrad", 2*60*60)
+
+	// Overlap A: pending review forces on_review while tech_condition is still awaiting_survey.
+	overlapReviewID, _ := createInventoryFixtureContainer(t, env, "CSQU3054383", "at_facility", &env.northID, "empty", "none", "", "awaiting_survey", fact)
+	insertReviewFixture(t, pool, overlapReviewID, env.dispatcherID, "pending", "important-overlap-review", nil)
+	// Damaged only.
+	createInventoryFixtureContainer(t, env, "CSQU3050080", "at_facility", &env.northID, "empty", "none", "", "damaged", fact.Add(time.Minute))
+	// Overlap C: damaged tech_condition plus active repair job -> damaged and in_repair.
+	overlapRepairID, _ := createInventoryFixtureContainer(t, env, "TGHU1234567", "at_facility", &env.northID, "empty", "none", "", "damaged", fact.Add(2*time.Minute))
+	insertActiveRepairFixture(t, pool, overlapRepairID, env.contractorID, env.terminalID, fact.Add(time.Hour))
+	// Awaiting survey only.
+	createInventoryFixtureContainer(t, env, "TESU0000001", "at_facility", &env.northID, "empty", "none", "", "awaiting_survey", fact.Add(3*time.Minute))
+	// Idle container also carrying one pending repair share for the selected period.
+	idleID, _ := createInventoryFixtureContainer(t, env, "TESU0000002", "at_facility", &env.northID, "full", "none", "", "ok", fact.Add(4*time.Minute))
+	completedAt := time.Date(2026, 12, 15, 12, 0, 0, 0, kl)
+	insertRepairFixture(t, pool, idleID, env.contractorID, env.terminalID, env.accountantID,
+		completedAt.Add(-24*time.Hour), completedAt, "ok", 300000, "ООО Компания",
+		repairInt64Ptr(200000), false, nil)
+
+	accountant := newBrowser()
+	loginClient(t, accountant, baseURL, "accountant", testDemoPassword)
+	dispatcher := newBrowser()
+	loginClient(t, dispatcher, baseURL, "dispatcher", testDemoPassword)
+	terminal := newBrowser()
+	loginClient(t, terminal, baseURL, "terminal", testDemoPassword)
+	leaseMgr := newBrowser()
+	loginClient(t, leaseMgr, baseURL, "lease_mgr", testDemoPassword)
+
+	period := "from=2026-12-01&to=2027-01-01"
+	resp, body := getWithClient(t, accountant, baseURL+"/summary?"+period)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("accountant GET /summary status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	for _, want := range []string{
+		`<section class="important-now"`,
+		`data-important-now`,
+		`aria-labelledby="important-now-heading"`,
+		`aria-describedby="important-now-hint"`,
+		`id="important-now-hint"`,
+		`id="important-now-heading"`,
+		"Что важно сейчас",
+		"пересекаться",
+		"не сумма уникальных контейнеров",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("summary important block missing %q", want)
+		}
+	}
+	asOf := summaryAsOfPattern.FindStringSubmatch(body)
+	if asOf == nil {
+		t.Errorf("summary important block missing neutral as-of caption with <time>: %s", body)
+	} else if strings.TrimSpace(asOf[1]) == "" || strings.TrimSpace(asOf[2]) == "" {
+		t.Errorf("summary important as-of time attributes empty: %+v", asOf)
+	}
+	for _, forbidden := range []string{"задаче 16", "задаче 13", "ИИ-объяснение появится", "TODO"} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("summary contains forbidden placeholder/task text %q", forbidden)
+		}
+	}
+
+	items := parseSummaryImportantItems(t, body)
+	if len(items) != 5 {
+		t.Fatalf("important items count = %d, want 5: %+v; body=%s", len(items), items, body)
+	}
+	wantItems := map[string]parsedImportantItem{
+		"on_review":       {Href: "/containers?availability=on_review", Label: "контейнеры на сверке/конфликте", Count: 1},
+		"awaiting_survey": {Href: "/containers?tech=awaiting_survey", Label: "контейнеры, ждущие осмотра", Count: 2},
+		"damaged":         {Href: "/containers?tech=damaged", Label: "повреждённые контейнеры", Count: 2},
+		"in_repair":       {Href: "/containers?availability=in_repair", Label: "контейнеры в ремонте", Count: 1},
+		"repairs_pending": {Href: "/summary?from=2026-12-01&to=2027-01-01#summary-expenses-heading", Label: "ремонты, ожидающие подтверждения доли, за выбранный период", Count: 1},
+	}
+	for key, want := range wantItems {
+		got, ok := items[key]
+		if !ok {
+			t.Errorf("important block missing item %q", key)
+			continue
+		}
+		if got != want {
+			t.Errorf("important item %s = %+v, want %+v", key, got, want)
+		}
+	}
+
+	// Parity with summary buckets, pending repairs and drilldown filters.
+	tiles := parseSummaryTiles(t, body)
+	for _, key := range []string{"on_review", "in_repair"} {
+		if items[key].Count != tiles[key].Count {
+			t.Errorf("important %s count = %d, summary bucket = %d", key, items[key].Count, tiles[key].Count)
+		}
+	}
+	if !strings.Contains(body, `data-pending-repair-count="1"`) {
+		t.Errorf("summary pending repair count marker missing")
+	}
+	for _, key := range []string{"on_review", "awaiting_survey", "damaged", "in_repair"} {
+		drillResp, drillBody := getWithClient(t, dispatcher, baseURL+items[key].Href)
+		if drillResp.StatusCode != http.StatusOK {
+			t.Fatalf("important drilldown %s (%s) status = %d, want 200", key, items[key].Href, drillResp.StatusCode)
+		}
+		displayed, rows, _ := parseRowCount(t, drillBody)
+		if displayed != items[key].Count || rows != items[key].Count {
+			t.Errorf("important drilldown %s displayed=%d rows=%d, want %d", key, displayed, rows, items[key].Count)
+		}
+	}
+	resp, repairPage := getWithClient(t, accountant, baseURL+strings.SplitN(items["repairs_pending"].Href, "#", 2)[0])
+	if resp.StatusCode != http.StatusOK || !strings.Contains(repairPage, `id="summary-expenses-heading"`) {
+		t.Errorf("repairs_pending target missing summary-expenses-heading anchor: status=%d", resp.StatusCode)
+	}
+
+	// Per-axis counts are not unique containers: A and C overlap across axes.
+	if !strings.Contains(body, `data-fleet-total="5"`) {
+		t.Errorf("summary fleet total marker mismatch, want 5")
+	}
+	containerItemsSum := items["on_review"].Count + items["awaiting_survey"].Count + items["damaged"].Count + items["in_repair"].Count
+	if containerItemsSum != 6 {
+		t.Errorf("per-axis container item sum = %d, want 6 (greater than 5 unique containers)", containerItemsSum)
+	}
+
+	// Non-financial roles see operational items but never repairs_pending.
+	for name, client := range map[string]*http.Client{"dispatcher": dispatcher, "terminal": terminal} {
+		_, roleBody := getWithClient(t, client, baseURL+"/summary?"+period)
+		roleItems := parseSummaryImportantItems(t, roleBody)
+		if _, ok := roleItems["repairs_pending"]; ok {
+			t.Errorf("%s summary must not show repairs_pending: %+v", name, roleItems)
+		}
+		for _, key := range []string{"on_review", "awaiting_survey", "damaged", "in_repair"} {
+			if roleItems[key].Count != items[key].Count {
+				t.Errorf("%s important %s count = %d, want %d", name, key, roleItems[key].Count, items[key].Count)
+			}
+		}
+	}
+	_, leaseBody := getWithClient(t, leaseMgr, baseURL+"/summary?"+period)
+	if _, ok := parseSummaryImportantItems(t, leaseBody)["repairs_pending"]; !ok {
+		t.Errorf("lease_manager summary missing repairs_pending")
+	}
+}
+
+func TestSummaryImportantNowEmptyFleet(t *testing.T) {
+	pool := startWebTestDB(t)
+	baseURL := startContainerTestServer(t, pool)
+
+	for _, username := range []string{"dispatcher", "accountant"} {
+		client := newBrowser()
+		loginClient(t, client, baseURL, username, testDemoPassword)
+		resp, body := getWithClient(t, client, baseURL+"/summary")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s GET /summary status = %d, want 200; body=%s", username, resp.StatusCode, body)
+		}
+		if !strings.Contains(body, `data-important-now`) || !strings.Contains(body, "Срочных пунктов нет") {
+			t.Errorf("%s empty-fleet summary missing important-now empty state: %s", username, body)
+		}
+		if strings.Contains(body, `data-important-key=`) || strings.Contains(body, `data-important-count=`) {
+			t.Errorf("%s empty-fleet summary rendered zero-count important items: %s", username, body)
+		}
+		if !strings.Contains(body, "Что важно сейчас") || summaryAsOfPattern.FindStringSubmatch(body) == nil {
+			t.Errorf("%s empty-fleet summary missing important heading or as-of caption", username)
+		}
+	}
+}
+
 func TestSummaryBucketsDrilldownParityAndAsOfSnapshot(t *testing.T) {
 	pool := startWebTestDB(t)
 	env := newWebFixtureEnv(t, pool)

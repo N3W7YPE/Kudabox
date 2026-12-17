@@ -213,6 +213,10 @@ func TestStylesDefineContractClasses(t *testing.T) {
 		".status-badge",
 		".row-review",
 		".important-now",
+		".important-now-list",
+		".important-now-item",
+		".important-now-label",
+		".important-now-as-of",
 		".mobile-bottom-nav",
 		".login-form",
 		".app-shell",
@@ -227,6 +231,16 @@ func TestStylesDefineContractClasses(t *testing.T) {
 			t.Errorf("styles.css missing rule for %s", selector)
 		}
 	}
+	importantItemLink := cssDeclarationBlock(t, css, ".important-now-item a")
+	if !regexp.MustCompile(`(?i)min-height\s*:\s*44px`).MatchString(importantItemLink) {
+		t.Errorf(".important-now-item a must keep a 44px target; got %q", strings.TrimSpace(importantItemLink))
+	}
+	importantBlock := cssDeclarationBlock(t, css, ".important-now")
+	for _, token := range []string{"var(--bg-surface)", "var(--border-subtle)", "var(--accent)"} {
+		if !strings.Contains(importantBlock, token) {
+			t.Errorf(".important-now must use design token %s; got %q", token, strings.TrimSpace(importantBlock))
+		}
+	}
 
 	dispatcher := newBrowser()
 	loginClient(t, dispatcher, baseURL, "dispatcher", testDemoPassword)
@@ -234,9 +248,14 @@ func TestStylesDefineContractClasses(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /summary status = %d, want 200; body=%s", resp.StatusCode, body)
 	}
-	for _, class := range []string{"summary-page", "summary-tile-list", "summary-tile"} {
+	for _, class := range []string{"summary-page", "summary-buckets", "summary-tile-list", "summary-tile", "important-now"} {
 		if !htmlHasClass(body, class) {
 			t.Errorf("GET /summary markup missing class %q", class)
+		}
+	}
+	for _, marker := range []string{`data-important-now`, `aria-labelledby="important-now-heading"`, `aria-describedby="important-now-hint"`} {
+		if !strings.Contains(body, marker) {
+			t.Errorf("GET /summary markup missing %s", marker)
 		}
 	}
 }
