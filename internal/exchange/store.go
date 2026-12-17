@@ -1,6 +1,7 @@
 package exchange
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -157,7 +159,7 @@ func (s *Service) sendLive(ctx context.Context, rec Record, payload AccrualPaylo
 		return createObs, err
 	}
 	if err := s.liveClient.Post(ctx, doc.RefKey); err != nil {
-		return preserveLiveDocOnFailure(Observation{}, doc, err, DocumentPending), err
+		return preserveLiveDocOnFailure(Observation{ResponsePayload: createObs.ResponsePayload}, doc, err, DocumentPending), err
 	}
 	_, readObs, readErr := s.liveClient.ReadByRefKey(ctx, doc.RefKey)
 	if readErr != nil {
@@ -299,6 +301,112 @@ WHERE accrual_id = ANY($1)`, accrualIDs)
 	return res, rows.Err()
 }
 
+// DetailsByAccrualIDs loads exchange records, request payloads and history
+// attempts for the given accruals in a constant number of batched queries.
+// History rows are ordered by observed_at, id; payloads are for financial-role
+// HTML rendering and are excluded from JSON encoding.
+func (s *Service) DetailsByAccrualIDs(ctx context.Context, accrualIDs []int64) (map[int64]ExchangeDetails, error) {
+	res := make(map[int64]ExchangeDetails, len(accrualIDs))
+	if s == nil || s.pool == nil || len(accrualIDs) == 0 {
+		return res, nil
+	}
+
+	rows, err := s.pool.Query(ctx, `
+SELECT
+    r.accrual_id, r.id, r.external_id, r.mode, r.correlation_id, r.request_hash,
+    r.transport_state, r.document_state,
+    COALESCE(r.first_invoice_number, ''), COALESCE(r.first_ref_key, ''), r.first_observed_at,
+    COALESCE(r.current_invoice_number, ''), COALESCE(r.current_ref_key, ''),
+    (SELECT count(*) FROM exchange_record_history h WHERE h.exchange_record_id = r.id),
+    r.request_payload
+FROM exchange_records r
+WHERE r.accrual_id = ANY($1)`, accrualIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list exchange details: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			accrualID int64
+			recordID  int64
+			rec       Record
+			modeStr   string
+			tsStr     string
+			dsStr     string
+			request   []byte
+		)
+		if err := rows.Scan(
+			&accrualID, &recordID, &rec.ExternalID, &modeStr, &rec.CorrelationID, &rec.PayloadHash,
+			&tsStr, &dsStr,
+			&rec.FirstObservedInvoiceNumber, &rec.FirstObservedRefKey, &rec.FirstObservedAt,
+			&rec.CurrentInvoiceNumber, &rec.CurrentRefKey,
+			&rec.OperationVersion,
+			&request,
+		); err != nil {
+			return nil, fmt.Errorf("scan exchange details: %w", err)
+		}
+		rec.AccrualID = accrualID
+		rec.Mode = Mode(modeStr)
+		rec.TransportState = TransportState(tsStr)
+		rec.DocumentState = DocumentState(dsStr)
+		res[accrualID] = ExchangeDetails{
+			Record:         rec,
+			RequestPayload: append([]byte(nil), request...),
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+
+	historyRows, err := s.pool.Query(ctx, `
+SELECT
+    r.accrual_id, h.observed_at, h.transport_state, h.document_state,
+    COALESCE(h.invoice_number, ''), COALESCE(h.ref_key, ''), COALESCE(h.correlation_id, ''),
+    COALESCE(h.response_payload::text, '')
+FROM exchange_record_history h
+JOIN exchange_records r ON r.id = h.exchange_record_id
+WHERE r.accrual_id = ANY($1)
+ORDER BY h.observed_at, h.id`, accrualIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list exchange history details: %w", err)
+	}
+	defer historyRows.Close()
+
+	for historyRows.Next() {
+		var (
+			accrualID   int64
+			row         ExchangeHistoryRow
+			tsStr       string
+			dsStr       string
+			payloadText string
+		)
+		if err := historyRows.Scan(
+			&accrualID, &row.ObservedAt, &tsStr, &dsStr,
+			&row.InvoiceNumber, &row.RefKey, &row.CorrelationID,
+			&payloadText,
+		); err != nil {
+			return nil, fmt.Errorf("scan exchange history details: %w", err)
+		}
+		row.TransportState = TransportState(tsStr)
+		row.DocumentState = DocumentState(dsStr)
+		if payloadText != "" {
+			row.ResponsePayload = []byte(payloadText)
+		}
+		details, ok := res[accrualID]
+		if !ok {
+			continue
+		}
+		details.History = append(details.History, row)
+		res[accrualID] = details
+	}
+	if err := historyRows.Err(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
 func currentExchangeVersionTx(ctx context.Context, tx pgx.Tx, accrualID int64) (int64, error) {
 	var version int64
 	if err := tx.QueryRow(ctx, `
@@ -429,8 +537,8 @@ WHERE id = $2`, string(claimTS), existingID); err != nil {
 		if _, err := tx.Exec(ctx, `
 INSERT INTO exchange_record_history (
     exchange_record_id, transport_state, document_state,
-    invoice_number, ref_key, correlation_id
-) VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), $6)`,
+    invoice_number, ref_key, correlation_id, response_payload
+) VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), $6, NULL)`,
 			existingID,
 			string(claimTS),
 			string(existing.DocumentState),
@@ -525,8 +633,8 @@ RETURNING id`,
 
 	if _, err := tx.Exec(ctx, `
 INSERT INTO exchange_record_history (
-    exchange_record_id, transport_state, document_state, correlation_id
-) VALUES ($1, 'request_in_progress', 'unknown', $2)`,
+    exchange_record_id, transport_state, document_state, correlation_id, response_payload
+) VALUES ($1, 'request_in_progress', 'unknown', $2, NULL)`,
 		exchangeID, corrID,
 	); err != nil {
 		return Record{}, AccrualPayload{}, fmt.Errorf("insert initial exchange history: %w", err)
@@ -609,17 +717,22 @@ WHERE id = $9`,
 		return Record{}, fmt.Errorf("update exchange_records: %w", err)
 	}
 
+	var responsePayloadArg any
+	if normalized := normalizeResponsePayload(obs.ResponsePayload); normalized != nil {
+		responsePayloadArg = normalized
+	}
 	if _, err := tx.Exec(ctx, `
 INSERT INTO exchange_record_history (
     exchange_record_id, transport_state, document_state,
-    invoice_number, ref_key, correlation_id
-) VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), $6)`,
+    invoice_number, ref_key, correlation_id, response_payload
+) VALUES ($1, $2, $3, NULLIF($4, ''), NULLIF($5, ''), $6, $7)`,
 		exchangeID,
 		string(next.TransportState),
 		string(next.DocumentState),
 		next.CurrentInvoiceNumber,
 		next.CurrentRefKey,
 		next.CorrelationID,
+		responsePayloadArg,
 	); err != nil {
 		return Record{}, fmt.Errorf("append exchange_record_history: %w", err)
 	}
@@ -667,4 +780,63 @@ func newCorrelationID(accrualID int64) string {
 	var buf [6]byte
 	_, _ = rand.Read(buf[:])
 	return fmt.Sprintf("exch-%d-%s", accrualID, strings.ToLower(hex.EncodeToString(buf[:])))
+}
+
+// normalizeResponsePayload keeps a JSON object body verbatim and wraps any
+// non-JSON, array or scalar body into {"raw":"<bounded>"} so the history CHECK
+// (jsonb_typeof = object OR NULL) always holds. Empty bodies are stored as NULL.
+func normalizeResponsePayload(raw []byte) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if len(trimmed) > ResponsePayloadLimit {
+		trimmed = truncateUTF8Bytes(trimmed, ResponsePayloadLimit)
+	}
+	if len(trimmed) > 0 && trimmed[0] == '{' && utf8.Valid(trimmed) && json.Valid(trimmed) {
+		return append([]byte(nil), trimmed...)
+	}
+	return wrapRawResponsePayload(trimmed)
+}
+
+func wrapRawResponsePayload(raw []byte) []byte {
+	raw = truncateUTF8Bytes(raw, ResponsePayloadLimit)
+	marshal := func(b []byte) []byte {
+		out, _ := json.Marshal(map[string]string{"raw": string(b)})
+		return out
+	}
+	out := marshal(raw)
+	if len(out) <= ResponsePayloadLimit {
+		return out
+	}
+	lo, hi := 0, len(raw)
+	var best []byte
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		candidate := marshal(truncateUTF8Bytes(raw, mid))
+		if len(candidate) <= ResponsePayloadLimit {
+			best = candidate
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best == nil {
+		best = marshal(nil)
+	}
+	return best
+}
+
+func truncateUTF8Bytes(raw []byte, limit int) []byte {
+	if limit <= 0 {
+		return nil
+	}
+	if len(raw) <= limit {
+		return raw
+	}
+	cut := limit
+	for i := 0; i < 3 && cut > 0 && cut < len(raw) && !utf8.RuneStart(raw[cut]); i++ {
+		cut--
+	}
+	return raw[:cut]
 }

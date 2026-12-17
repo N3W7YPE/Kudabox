@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -25,8 +26,31 @@ import (
 //go:embed templates/layout.html templates/accruals.html
 var leaseTemplateFiles embed.FS
 
-var accrualsTemplate = template.Must(template.ParseFS(
-	leaseTemplateFiles, "templates/layout.html", "templates/accruals.html"))
+var accrualsTemplate = template.Must(template.New("accruals").Funcs(template.FuncMap{
+	"prettyJSON":       prettyJSONDocument,
+	"transportLabel":   transportStatusRussian,
+	"documentLabel":    documentStatusRussian,
+	"formatObservedAt": formatObservedAt,
+}).ParseFS(leaseTemplateFiles, "templates/layout.html", "templates/accruals.html"))
+
+func prettyJSONDocument(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, trimmed, "", "  "); err != nil {
+		return string(trimmed)
+	}
+	return buf.String()
+}
+
+func formatObservedAt(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format("2006-01-02 15:04:05 UTC")
+}
 
 type leaseHandlers struct {
 	db       *pgxpool.Pool
@@ -93,6 +117,7 @@ type accrualRowView struct {
 	DocumentStatusLabel  string
 	FirstInvoiceNumber   string
 	CurrentInvoiceNumber string
+	Details              *exchange.ExchangeDetails
 }
 
 type accrualsPageData struct {
@@ -352,10 +377,12 @@ func (h *leaseHandlers) renderAccrualsPage(w http.ResponseWriter, r *http.Reques
 	for _, a := range list {
 		ids = append(ids, a.ID)
 	}
-	exMap := map[int64]exchange.Record{}
-	if h.exchange != nil && len(ids) > 0 {
-		if loaded, err := h.exchange.ListByAccrualIDs(r.Context(), ids); err == nil {
-			exMap = loaded
+	detailsMap := map[int64]exchange.ExchangeDetails{}
+	financial := Can(role, ActionReadAccrual) &&
+		FieldVisible(role, FieldMoney) && FieldVisible(role, FieldTotalMinor)
+	if financial && h.exchange != nil && len(ids) > 0 {
+		if loaded, err := h.exchange.DetailsByAccrualIDs(r.Context(), ids); err == nil {
+			detailsMap = loaded
 		}
 	}
 
@@ -406,7 +433,8 @@ func (h *leaseHandlers) renderAccrualsPage(w http.ResponseWriter, r *http.Reques
 			IssueEventID:    issueID,
 			ReturnEventID:   returnID,
 		}
-		if ex, ok := exMap[a.ID]; ok {
+		if details, ok := detailsMap[a.ID]; ok {
+			ex := details.Record
 			row.HasExchange = true
 			row.ExchangeMode = string(ex.Mode)
 			row.CorrelationID = ex.CorrelationID
@@ -415,6 +443,8 @@ func (h *leaseHandlers) renderAccrualsPage(w http.ResponseWriter, r *http.Reques
 			row.FirstInvoiceNumber = ex.FirstObservedInvoiceNumber
 			row.CurrentInvoiceNumber = ex.CurrentInvoiceNumber
 			row.OperationVersion = ex.OperationVersion
+			detailsCopy := details
+			row.Details = &detailsCopy
 		}
 		rows = append(rows, row)
 	}

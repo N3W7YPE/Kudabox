@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 
 	"kudabox/internal/containers"
 	"kudabox/internal/domain"
+	"kudabox/internal/exchange"
 )
 
 func TestLeaseRBACBoundaries(t *testing.T) {
@@ -232,6 +234,129 @@ func TestAccrualsTemplateRendersFilters(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("accruals page missing %q", want)
 		}
+	}
+}
+
+func TestAccrualsTemplateRendersCardBreakdownAndExchangePayloads(t *testing.T) {
+	var buf bytes.Buffer
+	err := accrualsTemplate.ExecuteTemplate(&buf, "layout", accrualsPageData{
+		Title:           "Начисления — Kudabox",
+		RoleLabel:       "Бухгалтер",
+		IntegrationMode: "mock",
+		CanExchange:     true,
+		CSRFToken:       "csrf-tok",
+		FormToken:       "form-tok",
+		Accruals: []accrualRowView{{
+			ID:                   7,
+			Number:               "A-0007",
+			Kind:                 "ORIGINAL",
+			KindLabel:            "Исходное",
+			ContainerNumber:      "CSQU3054383",
+			Lessee:               "ООО Демо",
+			PeriodText:           "2026-12-03 — 2026-12-10 (до возврата)",
+			PaidDays:             5,
+			FreeDaysApplied:      2,
+			RateText:             "1200,00 ₽",
+			BaseText:             "6000,00 ₽",
+			VatText:              "1320,00 ₽",
+			TotalText:            "7320,00 ₽",
+			TotalMinor:           732000,
+			CanSendExchange:      true,
+			OperationVersion:     2,
+			DayRule:              "return_day_free",
+			DayRuleLabel:         "День возврата не оплачивается",
+			VatMode:              "vat_on_top",
+			VatModeLabel:         "НДС сверху",
+			TermsVersion:         "demo-return-day-free-v1",
+			IssueEventID:         11,
+			ReturnEventID:        12,
+			HasExchange:          true,
+			ExchangeMode:         "mock",
+			CorrelationID:        "exch-7-abcdef",
+			TransportStatusLabel: "Документ получен",
+			DocumentStatusLabel:  "Выставлен",
+			FirstInvoiceNumber:   "DEMO-0007",
+			CurrentInvoiceNumber: "DEMO-0007",
+			Details: &exchange.ExchangeDetails{
+				Record: exchange.Record{
+					AccrualID:            7,
+					ExternalID:           "accrual-7",
+					Mode:                 exchange.ModeMock,
+					CorrelationID:        "exch-7-abcdef",
+					TransportState:       exchange.TransportDocumentKnown,
+					DocumentState:        exchange.DocumentIssued,
+					CurrentInvoiceNumber: "DEMO-0007",
+				},
+				RequestPayload: []byte(`{"externalId":"accrual-7","containerNumber":"CSQU3054383"}`),
+				History: []exchange.ExchangeHistoryRow{
+					{
+						ObservedAt:     time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC),
+						TransportState: exchange.TransportRequestInProgress,
+						DocumentState:  exchange.DocumentUnknown,
+						CorrelationID:  "exch-7-abcdef",
+					},
+					{
+						ObservedAt:      time.Date(2026, 12, 17, 10, 1, 0, 0, time.UTC),
+						TransportState:  exchange.TransportDocumentKnown,
+						DocumentState:   exchange.DocumentIssued,
+						InvoiceNumber:   "DEMO-0007",
+						RefKey:          "mock-invoice-0007",
+						CorrelationID:   "exch-7-abcdef",
+						ResponsePayload: []byte(`{"mode":"mock","documentStatus":"issued","note":"<script>alert(1)</script>"}`),
+					},
+				},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("render accruals template: %v", err)
+	}
+	body := buf.String()
+	for _, want := range []string{
+		`<article class="accrual-card"`,
+		`data-integration-mode="mock"`,
+		`data-exchange-mode="mock"`,
+		`badge-mock`,
+		`A-0007`,
+		`2026-12-03 — 2026-12-10 (до возврата)`,
+		`5 / 2`,
+		`1200,00 ₽`,
+		`6000,00 ₽`,
+		`1320,00 ₽`,
+		`7320,00 ₽`,
+		`#event-11`,
+		`#event-12`,
+		`Выставлен`,
+		`Документ получен`,
+		`Счёт: DEMO-0007`,
+		`exch-7-abcdef`,
+		`<details>`,
+		`Запрос в 1С (request_payload)`,
+		`Ответ 1С (response_payload)`,
+		`ответ не сохранён`,
+		`action="/accruals/7/exchange/send"`,
+		`action="/accruals/7/exchange/refresh"`,
+		`Обновить статус`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("accruals card missing %q", want)
+		}
+	}
+	if strings.Contains(body, "<script>alert(1)</script>") {
+		t.Errorf("response payload was not HTML-escaped")
+	}
+	if strings.Contains(body, "<style") || regexp.MustCompile(`(?i)\sstyle\s*=`).MatchString(body) {
+		t.Errorf("accruals card contains inline style markup")
+	}
+	unescaped := html.UnescapeString(body)
+	if !strings.Contains(unescaped, "{\n  \"externalId\": \"accrual-7\"") {
+		t.Errorf("request payload not pretty-printed in <details>: %s", unescaped)
+	}
+	if !strings.Contains(unescaped, "\"documentStatus\": \"issued\"") {
+		t.Errorf("response payload not pretty-printed in <details>")
+	}
+	if strings.Count(body, "<details>") < 2 {
+		t.Errorf("expected request and response payload <details> blocks, got %d", strings.Count(body, "<details>"))
 	}
 }
 

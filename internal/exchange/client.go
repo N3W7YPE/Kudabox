@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Mode задает явный режим интеграции с 1С на старте приложения.
@@ -174,6 +175,29 @@ type Record struct {
 	History                    []HistoryEntry
 }
 
+// ExchangeHistoryRow is a view of one append-only exchange history attempt.
+// ResponsePayload is only rendered in financial-role HTML, never in JSON APIs.
+type ExchangeHistoryRow struct {
+	ObservedAt      time.Time
+	TransportState  TransportState
+	DocumentState   DocumentState
+	InvoiceNumber   string
+	RefKey          string
+	CorrelationID   string
+	ResponsePayload []byte `json:"-"`
+}
+
+// ExchangeDetails is a batched financial view of an exchange record, request
+// payload and sorted history attempts for HTML rendering only.
+type ExchangeDetails struct {
+	Record         Record
+	History        []ExchangeHistoryRow
+	RequestPayload []byte `json:"-"`
+}
+
+// ResponsePayloadLimit bounds the HTTP response bytes captured for an observation.
+const ResponsePayloadLimit = 64 * 1024
+
 // Observation описывает результат одного сетевого запроса или сверки статуса.
 type Observation struct {
 	ObservedAt      time.Time
@@ -185,6 +209,24 @@ type Observation struct {
 	MachineCode     string
 	Replay          bool
 	RetryWindowNote string
+	ResponsePayload []byte
+}
+
+func boundedResponsePayload(raw []byte) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	bounded := raw
+	if len(bounded) > ResponsePayloadLimit {
+		bounded = truncateUTF8Bytes(bounded, ResponsePayloadLimit)
+	}
+	if !utf8.Valid(bounded) {
+		bounded = bytes.ToValidUTF8(bounded, []byte("\uFFFD"))
+		if len(bounded) > ResponsePayloadLimit {
+			bounded = truncateUTF8Bytes(bounded, ResponsePayloadLimit)
+		}
+	}
+	return append([]byte(nil), bounded...)
 }
 
 func transportRank(s TransportState) int {
@@ -385,6 +427,7 @@ func (c *MockClient) Send(ctx context.Context, idemKey, corrID string, payload A
 		MachineCode:     decoded.Code,
 		Replay:          decoded.Replay,
 		RetryWindowNote: decoded.RetryWindowNote,
+		ResponsePayload: boundedResponsePayload(raw),
 	}
 
 	switch resp.StatusCode {
@@ -431,19 +474,21 @@ func (c *MockClient) RefreshStatus(ctx context.Context, externalID string) (Obse
 
 	if resp.StatusCode == http.StatusNotFound {
 		return Observation{
-			ObservedAt:     time.Now().UTC(),
-			Source:         "mock1c",
-			TransportState: TransportNeedsReconciliation,
-			DocumentState:  DocumentMissing,
-			MachineCode:    "not_found",
+			ObservedAt:      time.Now().UTC(),
+			Source:          "mock1c",
+			TransportState:  TransportNeedsReconciliation,
+			DocumentState:   DocumentMissing,
+			MachineCode:     "not_found",
+			ResponsePayload: boundedResponsePayload(raw),
 		}, ErrRemoteNotFound
 	}
 	if resp.StatusCode != http.StatusOK {
 		return Observation{
-			ObservedAt:     time.Now().UTC(),
-			Source:         "mock1c",
-			TransportState: TransportNeedsReconciliation,
-			MachineCode:    decoded.Code,
+			ObservedAt:      time.Now().UTC(),
+			Source:          "mock1c",
+			TransportState:  TransportNeedsReconciliation,
+			MachineCode:     decoded.Code,
+			ResponsePayload: boundedResponsePayload(raw),
 		}, fmt.Errorf("%w: mock1c refresh HTTP %d", ErrNeedsReconciliation, resp.StatusCode)
 	}
 
@@ -460,6 +505,7 @@ func (c *MockClient) RefreshStatus(ctx context.Context, externalID string) (Obse
 		RefKey:          firstNonEmpty(decoded.CurrentRefKey, decoded.FirstObservedRefKey),
 		MachineCode:     decoded.Code,
 		RetryWindowNote: decoded.RetryWindowNote,
+		ResponsePayload: boundedResponsePayload(raw),
 	}, nil
 }
 

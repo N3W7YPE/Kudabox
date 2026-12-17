@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -316,6 +317,174 @@ func formFieldForAction(t *testing.T, body, actionPath, fieldName string) string
 		t.Fatalf("form with action %q not found in body", actionPath)
 	}
 	return hiddenInputValue(t, m[1], fieldName)
+}
+
+func TestAccrualsPageShowsExchangeHistoryAndPayloadsOnlyForFinancialRoles(t *testing.T) {
+	pool := startWebTestDB(t)
+	ctx := context.Background()
+	accrualID := seedAccrualForWebExchange(t, pool, "CSQU3054383", 120000,
+		time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC),
+		time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC))
+
+	fakeMock := newFakeMock1CForWeb()
+	mockSrv := httptest.NewServer(fakeMock.handler())
+	defer mockSrv.Close()
+
+	exSvc, err := exchange.NewService(pool, exchange.Config{
+		Mode:    exchange.ModeMock,
+		MockURL: mockSrv.URL,
+	})
+	if err != nil {
+		t.Fatalf("exchange.NewService: %v", err)
+	}
+	baseURL := startExchangeTestServer(t, pool, exSvc)
+
+	acc := newBrowser()
+	loginClient(t, acc, baseURL, "accountant", testDemoPassword)
+	csrf := sessionCSRFForUser(t, pool, "accountant")
+
+	sendPath := "/accruals/" + strconv.FormatInt(accrualID, 10) + "/exchange/send"
+	refreshPath := "/accruals/" + strconv.FormatInt(accrualID, 10) + "/exchange/refresh"
+	filterURL := baseURL + "/accruals?container=CSQU3054383"
+
+	// Before send: responsive card shows breakdown and explicit not-sent state.
+	resp, initialBody := getWithClient(t, acc, filterURL)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("initial GET /accruals status = %d, want 200", resp.StatusCode)
+	}
+	for _, want := range []string{
+		`class="accrual-card"`,
+		`Не отправлялось`,
+		`2026-12-03 — 2026-12-10 (до возврата)`,
+		`5 / 2`,
+		`1200,00 ₽`,
+		`6000,00 ₽`,
+		`1320,00 ₽`,
+		`7320,00 ₽`,
+		`action="` + sendPath + `"`,
+	} {
+		if !strings.Contains(initialBody, want) {
+			t.Fatalf("initial GET /accruals missing %q", want)
+		}
+	}
+	if strings.Contains(initialBody, "request_payload") || strings.Contains(initialBody, "response_payload") {
+		t.Fatalf("unsent accrual rendered exchange payload blocks")
+	}
+
+	sendVersion := formFieldForAction(t, initialBody, sendPath, "operation_version")
+	sendFormToken := formFieldForAction(t, initialBody, sendPath, "form_token")
+	resp = postForm(t, acc, baseURL+sendPath, url.Values{
+		"csrf_token":        {csrf},
+		"operation_version": {sendVersion},
+		"form_token":        {sendFormToken},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("valid send status = %d, want 303", resp.StatusCode)
+	}
+
+	rec, err := exSvc.GetByAccrualID(ctx, accrualID)
+	if err != nil {
+		t.Fatalf("GetByAccrualID: %v", err)
+	}
+	if rec.CorrelationID == "" {
+		t.Fatalf("exchange correlation id is empty")
+	}
+
+	resp, afterSendBody := getWithClient(t, acc, filterURL)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /accruals after send status = %d, want 200", resp.StatusCode)
+	}
+	for _, want := range []string{
+		`data-integration-mode="mock"`,
+		`class="accrual-card"`,
+		`data-exchange-mode="mock"`,
+		`badge-mock`,
+		`Выставлен`,
+		`Документ получен`,
+		`Режим: mock`,
+		`Счёт: DEMO-0001`,
+		rec.CorrelationID,
+		`<details>`,
+		`Запрос в 1С (request_payload)`,
+		`Ответ 1С (response_payload)`,
+		`ответ не сохранён`,
+		`action="` + refreshPath + `"`,
+		`Обновить статус`,
+	} {
+		if !strings.Contains(afterSendBody, want) {
+			t.Fatalf("GET /accruals after send missing %q", want)
+		}
+	}
+	if !regexp.MustCompile(`Счёт: DEMO-[^< (]+`).MatchString(afterSendBody) {
+		t.Fatalf("smoke invoice extraction pattern «Счёт: DEMO-…» not found")
+	}
+	unescapedSend := html.UnescapeString(afterSendBody)
+	for _, want := range []string{
+		"\n  \"",
+		`"externalId": "accrual-`,
+		`"containerNumber": "CSQU3054383"`,
+		`"documentStatus": "issued"`,
+		`"correlationId": "` + rec.CorrelationID + `"`,
+	} {
+		if !strings.Contains(unescapedSend, want) {
+			t.Fatalf("GET /accruals after send missing pretty payload content %q", want)
+		}
+	}
+
+	refreshVersion := formFieldForAction(t, afterSendBody, refreshPath, "operation_version")
+	refreshFormToken := formFieldForAction(t, afterSendBody, refreshPath, "form_token")
+	resp = postForm(t, acc, baseURL+refreshPath, url.Values{
+		"csrf_token":        {csrf},
+		"operation_version": {refreshVersion},
+		"form_token":        {refreshFormToken},
+	})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("valid refresh status = %d, want 303", resp.StatusCode)
+	}
+
+	resp, finalBody := getWithClient(t, acc, filterURL)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /accruals after refresh status = %d, want 200", resp.StatusCode)
+	}
+	if strings.Count(finalBody, "<details>") < 3 {
+		t.Fatalf("final /accruals expected request + 2 response payload <details>, got %d", strings.Count(finalBody, "<details>"))
+	}
+	if strings.Count(finalBody, "Ответ 1С (response_payload)") < 2 {
+		t.Fatalf("final /accruals expected 2 response payload entries, got %d", strings.Count(finalBody, "Ответ 1С (response_payload)"))
+	}
+
+	// Legacy/NULL response_payload rows show «ответ не сохранён».
+	var nullResponses int
+	if err := pool.QueryRow(ctx, `
+SELECT count(*)
+FROM exchange_record_history h
+JOIN exchange_records r ON r.id = h.exchange_record_id
+WHERE r.accrual_id = $1 AND h.response_payload IS NULL`, accrualID).Scan(&nullResponses); err != nil {
+		t.Fatalf("count NULL response_payload rows: %v", err)
+	}
+	if nullResponses == 0 {
+		t.Fatalf("expected initial claim history row with NULL response_payload")
+	}
+	if !strings.Contains(finalBody, "ответ не сохранён") {
+		t.Fatalf("final /accruals missing «ответ не сохранён» for NULL response_payload row")
+	}
+
+	// Non-financial roles keep getting 403 and never receive payload content.
+	for _, username := range []string{"dispatcher", "terminal"} {
+		client := newBrowser()
+		loginClient(t, client, baseURL, username, testDemoPassword)
+		resp, deniedBody := getWithClient(t, client, filterURL)
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s GET /accruals status = %d, want 403", username, resp.StatusCode)
+		}
+		for _, forbidden := range []string{"request_payload", "response_payload", rec.CorrelationID} {
+			if strings.Contains(deniedBody, forbidden) {
+				t.Fatalf("%s 403 /accruals body leaked %q", username, forbidden)
+			}
+		}
+	}
 }
 
 func TestExchangeHTTPFlowZeroAccrualTokensStaleNotFoundAndPayloadMismatch(t *testing.T) {
