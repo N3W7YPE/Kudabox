@@ -63,6 +63,27 @@
   </div>
 </form>
 
+{{if .Shell.IncludeScanJS}}
+<form class="scan-form" method="post" action="/containers/scan" enctype="multipart/form-data" hx-post="/containers/scan" hx-encoding="multipart/form-data" hx-headers='{"X-CSRF-Token":"{{.Shell.CSRFToken}}"}' hx-target="#scan-result" hx-swap="innerHTML">
+  <input type="hidden" name="csrf_token" value="{{.Shell.CSRFToken}}">
+  <div class="field scan-photo-field">
+    <label for="scan_photo">Фото номера контейнера</label>
+    <input id="scan_photo" name="photo" type="file" accept="image/jpeg,image/png" required>
+    <p class="hint">JPEG или PNG, до 10 МБ. Фото не сохраняется.</p>
+  </div>
+  <div class="field scan-camera-field">
+    <label for="scan_photo_camera">Сделать фото камерой</label>
+    <input id="scan_photo_camera" type="file" capture="environment" accept="image/jpeg,image/png">
+    <p class="hint">На телефоне откроется камера; снимок переносится в основное поле.</p>
+  </div>
+  <div class="scan-actions">
+    <button type="submit" class="primary">Сканировать номер</button>
+  </div>
+  <noscript><p class="noscript-warning">Для отправки фото нужен JavaScript: заголовок X-CSRF-Token добавляет htmx, а фото с камеры переносится в основное поле скриптом scan.js. Включите JavaScript.</p></noscript>
+  <div id="scan-result" aria-live="polite">{{template "scan_result" .}}</div>
+</form>
+{{end}}
+
 {{if .Chips}}
 <ul class="chips" aria-label="Активные фильтры">
   {{range .Chips}}
@@ -136,3 +157,33 @@
 </section>
 {{end}}
 {{end}}
+
+{{define "scan_result"}}{{with .ScanResult}}
+<div class="scan-result" data-scan-result>
+  {{if .Error}}
+  <p class="scan-error" role="alert">{{.Error}}</p>
+  {{else if .NoCandidates}}
+  <p class="scan-notice">Номер не распознан. Введите номер вручную.</p>
+  {{else}}
+  <p class="scan-summary">Кандидаты номера:</p>
+  <ul class="scan-candidates">
+    {{range .Candidates}}
+    <li class="scan-candidate" data-scan-candidate="{{.Normalized}}">
+      <p class="scan-number">Номер: {{.Normalized}}</p>
+      <p class="scan-marks">
+        <span class="status-badge {{if .ValidFormat}}status-ok{{else}}status-danger{{end}}">{{if .ValidFormat}}формат ISO 6346 подтверждён{{else}}формат ISO 6346 не подтверждён{{end}}</span>
+        <span class="status-badge {{if .ValidCheckDigit}}status-ok{{else}}status-danger{{end}}">{{if .ValidCheckDigit}}контрольная цифра пройдена{{else}}контрольная цифра не пройдена{{end}}</span>
+      </p>
+      {{if .HomoglyphWarning}}<p class="scan-warning" role="status">Обнаружены кириллические омоглифы — проверьте номер вручную.</p>{{end}}
+      {{if .CanSearch}}
+      <a class="button-link primary scan-substitute" href="{{.SearchURL}}">Подставить в поиск</a>
+      {{else}}
+      <p class="scan-manual">Введите номер вручную.</p>
+      {{end}}
+    </li>
+    {{end}}
+  </ul>
+  {{end}}
+  <p class="muted scan-hint">Фото не сохраняется; события и записи не создаются автоматически.</p>
+</div>
+{{end}}{{end}}

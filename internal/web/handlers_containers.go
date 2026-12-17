@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
@@ -18,15 +19,22 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"kudabox/internal/ai"
+	"kudabox/internal/config"
 	"kudabox/internal/containers"
 	"kudabox/internal/domain"
+	"kudabox/internal/photos"
 )
 
 //go:embed templates/layout.html templates/containers.html templates/container_card.html
 var containerTemplateFiles embed.FS
 
-//go:embed static/htmx.min.js static/styles.css static/survey.js static/theme.js static/manifest.webmanifest static/icon-192.png static/icon-512.png
+//go:embed static/htmx.min.js static/styles.css static/survey.js static/scan.js static/theme.js static/manifest.webmanifest static/icon-192.png static/icon-512.png
 var staticFiles embed.FS
+
+const (
+	scanMultipartOverhead int64 = 1 << 20
+)
 
 var (
 	containerListTemplate = template.Must(template.ParseFS(
@@ -53,6 +61,7 @@ type containerHandlers struct {
 	db      *pgxpool.Pool
 	store   *containers.Store
 	gateway *containers.Gateway
+	ocr     *ai.OCRService
 }
 
 func newContainerHandlers(deps Deps) *containerHandlers {
@@ -65,11 +74,24 @@ func newContainerHandlers(deps Deps) *containerHandlers {
 	if gateway == nil && db != nil {
 		gateway = containers.NewGateway(db, store)
 	}
-	return &containerHandlers{db: db, store: store, gateway: gateway}
+	return &containerHandlers{db: db, store: store, gateway: gateway, ocr: deps.OCR}
 }
 
 func (h *containerHandlers) available() bool {
 	return h != nil && h.db != nil && h.store != nil && h.gateway != nil
+}
+
+// scanActive reports whether the optional local OCR container-number scan
+// surface is enabled. Off/nil OCR or a missing reader keeps the form, script
+// tag and route inactive (fail-closed).
+func (h *containerHandlers) scanActive() bool {
+	if h == nil || h.ocr == nil {
+		return false
+	}
+	if strings.TrimSpace(h.ocr.Mode) != config.OCRModeLocal {
+		return false
+	}
+	return h.ocr.Reader != nil
 }
 
 type facilityOption struct {
@@ -198,6 +220,22 @@ type containerListPage struct {
 	TripOptions          []filterOption
 	TechOptions          []filterOption
 	AvailabilityOptions  []filterOption
+	ScanResult           *scanResultView
+}
+
+type scanResultView struct {
+	Error        string
+	NoCandidates bool
+	Candidates   []scanCandidateView
+}
+
+type scanCandidateView struct {
+	Normalized       string
+	ValidFormat      bool
+	ValidCheckDigit  bool
+	HomoglyphWarning bool
+	CanSearch        bool
+	SearchURL        string
 }
 
 type filterOption struct {
@@ -639,7 +677,15 @@ func (h *containerHandlers) handleList(w http.ResponseWriter, r *http.Request) {
 		WriteAuthError(w, err)
 		return
 	}
+	page, err := h.buildListPage(r, role)
+	if err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+	renderHTMLTemplate(w, containerListTemplate, http.StatusOK, page)
+}
 
+func (h *containerHandlers) buildListPage(r *http.Request, role string) (containerListPage, error) {
 	query := r.URL.Query()
 	filter := listFilterState{
 		QRaw:         strings.TrimSpace(query.Get("q")),
@@ -656,8 +702,7 @@ func (h *containerHandlers) handleList(w http.ResponseWriter, r *http.Request) {
 
 	snapshot, facilities, snapshotAt, err := h.loadFleetSnapshotWithTime(r.Context())
 	if err != nil {
-		WriteAuthError(w, fmt.Errorf("load fleet: %w", err))
-		return
+		return containerListPage{}, fmt.Errorf("load fleet: %w", err)
 	}
 	snapshotDisplay, snapshotISO := formatTimestamp(snapshotAt)
 
@@ -719,9 +764,11 @@ func (h *containerHandlers) handleList(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	shell := newShellData(r)
+	shell.IncludeScanJS = h.scanActive()
 	page := containerListPage{
 		Title:                "Парк контейнеров - Kudabox",
-		Shell:                newShellData(r),
+		Shell:                shell,
 		Role:                 role,
 		RoleLabel:            ruRole(role),
 		CanReadAccrual:       Can(role, ActionReadAccrual) && FieldVisible(role, FieldMoney),
@@ -759,7 +806,157 @@ func (h *containerHandlers) handleList(w http.ResponseWriter, r *http.Request) {
 			{Value: "unavailable", Label: ruAvailabilityBucket(domain.BucketUnavailable)},
 		},
 	}
-	renderHTMLTemplate(w, containerListTemplate, http.StatusOK, page)
+	return page, nil
+}
+
+// handleContainerScan handles the optional local OCR upload form. It never
+// writes container events, projection, reviews or photos; OCRService only logs
+// a metadata-only container_scan audit row.
+func (h *containerHandlers) handleContainerScan(w http.ResponseWriter, r *http.Request) {
+	if !h.scanActive() {
+		http.NotFound(w, r)
+		return
+	}
+	if !h.available() {
+		WriteAuthError(w, ErrAuthUnavailable)
+		return
+	}
+	authorID, role, err := CurrentAuthor(r)
+	if err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+	if err := Authorize(role, ActionReadCard, RecordScope{}); err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, photos.MaxBytes+scanMultipartOverhead)
+	imageBytes, message := readScanMultipartPhoto(r)
+	if message != "" {
+		h.renderScanResult(w, r, role, http.StatusBadRequest, scanResultError(message))
+		return
+	}
+
+	candidates, scanErr := h.ocr.Scan(r.Context(), authorID, role, imageBytes)
+	if scanErr != nil {
+		h.renderScanResult(w, r, role, http.StatusBadRequest, scanResultError(scanErrorMessage(scanErr)))
+		return
+	}
+	h.renderScanResult(w, r, role, http.StatusOK, buildScanResult(candidates))
+}
+
+// readScanMultipartPhoto streams the scan multipart body into memory only,
+// reading at most photos.MaxBytes from the photo part. It never calls
+// ParseMultipartForm, so mime/multipart cannot spill raw photos to OS temp
+// files before validation and re-encoding.
+func readScanMultipartPhoto(r *http.Request) ([]byte, string) {
+	mr, err := r.MultipartReader()
+	if err != nil {
+		return nil, scanMultipartErrorMessage(err)
+	}
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			return nil, "Выберите фото с номером контейнера (JPEG или PNG, до 10 МБ)."
+		}
+		if err != nil {
+			return nil, scanMultipartErrorMessage(err)
+		}
+		if part.FormName() != "photo" || part.FileName() == "" {
+			_ = part.Close()
+			continue
+		}
+		imageBytes, readErr := io.ReadAll(io.LimitReader(part, photos.MaxBytes+1))
+		_ = part.Close()
+		if readErr != nil {
+			return nil, scanMultipartErrorMessage(readErr)
+		}
+		if int64(len(imageBytes)) > photos.MaxBytes {
+			return nil, "Фото больше допустимого размера 10 МБ. Выберите файл меньшего размера."
+		}
+		if len(imageBytes) == 0 {
+			return nil, "Файл пустой. Выберите фото JPEG или PNG."
+		}
+		return imageBytes, ""
+	}
+}
+
+func scanMultipartErrorMessage(err error) string {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		return "Фото больше допустимого размера 10 МБ. Выберите файл меньшего размера."
+	}
+	return "Форма загрузки повреждена. Выберите фото JPEG или PNG и отправьте форму ещё раз."
+}
+
+func scanResultError(message string) *scanResultView {
+	return &scanResultView{Error: message}
+}
+
+func buildScanResult(candidates []ai.NumberCandidate) *scanResultView {
+	result := &scanResultView{}
+	if len(candidates) == 0 {
+		result.NoCandidates = true
+		return result
+	}
+	result.Candidates = make([]scanCandidateView, 0, len(candidates))
+	for _, candidate := range candidates {
+		normalized := strings.TrimSpace(candidate.Normalized)
+		view := scanCandidateView{
+			Normalized:       normalized,
+			ValidFormat:      candidate.ValidFormat,
+			ValidCheckDigit:  candidate.ValidCheckDigit,
+			HomoglyphWarning: candidate.HomoglyphWarning,
+		}
+		view.CanSearch = candidate.ValidFormat && candidate.ValidCheckDigit &&
+			!candidate.HomoglyphWarning && normalized != ""
+		if view.CanSearch {
+			view.SearchURL = "/containers?q=" + url.QueryEscape(normalized)
+		}
+		result.Candidates = append(result.Candidates, view)
+	}
+	return result
+}
+
+func scanErrorMessage(err error) string {
+	switch {
+	case errors.Is(err, photos.ErrImageTooLarge):
+		return "Фото больше допустимого размера 10 МБ. Выберите файл меньшего размера."
+	case errors.Is(err, photos.ErrUnsupportedImage):
+		return "Формат HEIC/HEIF/AVIF не поддерживается: выберите фото в формате JPEG или PNG."
+	case errors.Is(err, photos.ErrTooManyPixels):
+		return "Изображение слишком большое по числу пикселей. Уменьшите фото и повторите."
+	case errors.Is(err, photos.ErrInvalidImage):
+		return "Файл не является корректным изображением JPEG или PNG."
+	case errors.Is(err, ai.ErrOCRDisabled), errors.Is(err, ai.ErrOCRUnavailable):
+		return "Сканирование номера недоступно. Введите номер вручную."
+	default:
+		return "Не удалось распознать номер на фото. Введите номер вручную или повторите попытку."
+	}
+}
+
+func (h *containerHandlers) renderScanResult(w http.ResponseWriter, r *http.Request, role string, status int, result *scanResultView) {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("HX-Request")), "true") {
+		var buf bytes.Buffer
+		page := containerListPage{ScanResult: result}
+		if err := containerListTemplate.ExecuteTemplate(&buf, "scan_result", page); err != nil {
+			http.Error(w, "Внутренняя ошибка", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(status)
+		_, _ = buf.WriteTo(w)
+		return
+	}
+	page, err := h.buildListPage(r, role)
+	if err != nil {
+		WriteAuthError(w, err)
+		return
+	}
+	page.ScanResult = result
+	renderHTMLTemplate(w, containerListTemplate, status, page)
 }
 
 func matchesListFilter(r fleetSnapshotRow, state domain.AxisState, bucket domain.Bucket, filter listFilterState, selectedFacilityID int64) bool {
