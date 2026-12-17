@@ -501,6 +501,7 @@ func (h *EventsImportHandler) handleReviewAccept(w http.ResponseWriter, r *http.
 		h.renderServiceError(w, r, "review", err)
 		return
 	}
+	setFlash(w, r, "review_saved")
 	page := h.newPage(r, role, "review")
 	page.Message = fmt.Sprintf("Решение по записи конфликта №%d сохранено.", reviewID)
 	h.render(w, http.StatusOK, page)
@@ -530,6 +531,7 @@ func (h *EventsImportHandler) handleReviewReject(w http.ResponseWriter, r *http.
 		h.renderServiceErrorWithReturn(w, r, "review", err, returnTo)
 		return
 	}
+	setFlash(w, r, "review_saved")
 	if returnTo != "" {
 		w.Header().Set("Cache-Control", "no-store")
 		http.Redirect(w, r, returnTo, http.StatusSeeOther)

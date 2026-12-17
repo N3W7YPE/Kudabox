@@ -342,6 +342,7 @@ func (h *surveyHandlers) handleSurveyPost(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	setFlash(w, r, "survey_saved")
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("HX-Request")), "true") {
 		w.Header().Set("HX-Redirect", "/containers/"+url.PathEscape(number))
 		w.Header().Set("Cache-Control", "no-store")

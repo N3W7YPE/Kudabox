@@ -84,10 +84,12 @@ func shellDataFor(role, roleLabel, csrf, theme string, counters []shellCounter) 
 // request has no auth context or valid session it degrades to a shell-less page.
 func newShellData(r *http.Request) shellData {
 	theme := cookieTheme(r)
+	flash := flashMessageFromRequest(r)
 	if r == nil || authEnvFrom(r) == nil {
 		data := shellDataFor("", "", "", theme, nil)
 		data.ShowShell = false
 		data.ShowLogout = false
+		data.Flash = flash
 		return data
 	}
 	_, role, err := CurrentAuthor(r)
@@ -95,6 +97,7 @@ func newShellData(r *http.Request) shellData {
 		data := shellDataFor("", "", "", theme, nil)
 		data.ShowShell = false
 		data.ShowLogout = false
+		data.Flash = flash
 		return data
 	}
 	csrf, _ := CSRFToken(r)
@@ -102,7 +105,9 @@ func newShellData(r *http.Request) shellData {
 	if env := authEnvFrom(r); env != nil {
 		db = env.db
 	}
-	return shellDataFor(role, ruRole(role), csrf, theme, loadShellCounters(r.Context(), db))
+	data := shellDataFor(role, ruRole(role), csrf, theme, loadShellCounters(r.Context(), db))
+	data.Flash = flash
+	return data
 }
 
 // loadShellCounters computes «Статусы парка» sidebar counters from the same

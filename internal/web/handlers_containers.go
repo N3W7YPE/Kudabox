@@ -1945,6 +1945,7 @@ func (h *containerHandlers) handleGateOut(w http.ResponseWriter, r *http.Request
 		h.respondContainerCommandError(w, r, number, role, "gate-out", forms, err)
 		return
 	}
+	setFlash(w, r, "event_saved")
 	redirectToCard(w, r, number)
 }
 
@@ -2008,6 +2009,7 @@ func (h *containerHandlers) handleTripAssigned(w http.ResponseWriter, r *http.Re
 		h.respondContainerCommandError(w, r, number, role, "trip-assigned", forms, err)
 		return
 	}
+	setFlash(w, r, "event_saved")
 	redirectToCard(w, r, number)
 }
 
@@ -2084,6 +2086,7 @@ func (h *containerHandlers) handleTripReleased(w http.ResponseWriter, r *http.Re
 		h.respondContainerCommandError(w, r, number, role, "trip-released", forms, err)
 		return
 	}
+	setFlash(w, r, "event_saved")
 	redirectToCard(w, r, number)
 }
 
@@ -2156,6 +2159,7 @@ func (h *containerHandlers) handleInventoryConfirmed(w http.ResponseWriter, r *h
 		h.respondContainerCommandError(w, r, number, role, "inventory", forms, err)
 		return
 	}
+	setFlash(w, r, "event_saved")
 	redirectToCard(w, r, number)
 }
 
@@ -2373,6 +2377,7 @@ func (h *containerHandlers) handleCorrection(w http.ResponseWriter, r *http.Requ
 		h.respondContainerCommandError(w, r, number, role, "correction", forms, err)
 		return
 	}
+	setFlash(w, r, "event_saved")
 	redirectToCard(w, r, number)
 }
 
@@ -2500,6 +2505,7 @@ func (h *containerHandlers) handleGateIn(w http.ResponseWriter, r *http.Request)
 		return err
 	})
 	if err == nil {
+		setFlash(w, r, "event_saved")
 		w.Header().Set("Cache-Control", "no-store")
 		http.Redirect(w, r, "/containers/"+url.PathEscape(number), http.StatusSeeOther)
 		return

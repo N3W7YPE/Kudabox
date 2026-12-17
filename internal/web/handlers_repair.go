@@ -153,6 +153,7 @@ func (h *repairHandlers) handleDispatchRepair(w http.ResponseWriter, r *http.Req
 		h.respondRepairCommandError(w, r, number, role, "repair-dispatch", forms, err)
 		return
 	}
+	setFlash(w, r, "repair_saved")
 	redirectToCard(w, r, number)
 }
 
@@ -261,6 +262,7 @@ func (h *repairHandlers) handleCompleteRepair(w http.ResponseWriter, r *http.Req
 		h.respondRepairCommandError(w, r, number, role, "repair-complete", forms, err)
 		return
 	}
+	setFlash(w, r, "repair_saved")
 	redirectToCard(w, r, number)
 }
 
@@ -352,6 +354,7 @@ func (h *repairHandlers) handleConfirmShare(w http.ResponseWriter, r *http.Reque
 		h.respondRepairCommandError(w, r, number, role, "repair-confirm-share", forms, err)
 		return
 	}
+	setFlash(w, r, "share_saved")
 	redirectToCard(w, r, number)
 }
 
