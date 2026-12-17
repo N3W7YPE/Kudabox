@@ -1,17 +1,81 @@
 {{define "layout"}}<!doctype html>
-<html lang="ru">
+<html lang="ru" data-theme="{{.Shell.Theme}}">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="htmx-config" content='{"includeIndicatorStyles":false}'>
+  <meta name="theme-color" content="#162231">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Kudabox">
+  <meta name="mobile-web-app-capable" content="yes">
   <title>{{.Title}}</title>
+  <link rel="manifest" href="/static/manifest.webmanifest">
   <link rel="stylesheet" href="/static/styles.css">
   <script src="/static/htmx.min.js" defer></script>
-  <script src="/static/survey.js" defer></script>
+  {{if .Shell.IncludeSurveyJS}}<script src="/static/survey.js" defer></script>{{end}}
+  {{if .Shell.IncludeScanJS}}<script src="/static/scan.js" defer></script>{{end}}
+  <script src="/static/theme.js" defer></script>
 </head>
 <body>
-  <main>
+{{if .Shell.ShowShell}}
+<a class="skip-link" href="#main">Перейти к содержимому</a>
+<div class="app-shell">
+  <aside class="sidebar" aria-label="Боковая навигация">
+    <a class="sidebar-brand" href="/containers"><span class="sidebar-logo" aria-hidden="true">KB</span><span>KUDABOX</span></a>
+    <nav class="sidebar-nav" aria-label="Разделы">
+      <p class="sidebar-section-title">Разделы</p>
+      <a href="/containers">Парк</a>
+      {{if .Shell.CanImport}}
+      <a href="/imports/registry">Загрузки</a>
+      <a href="/imports/events">Импорт событий</a>
+      {{end}}
+      {{if .Shell.CanReadAccrual}}<a href="/accruals">Начисления</a>{{end}}
+      <a href="/summary">Сводка</a>
+    </nav>
+    {{if .Shell.ParkCounters}}
+    <nav class="sidebar-counters" aria-label="Статусы парка">
+      <p class="sidebar-section-title">Статусы парка</p>
+      {{range .Shell.ParkCounters}}
+      <a href="{{.Href}}" data-park-counter="{{.Key}}" data-count="{{.Count}}"><span>{{.Label}}</span><strong class="sidebar-counter-count">{{.Count}}</strong></a>
+      {{end}}
+    </nav>
+    {{end}}
+  </aside>
+  <header class="topbar">
+    <a class="topbar-brand" href="/containers"><span class="sidebar-logo" aria-hidden="true">KB</span><span>KUDABOX</span></a>
+    <form class="topbar-search" role="search" action="/containers" method="get">
+      <label class="visually-hidden" for="shell_q">Поиск по номеру контейнера</label>
+      <input id="shell_q" name="q" type="search" placeholder="Поиск по номеру…" autocomplete="off">
+    </form>
+    <div class="topbar-actions">
+      <span class="topbar-role"><span class="visually-hidden">Роль: </span>{{.Shell.RoleLabel}}</span>
+      <button type="button" data-theme-toggle class="theme-toggle" aria-label="Переключить тему">{{if eq .Shell.Theme "dark"}}Светлая{{else}}Тёмная{{end}}</button>
+      {{if .Shell.ShowLogout}}
+      <form class="logout-form" action="/logout" method="post">
+        <input type="hidden" name="csrf_token" value="{{.Shell.CSRFToken}}">
+        <button type="submit" class="secondary">Выйти</button>
+      </form>
+      {{end}}
+    </div>
+  </header>
+  <main id="main" class="app-main" tabindex="-1">
     {{template "content" .}}
   </main>
+  <nav class="mobile-bottom-nav" aria-label="Нижняя навигация">
+    <a href="/containers">Парк</a>
+    {{if .Shell.CanImport}}<a href="/imports/registry">Загрузки</a>{{end}}
+    {{if .Shell.CanReadAccrual}}<a href="/accruals">Начисления</a>{{end}}
+    {{if .Shell.IncludeSurveyJS}}
+    <a href="/containers/{{.Number}}/survey">Осмотр</a>
+    {{else}}
+    <a href="/summary">Сводка</a>
+    {{end}}
+  </nav>
+</div>
+{{else}}
+<main id="main" class="app-main">
+  {{template "content" .}}
+</main>
+{{end}}
 </body>
 </html>{{end}}

@@ -666,6 +666,46 @@ input[type="number"] {
   text-decoration: none;
 }
 
+.sidebar-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--r-sm);
+  background: var(--sidebar-active-bg);
+  color: #FFFFFF;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.8rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
+
+.sidebar-nav,
+.sidebar-counters {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.sidebar-counters a {
+  justify-content: space-between;
+}
+
+.sidebar-counter-count {
+  min-width: 1.8rem;
+  padding: 0.05rem 0.45rem;
+  border-radius: 999px;
+  background: var(--sidebar-active-bg);
+  color: var(--sidebar-ink);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.82rem;
+  text-align: center;
+}
+
 .sidebar-section-title {
   margin: 0.75rem 0 0.2rem;
   padding: 0 0.65rem;
@@ -693,6 +733,30 @@ input[type="number"] {
   color: var(--sidebar-ink);
 }
 
+.topbar-brand {
+  display: none;
+  align-items: center;
+  gap: 0.4rem;
+  flex: 0 0 auto;
+  color: #FFFFFF;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-decoration: none;
+}
+
+.topbar-role {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--sidebar-ink);
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
 .topbar a,
 .topbar .muted {
   color: var(--sidebar-ink);
@@ -703,6 +767,7 @@ input[type="number"] {
   align-items: center;
   gap: 0.4rem;
   margin: 0;
+  min-width: 0;
 }
 
 .topbar input,
@@ -715,9 +780,12 @@ input[type="number"] {
 
 .topbar button,
 .topbar .button-link {
+  padding: 0.35rem 0.7rem;
   border-color: var(--sidebar-border);
   background: var(--sidebar-active-bg);
   color: #FFFFFF;
+  font-size: 0.875rem;
+  white-space: nowrap;
 }
 
 .topbar button:hover,
@@ -741,6 +809,11 @@ input[type="number"] {
   align-items: center;
   gap: 0.5rem;
   margin-left: auto;
+  min-width: 0;
+}
+
+.topbar-actions .logout-form {
+  flex: 0 0 auto;
 }
 
 .app-main {
@@ -1799,6 +1872,15 @@ input[type="number"] {
     display: none;
   }
 
+  .topbar-brand {
+    display: inline-flex;
+  }
+
+  .topbar-brand .sidebar-logo {
+    width: 28px;
+    height: 28px;
+  }
+
   .mobile-bottom-nav {
     display: flex;
     position: fixed;
@@ -1845,13 +1927,39 @@ input[type="number"] {
 @media (max-width: 767px) {
   .topbar {
     flex-wrap: wrap;
-    gap: 0.45rem;
-    padding-top: 0.45rem;
-    padding-bottom: 0.45rem;
+    gap: 0.4rem;
+    padding: 0.4rem 0.5rem;
+  }
+
+  .topbar-brand {
+    order: 1;
+    font-size: 0.85rem;
   }
 
   .topbar-actions {
+    order: 2;
+    flex: 1 1 0%;
+    justify-content: flex-end;
+    flex-wrap: nowrap;
+    gap: 0.15rem;
     margin-left: auto;
+  }
+
+  .topbar-actions .theme-toggle,
+  .topbar-actions .logout-form {
+    flex: 0 0 auto;
+  }
+
+  .topbar-role {
+    flex: 0 1 auto;
+    max-width: none;
+    font-size: 0.8rem;
+  }
+
+  .topbar button,
+  .topbar .button-link {
+    padding: 0.3rem 0.3rem;
+    font-size: 0.8rem;
   }
 
   .topbar-search,
@@ -1859,12 +1967,14 @@ input[type="number"] {
     flex: 1 0 100%;
     order: 3;
     width: 100%;
+    min-width: 0;
   }
 
   .topbar-search input,
   .topbar form[action="/containers"] input {
     flex: 1 1 auto;
     min-width: 0;
+    width: 100%;
   }
 
   .summary-tile-list {

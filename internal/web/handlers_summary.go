@@ -72,6 +72,7 @@ type summaryExpenseView struct {
 
 type summaryPageData struct {
 	Title             string
+	Shell             shellData
 	RoleLabel         string
 	CanReadAccrual    bool
 	SnapshotAtDisplay string
@@ -113,6 +114,7 @@ func (h *summaryHandlers) handleSummary(w http.ResponseWriter, r *http.Request) 
 	snapshotDisplay, snapshotISO := formatTimestamp(snapshotAt)
 	page := summaryPageData{
 		Title:             "Сводка по парку - Kudabox",
+		Shell:             newShellData(r),
 		RoleLabel:         ruRole(role),
 		CanReadAccrual:    Can(role, ActionReadAccrual) && FieldVisible(role, FieldMoney),
 		SnapshotAtDisplay: snapshotDisplay,

@@ -97,6 +97,7 @@ type accrualRowView struct {
 
 type accrualsPageData struct {
 	Title           string
+	Shell           shellData
 	RoleLabel       string
 	IntegrationMode string
 	CanExchange     bool
@@ -419,6 +420,7 @@ func (h *leaseHandlers) renderAccrualsPage(w http.ResponseWriter, r *http.Reques
 	var buf bytes.Buffer
 	if err := accrualsTemplate.ExecuteTemplate(&buf, "layout", accrualsPageData{
 		Title:           "Начисления — Kudabox",
+		Shell:           newShellData(r),
 		RoleLabel:       ruRole(role),
 		IntegrationMode: modeLabel,
 		CanExchange:     canExchange,

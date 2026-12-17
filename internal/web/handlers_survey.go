@@ -83,6 +83,7 @@ type surveyFormState struct {
 
 type surveyPageData struct {
 	Title              string
+	Shell              shellData
 	Number             string
 	RoleLabel          string
 	CSRFToken          string
@@ -433,8 +434,11 @@ func (h *surveyHandlers) buildSurveyPage(ctx context.Context, r *http.Request, c
 			return surveyPageData{}, false, false, fmt.Errorf("generate survey form token: %w", err)
 		}
 	}
+	shell := newShellData(r)
+	shell.IncludeSurveyJS = true
 	page := surveyPageData{
 		Title:              "Осмотр " + numberOut + " - Kudabox",
+		Shell:              shell,
 		Number:             numberOut,
 		RoleLabel:          ruRole(role),
 		CSRFToken:          csrfToken,

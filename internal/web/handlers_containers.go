@@ -25,7 +25,7 @@ import (
 //go:embed templates/layout.html templates/containers.html templates/container_card.html
 var containerTemplateFiles embed.FS
 
-//go:embed static/htmx.min.js static/styles.css static/survey.js
+//go:embed static/htmx.min.js static/styles.css static/survey.js static/theme.js static/manifest.webmanifest static/icon-192.png static/icon-512.png
 var staticFiles embed.FS
 
 var (
@@ -40,7 +40,13 @@ func staticFileServer() http.Handler {
 	if err != nil {
 		return http.NotFoundHandler()
 	}
-	return http.StripPrefix("/static/", http.FileServer(http.FS(sub)))
+	files := http.StripPrefix("/static/", http.FileServer(http.FS(sub)))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(strings.ToLower(r.URL.Path), ".webmanifest") {
+			w.Header().Set("Content-Type", "application/manifest+json")
+		}
+		files.ServeHTTP(w, r)
+	})
 }
 
 type containerHandlers struct {
@@ -173,6 +179,7 @@ type containerListRow struct {
 
 type containerListPage struct {
 	Title                string
+	Shell                shellData
 	Role                 string
 	RoleLabel            string
 	CanReadAccrual       bool
@@ -414,6 +421,7 @@ type cardFormSubmission struct {
 
 type containerCardPage struct {
 	Title                 string
+	Shell                 shellData
 	ContainerID           int64
 	Number                string
 	SizeTypeCode          string
@@ -700,6 +708,7 @@ func (h *containerHandlers) handleList(w http.ResponseWriter, r *http.Request) {
 
 	page := containerListPage{
 		Title:                "Парк контейнеров - Kudabox",
+		Shell:                newShellData(r),
 		Role:                 role,
 		RoleLabel:            ruRole(role),
 		CanReadAccrual:       Can(role, ActionReadAccrual) && FieldVisible(role, FieldMoney),
@@ -1051,6 +1060,7 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 
 	page := containerCardPage{
 		Title:              numberOut + " - Kudabox",
+		Shell:              newShellData(r),
 		ContainerID:        containerID,
 		Number:             numberOut,
 		SizeTypeCode:       sizeType,

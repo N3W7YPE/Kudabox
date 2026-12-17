@@ -4,11 +4,6 @@
     <h1>Парк контейнеров</h1>
     <p class="muted">Роль: {{.RoleLabel}}</p>
   </div>
-  <nav class="top-nav" aria-label="Навигация">
-    <a href="/containers" aria-current="page">Парк контейнеров</a>
-    {{if .CanReadAccrual}}<a href="/accruals">Начисления</a>{{end}}
-    <a href="/summary">Сводка</a>
-  </nav>
 </header>
 <p class="muted snapshot-as-of">Данные парка на <time datetime="{{.SnapshotAtISO}}">{{.SnapshotAtDisplay}}</time></p>
 
