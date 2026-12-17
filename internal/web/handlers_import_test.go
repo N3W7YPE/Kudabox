@@ -8,8 +8,11 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +35,229 @@ func (c *countingReadCloser) Read(p []byte) (int, error) {
 
 func (c *countingReadCloser) Close() error {
 	return nil
+}
+
+type importPreviewRow struct {
+	Status  string
+	Name    string
+	Value   string
+	Checked bool
+}
+
+var (
+	importPreviewRowPattern        = regexp.MustCompile(`(?s)<tr data-status="([^"]+)">(.*?)</tr>`)
+	importCheckboxTagPattern       = regexp.MustCompile(`<input[^>]*type="checkbox"[^>]*>`)
+	importCheckboxNameValuePattern = regexp.MustCompile(`name="([^"]+)"[^>]*value="([^"]+)"`)
+	importBackLinkPattern          = regexp.MustCompile(`<a[^>]*href="/containers"[^>]*>\s*← К парку контейнеров\s*</a>`)
+)
+
+func assertImportBackLink(t *testing.T, stage, body string) {
+	t.Helper()
+	if !importBackLinkPattern.MatchString(body) {
+		t.Errorf("%s missing back link to /containers", stage)
+	}
+}
+
+func parseImportPreviewRows(t *testing.T, body, checkboxName string) []importPreviewRow {
+	t.Helper()
+	var rows []importPreviewRow
+	for _, match := range importPreviewRowPattern.FindAllStringSubmatch(body, -1) {
+		tag := importCheckboxTagPattern.FindString(match[2])
+		if tag == "" {
+			continue
+		}
+		nameValue := importCheckboxNameValuePattern.FindStringSubmatch(tag)
+		if len(nameValue) != 3 {
+			t.Fatalf("checkbox tag %q missing name/value", tag)
+		}
+		if nameValue[1] != checkboxName {
+			t.Fatalf("checkbox name = %q, want %q", nameValue[1], checkboxName)
+		}
+		rows = append(rows, importPreviewRow{
+			Status:  match[1],
+			Name:    nameValue[1],
+			Value:   nameValue[2],
+			Checked: strings.Contains(tag, " checked"),
+		})
+	}
+	return rows
+}
+
+func TestRegistryImportPreviewSummaryAndSafeSelection(t *testing.T) {
+	ctx := context.Background()
+	pool := registryHandlerTestPool(t)
+	var dispatcherID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM users WHERE username = 'dispatcher'`).Scan(&dispatcherID); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewRegistryImportHandler(imports.NewRegistryImporter(pool), func(*http.Request) (int64, string, error) {
+		return dispatcherID, "dispatcher", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := handler.Handler()
+
+	upload := httptest.NewRecorder()
+	mux.ServeHTTP(upload, httptest.NewRequest(http.MethodGet, "/imports/registry", nil))
+	if upload.Code != http.StatusOK {
+		t.Fatalf("GET /imports/registry status = %d, want 200", upload.Code)
+	}
+	assertImportBackLink(t, "registry upload", upload.Body.String())
+
+	res := httptest.NewRecorder()
+	mux.ServeHTTP(res, registryMultipartPreviewRequest(t, registryPreviewSummaryWorkbook(t)))
+	if res.Code != http.StatusOK {
+		t.Fatalf("preview status = %d, want 200; body=%s", res.Code, res.Body.String())
+	}
+	previewBody := res.Body.String()
+	for _, want := range []string{
+		"data-import-summary",
+		`data-import-count="ok"`,
+		`data-import-count="duplicate"`,
+		`data-import-count="error"`,
+		"Готова: 2",
+		"Дубль: 1",
+		"Ошибка: 1",
+		`<div class="scroll">`,
+	} {
+		if !strings.Contains(previewBody, want) {
+			t.Errorf("registry preview missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{
+		`data-import-count="conflict"`,
+		`data-import-count="invalid"`,
+		"Конфликт:",
+		"Некорректная строка:",
+	} {
+		if strings.Contains(previewBody, unwanted) {
+			t.Errorf("registry preview unexpectedly contains %q", unwanted)
+		}
+	}
+	assertImportBackLink(t, "registry preview", previewBody)
+	if !regexp.MustCompile(`(?s)<div class="scroll">\s*<table`).MatchString(previewBody) {
+		t.Error("registry preview table is not wrapped in .scroll")
+	}
+
+	rows := parseImportPreviewRows(t, previewBody, "row_id")
+	if len(rows) != 4 {
+		t.Fatalf("registry preview checkboxes = %d, want 4", len(rows))
+	}
+	statusCounts := make(map[string]int)
+	var okRowIDs []string
+	for _, row := range rows {
+		statusCounts[row.Status]++
+		if row.Value == "" {
+			t.Errorf("row status=%s checkbox missing value", row.Status)
+		}
+		wantChecked := row.Status == imports.StatusOK
+		if row.Checked != wantChecked {
+			t.Errorf("row status=%s checked=%v, want %v", row.Status, row.Checked, wantChecked)
+		}
+		if row.Checked {
+			okRowIDs = append(okRowIDs, row.Value)
+		}
+	}
+	if statusCounts[imports.StatusOK] != 2 || statusCounts[imports.StatusDuplicate] != 1 ||
+		statusCounts[imports.StatusError] != 1 || len(statusCounts) != 3 {
+		t.Fatalf("registry preview row statuses = %v, want ok=2 duplicate=1 error=1", statusCounts)
+	}
+	if len(okRowIDs) != 2 {
+		t.Fatalf("checked ok rows = %d, want 2", len(okRowIDs))
+	}
+
+	form := url.Values{"batch_id": {hiddenInputValue(t, previewBody, "batch_id")}}
+	for _, id := range okRowIDs {
+		form.Add("row_id", id)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/imports/registry/confirm", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	confirm := httptest.NewRecorder()
+	mux.ServeHTTP(confirm, req)
+	if confirm.Code != http.StatusOK {
+		t.Fatalf("confirm status = %d, want 200; body=%s", confirm.Code, confirm.Body.String())
+	}
+	confirmBody := confirm.Body.String()
+	assertImportBackLink(t, "registry confirm", confirmBody)
+	if !strings.Contains(confirmBody, `data-status="created"`) {
+		t.Errorf("registry confirm missing created outcome")
+	}
+	if !regexp.MustCompile(`(?s)<div class="scroll">\s*<table`).MatchString(confirmBody) {
+		t.Errorf("registry confirm table is not wrapped in .scroll")
+	}
+}
+
+func registryPreviewSummaryWorkbook(t *testing.T) []byte {
+	t.Helper()
+	f := excelize.NewFile()
+	defer func() { _ = f.Close() }()
+	const sheet = "БПК Репозиция"
+	if err := f.SetSheetName("Sheet1", sheet); err != nil {
+		t.Fatalf("rename sheet: %v", err)
+	}
+	for cell, value := range map[string]string{
+		"A1": "№",
+		"B1": "Тип",
+		"C1": "Номер контейнера",
+	} {
+		if err := f.SetCellValue(sheet, cell, value); err != nil {
+			t.Fatalf("set %s: %v", cell, err)
+		}
+	}
+	for i, row := range [][2]string{
+		{"20'DC", "CSQU3054383"},
+		{"20'DC", "CSQU3050080"},
+		{"20'DC", "CSQU3054383"},
+		{"20'DC", "CSQU3054384"},
+	} {
+		if err := f.SetCellValue(sheet, fmt.Sprintf("B%d", i+2), row[0]); err != nil {
+			t.Fatalf("set type row %d: %v", i+2, err)
+		}
+		if err := f.SetCellValue(sheet, fmt.Sprintf("C%d", i+2), row[1]); err != nil {
+			t.Fatalf("set number row %d: %v", i+2, err)
+		}
+	}
+	buf, err := f.WriteToBuffer()
+	if err != nil {
+		t.Fatalf("write workbook: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestImportStatusCounts(t *testing.T) {
+	got := importStatusCounts([]string{
+		imports.StatusInvalid,
+		imports.StatusError,
+		imports.StatusConflict,
+		imports.StatusDuplicate,
+		imports.StatusOK,
+		imports.StatusDuplicate,
+		imports.StatusOK,
+	})
+	want := []importStatusCount{
+		{Status: imports.StatusOK, Label: "Готова", Count: 2},
+		{Status: imports.StatusDuplicate, Label: "Дубль", Count: 2},
+		{Status: imports.StatusConflict, Label: "Конфликт", Count: 1},
+		{Status: imports.StatusError, Label: "Ошибка", Count: 1},
+		{Status: imports.StatusInvalid, Label: "Некорректная строка", Count: 1},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("importStatusCounts(all) = %+v, want %+v", got, want)
+	}
+
+	got = importStatusCounts([]string{imports.StatusError, imports.StatusOK, imports.StatusError})
+	want = []importStatusCount{
+		{Status: imports.StatusOK, Label: "Готова", Count: 1},
+		{Status: imports.StatusError, Label: "Ошибка", Count: 2},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("importStatusCounts(nonzero) = %+v, want %+v", got, want)
+	}
+
+	if got := importStatusCounts(nil); len(got) != 0 {
+		t.Fatalf("importStatusCounts(nil) = %+v, want empty", got)
+	}
 }
 
 func TestRegistryImportHandlerRequiresDispatcher(t *testing.T) {

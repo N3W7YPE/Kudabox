@@ -837,6 +837,9 @@ func TestProductionImportPagesUseExternalStylesheetAndStrictCSP(t *testing.T) {
 		if !strings.Contains(body, "/static/htmx.min.js") {
 			t.Errorf("GET %s page missing htmx script reference", path)
 		}
+		if !strings.Contains(body, `href="/containers"`) || !strings.Contains(body, "← К парку контейнеров") {
+			t.Errorf("GET %s page missing back link to /containers", path)
+		}
 	}
 
 	anonymous := newBrowser()
@@ -937,7 +940,16 @@ func TestProductionRegistryImportRoutesWithSessionRBACAndCSRF(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("registry preview status = %d, want 200; body=%s", resp.StatusCode, previewBody)
 	}
-	for _, want := range []string{"CKQU3054387", "CSQU3050080", `action="/imports/registry/confirm"`, `name="csrf_token"`} {
+	for _, want := range []string{
+		"CKQU3054387",
+		"CSQU3050080",
+		`action="/imports/registry/confirm"`,
+		`name="csrf_token"`,
+		"data-import-summary",
+		`<div class="scroll">`,
+		`href="/containers"`,
+		"Готова: 2",
+	} {
 		if !strings.Contains(previewBody, want) {
 			t.Errorf("registry preview missing %q", want)
 		}
@@ -1004,8 +1016,9 @@ func TestProductionRegistryImportRoutesWithSessionRBACAndCSRF(t *testing.T) {
 	}
 
 	resp, body = postFormRead(t, dispatcher, baseURL+"/imports/registry/confirm", confirmForm(previewCSRF))
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `data-status="created"`) {
-		t.Fatalf("registry confirm status = %d, want 200 created; body=%s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `data-status="created"`) ||
+		!strings.Contains(body, `href="/containers"`) || !strings.Contains(body, `<div class="scroll">`) {
+		t.Fatalf("registry confirm status = %d, want 200 created with back link and scroll wrapper; body=%s", resp.StatusCode, body)
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM containers`).Scan(&containerCount); err != nil {
 		t.Fatal(err)
@@ -1186,8 +1199,9 @@ func TestProductionEventsImportReviewRoutesAndAvailabilityIntegration(t *testing
 	if status != http.StatusOK {
 		t.Fatalf("events preview A1 status = %d; body=%s", status, previewBody)
 	}
-	if !strings.Contains(previewBody, `action="/imports/events/confirm"`) || !strings.Contains(previewBody, `name="csrf_token"`) {
-		t.Fatalf("events preview missing confirm form with csrf: %s", previewBody)
+	if !strings.Contains(previewBody, `action="/imports/events/confirm"`) || !strings.Contains(previewBody, `name="csrf_token"`) ||
+		!strings.Contains(previewBody, "data-import-summary") || !strings.Contains(previewBody, `href="/containers"`) {
+		t.Fatalf("events preview missing confirm form with csrf, summary, or back link: %s", previewBody)
 	}
 	if hiddenInputValue(t, previewBody, "csrf_token") != csrf {
 		t.Fatalf("events preview hidden csrf mismatch")
@@ -1197,8 +1211,9 @@ func TestProductionEventsImportReviewRoutesAndAvailabilityIntegration(t *testing
 		t.Fatalf("events confirm missing csrf status = %d, want 403", resp.StatusCode)
 	}
 	resp, body = confirmEvents(dispatcher, hiddenInputValue(t, previewBody, "csrf_token"), batchA1, rowA1)
-	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `data-status="created"`) {
-		t.Fatalf("events confirm A1 status = %d, want 200 created; body=%s", resp.StatusCode, body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, `data-status="created"`) ||
+		!strings.Contains(body, `href="/containers"`) {
+		t.Fatalf("events confirm A1 status = %d, want 200 created with back link; body=%s", resp.StatusCode, body)
 	}
 	var createdEventAID int64
 	if err := pool.QueryRow(ctx, `SELECT created_event_id FROM import_rows WHERE id = $1`, rowA1[0]).Scan(&createdEventAID); err != nil {

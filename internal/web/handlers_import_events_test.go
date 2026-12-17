@@ -136,6 +136,106 @@ func (c *eventsCountingReadCloser) Close() error {
 	return nil
 }
 
+func TestEventsImportPreviewSummaryAndSafeSelection(t *testing.T) {
+	ctx := context.Background()
+	pool := eventsHandlerTestPool(t)
+	var dispatcherID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM users WHERE username = 'dispatcher'`).Scan(&dispatcherID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO containers (container_number, size_type_code) VALUES ('CSQU3054383', '22G1')`); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewEventsImportHandler(imports.NewEventsImporter(pool), func(*http.Request) (int64, string, error) {
+		return dispatcherID, "dispatcher", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := handler.Handler()
+
+	upload := httptest.NewRecorder()
+	mux.ServeHTTP(upload, httptest.NewRequest(http.MethodGet, "/imports/events", nil))
+	if upload.Code != http.StatusOK {
+		t.Fatalf("GET /imports/events status = %d, want 200", upload.Code)
+	}
+	assertImportBackLink(t, "events upload", upload.Body.String())
+
+	data := eventsHandlerWorkbook(t,
+		[]string{"CSQU3054383", "GATE_OUT", "actual", "2026-12-01", "", "", "", "", "", "summary-ok-1"},
+		[]string{"CSQU3054383", "GATE_IN", "planned", "2026-12-01", "", "Терминал Северный", "full", "", "", "summary-invalid-1"},
+		[]string{"CSQU3054383", "GATE_OUT", "actual", "2026-12-02", "", "", "", "", "", "summary-ok-2"},
+		[]string{"CSQU3054383", "BAD_EVENT", "actual", "2026-12-01", "", "", "", "", "", "summary-error-1"},
+	)
+	res := httptest.NewRecorder()
+	mux.ServeHTTP(res, eventsMultipartPreviewRequest(t, data))
+	if res.Code != http.StatusOK {
+		t.Fatalf("events preview status = %d, want 200; body=%s", res.Code, res.Body.String())
+	}
+	previewBody := res.Body.String()
+	for _, want := range []string{
+		"data-import-summary",
+		`data-import-count="ok"`,
+		`data-import-count="error"`,
+		`data-import-count="invalid"`,
+		"Готова: 2",
+		"Ошибка: 1",
+		"Некорректная строка: 1",
+	} {
+		if !strings.Contains(previewBody, want) {
+			t.Errorf("events preview missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{`data-import-count="duplicate"`, "Дубль:", "Дубль"} {
+		if strings.Contains(previewBody, unwanted) {
+			t.Errorf("events preview unexpectedly contains %q before confirm", unwanted)
+		}
+	}
+	assertImportBackLink(t, "events preview", previewBody)
+
+	rows := parseImportPreviewRows(t, previewBody, "row_ids")
+	if len(rows) != 4 {
+		t.Fatalf("events preview checkboxes = %d, want 4", len(rows))
+	}
+	statusCounts := make(map[string]int)
+	var okRowIDs []string
+	for _, row := range rows {
+		statusCounts[row.Status]++
+		if row.Value == "" {
+			t.Errorf("row status=%s checkbox missing value", row.Status)
+		}
+		wantChecked := row.Status == imports.StatusOK
+		if row.Checked != wantChecked {
+			t.Errorf("row status=%s checked=%v, want %v", row.Status, row.Checked, wantChecked)
+		}
+		if row.Checked {
+			okRowIDs = append(okRowIDs, row.Value)
+		}
+	}
+	if statusCounts[imports.StatusOK] != 2 || statusCounts[imports.StatusInvalid] != 1 ||
+		statusCounts[imports.StatusError] != 1 || len(statusCounts) != 3 {
+		t.Fatalf("events preview row statuses = %v, want ok=2 invalid=1 error=1", statusCounts)
+	}
+	if len(okRowIDs) != 2 {
+		t.Fatalf("events checked ok rows = %d, want 2", len(okRowIDs))
+	}
+
+	form := url.Values{"batch_id": {hiddenInputValue(t, previewBody, "batch_id")}}
+	form.Add("row_ids", okRowIDs[0])
+	req := httptest.NewRequest(http.MethodPost, "/imports/events/confirm", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	confirm := httptest.NewRecorder()
+	mux.ServeHTTP(confirm, req)
+	if confirm.Code != http.StatusOK {
+		t.Fatalf("events confirm status = %d, want 200; body=%s", confirm.Code, confirm.Body.String())
+	}
+	confirmBody := confirm.Body.String()
+	assertImportBackLink(t, "events confirm", confirmBody)
+	if !strings.Contains(confirmBody, `data-status="created"`) {
+		t.Errorf("events confirm missing created outcome")
+	}
+}
+
 func TestEventsImportHandlerRequiresDispatcherBeforeBody(t *testing.T) {
 	newHandler := func(t *testing.T, id int64, role string) *EventsImportHandler {
 		t.Helper()
