@@ -126,6 +126,12 @@
     </tbody>
   </table>
 </div>
+{{else if .EmptyFleet}}
+<section class="empty-state" role="status">
+  <h2>В реестре пока нет контейнеров</h2>
+  <p>Загрузите реестр контейнеров, чтобы начать работу с парком.</p>
+  {{if eq .Role "dispatcher"}}<a class="button-link primary" href="/imports/registry">Загрузить реестр</a>{{end}}
+</section>
 {{else}}
 <section class="empty-state" role="status">
   <h2>Ничего не найдено</h2>
