@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v4"
@@ -16,6 +17,15 @@ const (
 	ModeLive = "live"
 	// ModeMock включает тестовую заглушку 1С для демо.
 	ModeMock = "mock"
+
+	// AIModeOff отключает внешние ИИ-вызовы; детерминированные шаблоны продолжают работать.
+	AIModeOff = "off"
+	// AIModeLive включает внешнего ИИ-провайдера для read-only объяснений.
+	AIModeLive = "live"
+
+	defaultAITimeoutSeconds = 10
+	minAITimeoutSeconds     = 1
+	maxAITimeoutSeconds     = 60
 )
 
 // Legacy1C хранит параметры подключения к 1С:Фреш в режиме live.
@@ -26,6 +36,15 @@ type Legacy1C struct {
 	ExternalField string `yaml:"external_field"`
 }
 
+// AIConfig хранит параметры read-only ИИ-помощников Kudabox.
+type AIConfig struct {
+	Mode           string `yaml:"mode"`
+	BaseURL        string `yaml:"base_url"`
+	APIKey         string `yaml:"api_key"`
+	Model          string `yaml:"model"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
+}
+
 // Config хранит параметры запуска сервиса.
 type Config struct {
 	DatabaseURL     string   `yaml:"database_url"`
@@ -34,6 +53,7 @@ type Config struct {
 	IntegrationMode string   `yaml:"integration_mode"`
 	Mock1CURL       string   `yaml:"mock1c_url"`
 	Legacy1C        Legacy1C `yaml:"legacy_1c"`
+	AI              AIConfig `yaml:"ai"`
 }
 
 // Load читает конфигурацию из path, применяет env-override и проверяет режим интеграции.
@@ -47,14 +67,16 @@ func Load(path string) (Config, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return Config{}, fmt.Errorf("parse config %q: %w", path, err)
 	}
-	applyEnvOverrides(&cfg)
-	if err := validate(cfg); err != nil {
+	if err := applyEnvOverrides(&cfg); err != nil {
+		return Config{}, err
+	}
+	if err := validate(&cfg); err != nil {
 		return Config{}, fmt.Errorf("invalid config: %w", err)
 	}
 	return cfg, nil
 }
 
-func applyEnvOverrides(cfg *Config) {
+func applyEnvOverrides(cfg *Config) error {
 	override(&cfg.DatabaseURL, "DATABASE_URL")
 	override(&cfg.ListenAddr, "LISTEN_ADDR")
 	override(&cfg.PhotoDir, "PHOTO_DIR")
@@ -64,6 +86,23 @@ func applyEnvOverrides(cfg *Config) {
 	override(&cfg.Legacy1C.User, "LEGACY_1C_USER")
 	override(&cfg.Legacy1C.Password, "LEGACY_1C_PASSWORD")
 	override(&cfg.Legacy1C.ExternalField, "LEGACY_1C_EXTERNAL_FIELD")
+	override(&cfg.AI.Mode, "AI_MODE")
+	override(&cfg.AI.BaseURL, "AI_BASE_URL")
+	override(&cfg.AI.APIKey, "AI_API_KEY")
+	override(&cfg.AI.Model, "AI_MODEL")
+	if value, ok := os.LookupEnv("AI_TIMEOUT_SECONDS"); ok {
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" {
+			cfg.AI.TimeoutSeconds = 0
+		} else {
+			timeout, err := strconv.Atoi(trimmed)
+			if err != nil {
+				return fmt.Errorf("AI_TIMEOUT_SECONDS must be an integer: %w", err)
+			}
+			cfg.AI.TimeoutSeconds = timeout
+		}
+	}
+	return nil
 }
 
 func override(dst *string, key string) {
@@ -72,7 +111,7 @@ func override(dst *string, key string) {
 	}
 }
 
-func validate(cfg Config) error {
+func validate(cfg *Config) error {
 	switch cfg.IntegrationMode {
 	case ModeLive:
 		if strings.TrimSpace(cfg.Legacy1C.URL) == "" {
@@ -97,7 +136,41 @@ func validate(cfg Config) error {
 	default:
 		return fmt.Errorf("INTEGRATION_MODE must be %q or %q, got %q", ModeLive, ModeMock, cfg.IntegrationMode)
 	}
-	return nil
+	return validateAI(cfg)
+}
+
+func validateAI(cfg *Config) error {
+	cfg.AI.Mode = strings.TrimSpace(cfg.AI.Mode)
+	if cfg.AI.Mode == "" {
+		cfg.AI.Mode = AIModeOff
+	}
+	if cfg.AI.TimeoutSeconds == 0 {
+		cfg.AI.TimeoutSeconds = defaultAITimeoutSeconds
+	}
+	if cfg.AI.TimeoutSeconds < minAITimeoutSeconds || cfg.AI.TimeoutSeconds > maxAITimeoutSeconds {
+		return fmt.Errorf("AI_TIMEOUT_SECONDS must be between %d and %d seconds, got %d",
+			minAITimeoutSeconds, maxAITimeoutSeconds, cfg.AI.TimeoutSeconds)
+	}
+	switch cfg.AI.Mode {
+	case AIModeOff:
+		return nil
+	case AIModeLive:
+		if strings.TrimSpace(cfg.AI.BaseURL) == "" {
+			return errors.New("AI_BASE_URL is required in live AI mode")
+		}
+		if err := validateURL(cfg.AI.BaseURL, true); err != nil {
+			return fmt.Errorf("AI_BASE_URL: %w", err)
+		}
+		if strings.TrimSpace(cfg.AI.APIKey) == "" {
+			return errors.New("AI_API_KEY is required in live AI mode")
+		}
+		if strings.TrimSpace(cfg.AI.Model) == "" {
+			return errors.New("AI_MODEL is required in live AI mode")
+		}
+		return nil
+	default:
+		return fmt.Errorf("AI_MODE must be %q or %q, got %q", AIModeOff, AIModeLive, cfg.AI.Mode)
+	}
 }
 
 func validateURL(raw string, requireHTTPS bool) error {

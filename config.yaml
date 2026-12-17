@@ -1,3 +1,10 @@
 database_url: postgres://kudabox:kudabox@localhost:5432/kudabox?sslmode=disable
 listen_addr: ":8080"
 photo_dir: ./data/photos
+# AI assistants are disabled by default. Live mode requires https base_url, api_key and model.
+ai:
+  mode: off
+  base_url: ""
+  api_key: ""
+  model: ""
+  timeout_seconds: 10
