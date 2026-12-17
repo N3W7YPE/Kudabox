@@ -159,7 +159,10 @@ func TestEventsImportPreviewSummaryAndSafeSelection(t *testing.T) {
 	if upload.Code != http.StatusOK {
 		t.Fatalf("GET /imports/events status = %d, want 200", upload.Code)
 	}
-	assertImportBackLink(t, "events upload", upload.Body.String())
+	uploadBody := upload.Body.String()
+	assertImportBackLink(t, "events upload", uploadBody)
+	assertImportShell(t, uploadBody, "Диспетчер")
+	assertImportSubnav(t, importMainContent(t, uploadBody), "/imports/events")
 
 	data := eventsHandlerWorkbook(t,
 		[]string{"CSQU3054383", "GATE_OUT", "actual", "2026-12-01", "", "", "", "", "", "summary-ok-1"},
@@ -173,6 +176,18 @@ func TestEventsImportPreviewSummaryAndSafeSelection(t *testing.T) {
 		t.Fatalf("events preview status = %d, want 200; body=%s", res.Code, res.Body.String())
 	}
 	previewBody := res.Body.String()
+	assertImportShell(t, previewBody, "Диспетчер")
+	previewMain := importMainContent(t, previewBody)
+	assertImportSubnav(t, previewMain, "/imports/events")
+	for _, want := range []string{
+		`action="/imports/events/confirm"`,
+		"data-import-summary",
+		`<div class="scroll">`,
+	} {
+		if !strings.Contains(previewMain, want) {
+			t.Errorf("events preview layout main missing %q", want)
+		}
+	}
 	for _, want := range []string{
 		"data-import-summary",
 		`data-import-count="ok"`,
@@ -231,6 +246,18 @@ func TestEventsImportPreviewSummaryAndSafeSelection(t *testing.T) {
 	}
 	confirmBody := confirm.Body.String()
 	assertImportBackLink(t, "events confirm", confirmBody)
+	assertImportShell(t, confirmBody, "Диспетчер")
+	confirmMain := importMainContent(t, confirmBody)
+	assertImportSubnav(t, confirmMain, "/imports/events")
+	for _, want := range []string{
+		`data-status="created"`,
+		`<div class="scroll">`,
+		`href="/imports/events"`,
+	} {
+		if !strings.Contains(confirmMain, want) {
+			t.Errorf("events confirm layout main missing %q", want)
+		}
+	}
 	if !strings.Contains(confirmBody, `data-status="created"`) {
 		t.Errorf("events confirm missing created outcome")
 	}

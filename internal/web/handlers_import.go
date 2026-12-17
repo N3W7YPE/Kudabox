@@ -16,7 +16,7 @@ import (
 	"kudabox/internal/imports"
 )
 
-//go:embed templates/import_registry.html
+//go:embed templates/layout.html templates/import_registry.html
 var importRegistryTemplateFS embed.FS
 
 const importRegistryTemplatePath = "templates/import_registry.html"
@@ -79,7 +79,7 @@ func NewRegistryImportHandler(importer *imports.RegistryImporter, currentAuthor 
 	if currentAuthor == nil {
 		return nil, errors.New("web: registry import handler requires current author resolver")
 	}
-	tmpl, err := template.New("import_registry.html").ParseFS(importRegistryTemplateFS, importRegistryTemplatePath)
+	tmpl, err := template.New("layout").ParseFS(importRegistryTemplateFS, "templates/layout.html", importRegistryTemplatePath)
 	if err != nil {
 		return nil, fmt.Errorf("parse import registry template: %w", err)
 	}
@@ -162,6 +162,8 @@ func importStatusCounts(statuses []string) []importStatusCount {
 }
 
 type importRegistryPage struct {
+	Title        string
+	Shell        shellData
 	Stage        string
 	Error        string
 	CSRFToken    string
@@ -199,14 +201,17 @@ func registryStatusLabel(status string) string {
 	}
 }
 
-func (h *RegistryImportHandler) newPage(r *http.Request, stage string) importRegistryPage {
+func (h *RegistryImportHandler) newPage(r *http.Request, role, stage string) importRegistryPage {
 	maxMB := (h.Limit.MaxBytes + (1 << 20) - 1) >> 20
 	if maxMB < 1 {
 		maxMB = 1
 	}
+	csrf := optionalCSRFToken(r)
 	return importRegistryPage{
+		Title:        "Импорт реестра контейнеров",
+		Shell:        shellDataFor(role, ruRole(role), csrf, cookieTheme(r), nil),
 		Stage:        stage,
-		CSRFToken:    optionalCSRFToken(r),
+		CSRFToken:    csrf,
 		SheetName:    h.Profile.SheetName,
 		NumberColumn: h.Profile.NumberColumn,
 		TypeColumn:   h.Profile.TypeColumn,
@@ -215,9 +220,25 @@ func (h *RegistryImportHandler) newPage(r *http.Request, stage string) importReg
 	}
 }
 
+func (h *RegistryImportHandler) newErrorPage(r *http.Request, stage string) importRegistryPage {
+	page := h.newPage(r, "", stage)
+	page.Shell.ShowShell = false
+	page.Shell.ShowLogout = false
+	page.Shell.IncludeSurveyJS = false
+	return page
+}
+
 func (h *RegistryImportHandler) render(w http.ResponseWriter, status int, page importRegistryPage) {
+	if status == http.StatusForbidden {
+		page.Stage = "error"
+	}
+	if status == http.StatusForbidden || page.Stage == "error" || page.Error != "" {
+		page.Shell.ShowShell = false
+		page.Shell.ShowLogout = false
+		page.Shell.IncludeSurveyJS = false
+	}
 	var buf bytes.Buffer
-	if err := h.tmpl.ExecuteTemplate(&buf, "import_registry.html", page); err != nil {
+	if err := h.tmpl.ExecuteTemplate(&buf, "layout", page); err != nil {
 		http.Error(w, "Не удалось сформировать страницу импорта.", http.StatusInternalServerError)
 		return
 	}
@@ -227,7 +248,7 @@ func (h *RegistryImportHandler) render(w http.ResponseWriter, status int, page i
 }
 
 func (h *RegistryImportHandler) renderErrorWithStage(w http.ResponseWriter, r *http.Request, status int, stage, message string) {
-	page := h.newPage(r, stage)
+	page := h.newErrorPage(r, stage)
 	page.Error = message
 	h.render(w, status, page)
 }
@@ -238,17 +259,17 @@ func (h *RegistryImportHandler) renderError(w http.ResponseWriter, r *http.Reque
 
 // dispatcherAuthor проверяет авторизацию и роль диспетчера до чтения тела
 // запроса, чтобы отказ не разбирал загружаемый XLSX.
-func (h *RegistryImportHandler) dispatcherAuthor(w http.ResponseWriter, r *http.Request) (int64, bool) {
+func (h *RegistryImportHandler) dispatcherAuthor(w http.ResponseWriter, r *http.Request) (int64, string, bool) {
 	authorID, role, err := h.CurrentAuthor(r)
 	if err != nil || authorID <= 0 {
 		http.Error(w, "Требуется вход.", http.StatusUnauthorized)
-		return 0, false
+		return 0, "", false
 	}
 	if role != "dispatcher" {
 		h.renderErrorWithStage(w, r, http.StatusForbidden, "error", "Недостаточно прав: импорт реестра доступен только диспетчеру.")
-		return 0, false
+		return 0, "", false
 	}
-	return authorID, true
+	return authorID, role, true
 }
 
 func (h *RegistryImportHandler) renderImportError(w http.ResponseWriter, r *http.Request, err error) {
@@ -265,7 +286,7 @@ func (h *RegistryImportHandler) renderImportError(w http.ResponseWriter, r *http
 func (h *RegistryImportHandler) renderServiceError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, imports.ErrForbidden):
-		h.renderError(w, r, http.StatusForbidden, "Недостаточно прав: импорт реестра доступен только диспетчеру.")
+		h.renderErrorWithStage(w, r, http.StatusForbidden, "error", "Недостаточно прав: импорт реестра доступен только диспетчеру.")
 	case errors.Is(err, imports.ErrInvalidFileHash), errors.Is(err, imports.ErrBatchNotFound),
 		errors.Is(err, imports.ErrBatchKind), errors.Is(err, imports.ErrRowNotInBatch),
 		errors.Is(err, imports.ErrLayout):
@@ -280,10 +301,11 @@ func (h *RegistryImportHandler) handleForm(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "Импорт недоступен.", http.StatusInternalServerError)
 		return
 	}
-	if _, ok := h.dispatcherAuthor(w, r); !ok {
+	_, role, ok := h.dispatcherAuthor(w, r)
+	if !ok {
 		return
 	}
-	h.render(w, http.StatusOK, h.newPage(r, "upload"))
+	h.render(w, http.StatusOK, h.newPage(r, role, "upload"))
 }
 
 func (h *RegistryImportHandler) handlePreview(w http.ResponseWriter, r *http.Request) {
@@ -291,7 +313,7 @@ func (h *RegistryImportHandler) handlePreview(w http.ResponseWriter, r *http.Req
 		http.Error(w, "Импорт недоступен.", http.StatusInternalServerError)
 		return
 	}
-	authorID, ok := h.dispatcherAuthor(w, r)
+	authorID, role, ok := h.dispatcherAuthor(w, r)
 	if !ok {
 		return
 	}
@@ -344,7 +366,7 @@ func (h *RegistryImportHandler) handlePreview(w http.ResponseWriter, r *http.Req
 		h.renderServiceError(w, r, err)
 		return
 	}
-	page := h.newPage(r, "preview")
+	page := h.newPage(r, role, "preview")
 	page.BatchID = batchID
 	page.FileName = header.Filename
 	page.FileSHA256 = hash
@@ -373,7 +395,7 @@ func (h *RegistryImportHandler) handleConfirm(w http.ResponseWriter, r *http.Req
 		http.Error(w, "Импорт недоступен.", http.StatusInternalServerError)
 		return
 	}
-	authorID, ok := h.dispatcherAuthor(w, r)
+	authorID, role, ok := h.dispatcherAuthor(w, r)
 	if !ok {
 		return
 	}
@@ -401,7 +423,7 @@ func (h *RegistryImportHandler) handleConfirm(w http.ResponseWriter, r *http.Req
 		h.renderServiceError(w, r, err)
 		return
 	}
-	page := h.newPage(r, "confirm")
+	page := h.newPage(r, role, "confirm")
 	page.BatchID = batchID
 	for _, outcome := range outcomes {
 		page.Outcomes = append(page.Outcomes, importRegistryOutcomeView{
