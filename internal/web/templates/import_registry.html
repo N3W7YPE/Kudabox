@@ -10,6 +10,7 @@
 <body>
 <main class="import-page">
 <h1>Импорт реестра контейнеров</h1>
+<p><a href="/containers">← К парку контейнеров</a></p>
 {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
 <p>Лист: <strong>{{.SheetName}}</strong>. Номер контейнера: колонка <strong>{{.NumberColumn}}</strong>. Тип: колонка <strong>{{.TypeColumn}}</strong>.</p>
 
@@ -29,9 +30,15 @@
 {{if eq .Stage "preview"}}
 <h2>Предпросмотр загрузки №{{.BatchID}}</h2>
 <p>Файл: <strong>{{.FileName}}</strong>. SHA-256: <code>{{.FileSHA256}}</code></p>
+<ul class="import-summary" data-import-summary>
+{{range .StatusCounts}}
+<li data-import-count="{{.Status}}">{{.Label}}: {{.Count}}</li>
+{{end}}
+</ul>
 <form method="post" action="/imports/registry/confirm">
 <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
 <input type="hidden" name="batch_id" value="{{.BatchID}}">
+<div class="scroll">
 <table>
 <thead>
 <tr>
@@ -60,12 +67,14 @@
 {{end}}
 </tbody>
 </table>
+</div>
 <button type="submit">Подтвердить выбранные строки</button>
 </form>
 {{end}}
 
 {{if eq .Stage "confirm"}}
 <h2>Результат подтверждения загрузки №{{.BatchID}}</h2>
+<div class="scroll">
 <table>
 <thead>
 <tr>
@@ -92,6 +101,7 @@
 {{end}}
 </tbody>
 </table>
+</div>
 <a href="/imports/registry">Загрузить ещё файл</a>
 {{end}}
 </main>

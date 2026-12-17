@@ -129,20 +129,21 @@ type importEventsOutcomeView struct {
 }
 
 type importEventsPage struct {
-	Stage      string
-	Error      string
-	CSRFToken  string
-	Message    string
-	Producer   string
-	MaxBytesMB int64
-	MaxRows    int
-	BatchID    int64
-	FileName   string
-	FileSHA256 string
-	Headers    []string
-	Rows       []importEventsRowView
-	Outcomes   []importEventsOutcomeView
-	ReturnTo   string
+	Stage        string
+	Error        string
+	CSRFToken    string
+	Message      string
+	Producer     string
+	MaxBytesMB   int64
+	MaxRows      int
+	BatchID      int64
+	FileName     string
+	FileSHA256   string
+	Headers      []string
+	Rows         []importEventsRowView
+	StatusCounts []importStatusCount
+	Outcomes     []importEventsOutcomeView
+	ReturnTo     string
 }
 
 func eventsStatusLabel(status string) string {
@@ -362,7 +363,9 @@ func (h *EventsImportHandler) handleEventsPreview(w http.ResponseWriter, r *http
 	page.FileName = header.Filename
 	page.FileSHA256 = hash
 	page.Producer = producer
+	statuses := make([]string, 0, len(staged))
 	for _, row := range staged {
+		statuses = append(statuses, row.Status)
 		page.Rows = append(page.Rows, importEventsRowView{
 			RowID:                     row.RowID,
 			RowNo:                     row.RowNo,
@@ -379,9 +382,10 @@ func (h *EventsImportHandler) handleEventsPreview(w http.ResponseWriter, r *http
 			Status:                    row.Status,
 			StatusLabel:               eventsStatusLabel(row.Status),
 			ParseReason:               row.ParseReason,
-			Selected:                  true,
+			Selected:                  row.Status == imports.StatusOK,
 		})
 	}
+	page.StatusCounts = importStatusCounts(statuses)
 	h.render(w, http.StatusOK, page)
 }
 

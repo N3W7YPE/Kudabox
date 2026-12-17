@@ -129,6 +129,38 @@ type importRegistryOutcomeView struct {
 	ContainerID   *int64
 }
 
+type importStatusCount struct {
+	Status string
+	Label  string
+	Count  int
+}
+
+var importStatusOrder = []string{
+	imports.StatusOK,
+	imports.StatusDuplicate,
+	imports.StatusConflict,
+	imports.StatusError,
+	imports.StatusInvalid,
+}
+
+func importStatusCounts(statuses []string) []importStatusCount {
+	counts := make(map[string]int, len(importStatusOrder))
+	for _, status := range statuses {
+		counts[status]++
+	}
+	result := make([]importStatusCount, 0, len(importStatusOrder))
+	for _, status := range importStatusOrder {
+		if count := counts[status]; count > 0 {
+			result = append(result, importStatusCount{
+				Status: status,
+				Label:  registryStatusLabel(status),
+				Count:  count,
+			})
+		}
+	}
+	return result
+}
+
 type importRegistryPage struct {
 	Stage        string
 	Error        string
@@ -142,6 +174,7 @@ type importRegistryPage struct {
 	FileName     string
 	FileSHA256   string
 	Rows         []importRegistryRowView
+	StatusCounts []importStatusCount
 	Outcomes     []importRegistryOutcomeView
 }
 
@@ -315,7 +348,9 @@ func (h *RegistryImportHandler) handlePreview(w http.ResponseWriter, r *http.Req
 	page.BatchID = batchID
 	page.FileName = header.Filename
 	page.FileSHA256 = hash
+	statuses := make([]string, 0, len(staged))
 	for _, row := range staged {
+		statuses = append(statuses, row.Status)
 		page.Rows = append(page.Rows, importRegistryRowView{
 			RowID:         row.RowID,
 			RowNo:         row.RowNo,
@@ -326,9 +361,10 @@ func (h *RegistryImportHandler) handlePreview(w http.ResponseWriter, r *http.Req
 			Reason:        row.Reason,
 			ExpectedDigit: row.ExpectedDigit,
 			ContainerID:   row.ContainerID,
-			Selected:      true,
+			Selected:      row.Status == imports.StatusOK,
 		})
 	}
+	page.StatusCounts = importStatusCounts(statuses)
 	h.render(w, http.StatusOK, page)
 }
 
