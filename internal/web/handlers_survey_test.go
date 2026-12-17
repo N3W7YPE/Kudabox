@@ -242,6 +242,29 @@ func TestSurveyStaticAssetsUseDataURLPreviewAndNoLegacyBlobURLs(t *testing.T) {
 			t.Errorf("GET /static/styles.css missing %q", want)
 		}
 	}
+	verdictGridBlock := cssDeclarationBlock(t, css, ".survey-form .verdict-grid")
+	if !strings.Contains(verdictGridBlock, "minmax(260px, 1fr)") {
+		t.Errorf(".survey-form .verdict-grid must use readable desktop columns minmax(260px, 1fr); got %q", strings.TrimSpace(verdictGridBlock))
+	}
+	verdictTitleBlock := cssDeclarationBlock(t, css, ".verdict-title")
+	if strings.Contains(verdictTitleBlock, "overflow-wrap: anywhere") {
+		t.Errorf(".verdict-title must not break Russian words mid-word with overflow-wrap: anywhere; got %q", strings.TrimSpace(verdictTitleBlock))
+	}
+	if !strings.Contains(verdictTitleBlock, "overflow-wrap: break-word") {
+		t.Errorf(".verdict-title missing overflow-wrap: break-word; got %q", strings.TrimSpace(verdictTitleBlock))
+	}
+	if !strings.Contains(css, ".survey-form > noscript") {
+		t.Errorf("styles.css missing .survey-form > noscript grid span selector")
+	} else {
+		noscriptBlock := cssDeclarationBlock(t, css, ".survey-form > noscript")
+		if !strings.Contains(noscriptBlock, "grid-column: 1 / -1") {
+			t.Errorf(".survey-form > noscript must span the form grid; got %q", strings.TrimSpace(noscriptBlock))
+		}
+	}
+	noscriptWarningBlock := cssDeclarationBlock(t, css, ".noscript-warning")
+	if strings.Contains(noscriptWarningBlock, "grid-column") {
+		t.Errorf(".noscript-warning must not set grid-column (noscript element is the grid item); got %q", strings.TrimSpace(noscriptWarningBlock))
+	}
 }
 
 func surveyFields(hidden map[string]string, verdict, damageType, cedexCode, description string) map[string]string {
@@ -341,6 +364,7 @@ func TestSurveySuccessPhotoRouteAndCardAction(t *testing.T) {
 		`capture="environment"`,
 		"Выбрать другое фото",
 		"Оформить осмотр",
+		`<button type="submit" class="primary">Сохранить осмотр</button>`,
 		`<fieldset id="survey_verdict" class="verdict-grid">`,
 		`id="survey_verdict_wear"`,
 		`id="survey_verdict_damage"`,

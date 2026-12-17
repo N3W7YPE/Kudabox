@@ -1624,7 +1624,7 @@ input[type="number"] {
 .survey-form .verdict-grid {
   grid-column: 1 / -1;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 0.75rem;
   min-width: 0;
   margin: 0;
@@ -1720,7 +1720,7 @@ input[type="number"] {
 }
 
 .verdict-title {
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .verdict-detail {
@@ -1743,8 +1743,12 @@ input[type="number"] {
   overflow-wrap: anywhere;
 }
 
-.noscript-warning {
+.survey-form > noscript {
   grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.noscript-warning {
   margin: 0;
   padding: 0.75rem;
   border: 1px solid var(--warn-border);
