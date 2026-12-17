@@ -45,6 +45,11 @@
       }
     }
 
+    function failPreviewRead() {
+      clearPreview();
+      setStatus("Не удалось прочитать файл. Выберите файл JPEG или PNG.");
+    }
+
     function showFile(file) {
       cancelRead();
       clearPreview();
@@ -53,6 +58,13 @@
         return;
       }
       if (file.type && file.type !== "image/jpeg" && file.type !== "image/png") {
+        if (main) {
+          main.value = "";
+          main.focus();
+        }
+        if (camera) {
+          camera.value = "";
+        }
         setStatus("Выберите файл JPEG или PNG.");
         return;
       }
@@ -69,7 +81,7 @@
         activeReader = null;
         var result = typeof reader.result === "string" ? reader.result : "";
         if (!result) {
-          clearPreview();
+          failPreviewRead();
           return;
         }
         if (preview) {
@@ -85,13 +97,13 @@
           return;
         }
         activeReader = null;
-        clearPreview();
+        failPreviewRead();
       };
       try {
         reader.readAsDataURL(file);
       } catch (err) {
         activeReader = null;
-        clearPreview();
+        failPreviewRead();
       }
     }
 
@@ -113,16 +125,17 @@
       camera.addEventListener("change", function () {
         var files = camera.files;
         var file = files && files[0];
+        if (!file) {
+          return;
+        }
         var transferred = false;
-        if (file) {
-          try {
-            var transfer = new DataTransfer();
-            transfer.items.add(new File([file], file.name || "camera-photo.jpg", { type: file.type }));
-            main.files = transfer.files;
-            transferred = !!(main.files && main.files.length > 0);
-          } catch (err) {
-            transferred = false;
-          }
+        try {
+          var transfer = new DataTransfer();
+          transfer.items.add(new File([file], file.name || "camera-photo.jpg", { type: file.type }));
+          main.files = transfer.files;
+          transferred = !!(main.files && main.files.length > 0);
+        } catch (err) {
+          transferred = false;
         }
         if (!transferred) {
           failCameraSelection();
