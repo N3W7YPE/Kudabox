@@ -2108,7 +2108,7 @@ input[type="number"] {
 }
 
 @media (max-width: 719px) {
-  .table-wrap {
+  .fleet-table-wrap {
     overflow-x: visible;
     border: 0;
     border-radius: 0;
@@ -2162,7 +2162,7 @@ input[type="number"] {
     background: var(--warn-bg);
     border-color: var(--warn-border);
     border-left: 4px solid var(--warn-ink);
-    box-shadow: inset 3px 0 0 var(--warn-ink);
+    box-shadow: none;
   }
 
   .fleet-table tbody tr.row-review > :first-child {

@@ -360,6 +360,9 @@ func TestFleetLedgerStylesMobileCardsAndFilterHierarchy(t *testing.T) {
 	if !strings.Contains(tableWrapBlock, "overflow-x: auto") {
 		t.Errorf(".table-wrap must contain horizontal scrolling; got %q", strings.TrimSpace(tableWrapBlock))
 	}
+	if strings.Contains(tableWrapBlock, "overflow-x: visible") {
+		t.Errorf("global .table-wrap must keep scroll containment at all widths; got %q", strings.TrimSpace(tableWrapBlock))
+	}
 	fleetBlock := cssDeclarationBlock(t, css, ".fleet-table")
 	if !strings.Contains(fleetBlock, "min-width: 780px") {
 		t.Errorf("desktop .fleet-table should keep ledger min-width inside .table-wrap; got %q", strings.TrimSpace(fleetBlock))
@@ -376,7 +379,7 @@ func TestFleetLedgerStylesMobileCardsAndFilterHierarchy(t *testing.T) {
 
 	mobileBlock := cssDeclarationBlock(t, css, "@media (max-width: 719px)")
 	for _, want := range []string{
-		".table-wrap",
+		".fleet-table-wrap",
 		"overflow-x: visible",
 		".fleet-table",
 		"display: block",
@@ -397,5 +400,22 @@ func TestFleetLedgerStylesMobileCardsAndFilterHierarchy(t *testing.T) {
 	}
 	if strings.Contains(mobileBlock, "min-width: 780px") {
 		t.Errorf("@media (max-width: 719px) must not keep fleet table min-width 780px")
+	}
+	fleetWrapMobileBlock := cssDeclarationBlock(t, mobileBlock, ".fleet-table-wrap")
+	if !strings.Contains(fleetWrapMobileBlock, "overflow-x: visible") {
+		t.Errorf("mobile .fleet-table-wrap must release horizontal scroll for cards; got %q", strings.TrimSpace(fleetWrapMobileBlock))
+	}
+	if regexp.MustCompile(`(?m)^\s*\.table-wrap\s*[,{]`).MatchString(mobileBlock) {
+		t.Errorf("@media (max-width: 719px) must not override global .table-wrap; scope mobile resets to .fleet-table-wrap")
+	}
+	mobileReviewBlock := cssDeclarationBlock(t, mobileBlock, ".fleet-table tbody tr.row-review")
+	if !strings.Contains(mobileReviewBlock, "border-left: 4px solid var(--warn-ink)") {
+		t.Errorf("mobile .row-review must keep its single 4px left stripe; got %q", strings.TrimSpace(mobileReviewBlock))
+	}
+	if regexp.MustCompile(`box-shadow\s*:\s*inset`).MatchString(mobileReviewBlock) {
+		t.Errorf("mobile .row-review must not combine an inset box-shadow stripe with its left border; got %q", strings.TrimSpace(mobileReviewBlock))
+	}
+	if !regexp.MustCompile(`box-shadow\s*:\s*none`).MatchString(mobileReviewBlock) {
+		t.Errorf("mobile .row-review must reset inherited box-shadow; got %q", strings.TrimSpace(mobileReviewBlock))
 	}
 }

@@ -616,14 +616,14 @@ func TestContainerListLedgerMarkupStatusStampsAndControls(t *testing.T) {
 		`data-availability-count="unavailable" data-count="1"`,
 		`data-availability-count="in_repair" data-count="0"`,
 		`data-availability-count="in_use" data-count="0"`,
-		`<div class="table-wrap" tabindex="0" role="region" aria-label="Таблица контейнеров">`,
+		`<div class="table-wrap fleet-table-wrap" tabindex="0" role="region" aria-label="Таблица контейнеров">`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("GET /containers missing %q: %s", want, body)
 		}
 	}
 
-	tableWrapStart := strings.Index(body, `<div class="table-wrap"`)
+	tableWrapStart := strings.Index(body, `<div class="table-wrap fleet-table-wrap"`)
 	tableWrapEnd := strings.Index(body[tableWrapStart:], `</div>`)
 	tableStart := strings.Index(body, `<table class="fleet-table">`)
 	if tableWrapStart == -1 || tableWrapEnd == -1 || tableStart < tableWrapStart || tableStart > tableWrapStart+tableWrapEnd {
