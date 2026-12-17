@@ -41,6 +41,8 @@ type Deps struct {
 	Exchange *exchange.Service
 	// AI задаёт read-only ИИ-сервис объяснений; nil означает режим off.
 	AI *ai.Service
+	// OCR задаёт опциональный локальный OCR-сервис скана номера; nil означает режим off.
+	OCR *ai.OCRService
 	// PhotoDir задаёт закрытый каталог фото (вне web-root).
 	PhotoDir string
 	// SessionTTL задаёт срок жизни сессии; 0 означает 12 часов.
@@ -81,6 +83,11 @@ func routesMux(deps Deps) *http.ServeMux {
 	mux.HandleFunc("GET /photos/{id}", handlePhoto)
 	mux.HandleFunc("GET /", handlers.handleRoot)
 	mux.Handle("GET /containers", RequireRole(ActionReadCard)(http.HandlerFunc(handlers.handleList)))
+	if handlers.scanActive() {
+		mux.Handle("POST /containers/scan", RequireRole(ActionReadCard)(http.HandlerFunc(handlers.handleContainerScan)))
+	} else {
+		mux.HandleFunc("POST /containers/scan", handlers.handleContainerScan)
+	}
 	mux.Handle("GET /containers/{number}", RequireRole(ActionReadCard)(http.HandlerFunc(handlers.handleCard)))
 	mux.Handle("POST /containers/{number}/gate-in", RequireRole(ActionRecordMovement)(http.HandlerFunc(handlers.handleGateIn)))
 	mux.Handle("POST /containers/{number}/gate-out", RequireRole(ActionRecordMovement)(http.HandlerFunc(handlers.handleGateOut)))
@@ -127,7 +134,14 @@ func routesMux(deps Deps) *http.ServeMux {
 	mux.Handle("POST /accruals/{id}/exchange/send", RequireRole(ActionSendExchange)(http.HandlerFunc(exchangeHandler.handleSendExchange)))
 	mux.Handle("POST /accruals/{id}/exchange/refresh", RequireRole(ActionRefreshExchange)(http.HandlerFunc(exchangeHandler.handleRefreshExchange)))
 
-	mux.Handle("GET /static/", staticFileServer())
+	staticHandler := staticFileServer()
+	mux.Handle("GET /static/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/static/scan.js" && !handlers.scanActive() {
+			http.NotFound(w, r)
+			return
+		}
+		staticHandler.ServeHTTP(w, r)
+	}))
 	return mux
 }
 

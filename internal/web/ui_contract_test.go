@@ -238,6 +238,12 @@ func TestStylesDefineContractClasses(t *testing.T) {
 		".field",
 		".menu",
 		".top-nav",
+		".scan-form",
+		".scan-result",
+		".scan-candidate",
+		".scan-number",
+		".scan-marks",
+		".scan-warning",
 	}
 	for _, selector := range requiredSelectors {
 		if !hasCSSSelector(css, selector) {
@@ -252,6 +258,38 @@ func TestStylesDefineContractClasses(t *testing.T) {
 	for _, token := range []string{"var(--bg-surface)", "var(--border-subtle)", "var(--accent)"} {
 		if !strings.Contains(importantBlock, token) {
 			t.Errorf(".important-now must use design token %s; got %q", token, strings.TrimSpace(importantBlock))
+		}
+	}
+	scanFormBlock := cssDeclarationBlock(t, css, ".scan-form")
+	for _, want := range []string{"flex-wrap: wrap", "var(--bg-surface)", "var(--border-subtle)"} {
+		if !strings.Contains(scanFormBlock, want) {
+			t.Errorf(".scan-form missing %q; got %q", want, strings.TrimSpace(scanFormBlock))
+		}
+	}
+	scanFieldBlock := cssDeclarationBlock(t, css, ".scan-form .field")
+	for _, want := range []string{"flex: 1 1", "min-width: 0"} {
+		if !strings.Contains(scanFieldBlock, want) {
+			t.Errorf(".scan-form .field missing %q; got %q", want, strings.TrimSpace(scanFieldBlock))
+		}
+	}
+	scanFileBlock := cssDeclarationBlock(t, css, `.scan-form input[type="file"]`)
+	if !regexp.MustCompile(`(?i)min-height\s*:\s*44px`).MatchString(scanFileBlock) {
+		t.Errorf(".scan-form file input must keep a 44px target; got %q", strings.TrimSpace(scanFileBlock))
+	}
+	scanLinkBlock := cssDeclarationBlock(t, css, ".scan-candidate .button-link")
+	if !regexp.MustCompile(`(?i)min-height\s*:\s*44px`).MatchString(scanLinkBlock) {
+		t.Errorf(".scan-candidate .button-link must keep a 44px target; got %q", strings.TrimSpace(scanLinkBlock))
+	}
+	scanWarningBlock := cssDeclarationBlock(t, css, ".scan-warning")
+	for _, token := range []string{"var(--warn-bg)", "var(--warn-border)", "var(--warn-ink)"} {
+		if !strings.Contains(scanWarningBlock, token) {
+			t.Errorf(".scan-warning must use design token %s; got %q", token, strings.TrimSpace(scanWarningBlock))
+		}
+	}
+	scanErrorBlock := cssDeclarationBlock(t, css, ".scan-result .scan-error")
+	for _, token := range []string{"var(--danger-bg)", "var(--danger-border)", "var(--danger-ink)"} {
+		if !strings.Contains(scanErrorBlock, token) {
+			t.Errorf(".scan-result .scan-error must use design token %s; got %q", token, strings.TrimSpace(scanErrorBlock))
 		}
 	}
 
@@ -269,6 +307,41 @@ func TestStylesDefineContractClasses(t *testing.T) {
 	for _, marker := range []string{`data-important-now`, `aria-labelledby="important-now-heading"`, `aria-describedby="important-now-hint"`} {
 		if !strings.Contains(body, marker) {
 			t.Errorf("GET /summary markup missing %s", marker)
+		}
+	}
+
+	// Default OCR mode is off: /containers keeps existing search markup, has no
+	// scan form/script, and stays free of inline styles, scripts and handlers.
+	resp, containersBody := getWithClient(t, dispatcher, baseURL+"/containers")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /containers status = %d, want 200; body=%s", resp.StatusCode, containersBody)
+	}
+	for _, preserved := range []string{`class="filters"`, `id="q" name="q"`, `data-row-count=`} {
+		if !strings.Contains(containersBody, preserved) {
+			t.Errorf("GET /containers missing existing markup %q", preserved)
+		}
+	}
+	for _, absent := range []string{
+		`class="scan-form"`,
+		`action="/containers/scan"`,
+		`hx-post="/containers/scan"`,
+		`id="scan_photo"`,
+		`id="scan-result"`,
+		`<script src="/static/scan.js" defer></script>`,
+	} {
+		if strings.Contains(containersBody, absent) {
+			t.Errorf("default off /containers must not contain %q", absent)
+		}
+	}
+	if regexp.MustCompile(`(?i)<[^>]+\sstyle\s*=`).MatchString(containersBody) {
+		t.Errorf("GET /containers must not contain inline style attributes")
+	}
+	if regexp.MustCompile(`(?i)<[^>]+\son[a-z]+\s*=`).MatchString(containersBody) {
+		t.Errorf("GET /containers must not contain inline event handlers")
+	}
+	for _, match := range regexp.MustCompile(`(?i)<script[^>]*>`).FindAllString(containersBody, -1) {
+		if !strings.Contains(match, `src=`) {
+			t.Errorf("GET /containers must not contain inline script tags: %s", match)
 		}
 	}
 }

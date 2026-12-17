@@ -3,11 +3,15 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -16,8 +20,10 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"kudabox/internal/ai"
 	"kudabox/internal/containers"
 	"kudabox/internal/domain"
+	"kudabox/internal/photos"
 )
 
 type containerFixtureEnv struct {
@@ -2018,4 +2024,846 @@ func TestCardPrimaryActionMatrix(t *testing.T) {
 		page.CanReadAccrual = true
 		assertHidden(t, primaryCardAction("ghost", page))
 	})
+}
+
+type scanFakeReader struct {
+	candidates []ai.NumberCandidate
+	err        error
+	calls      int
+}
+
+func (r *scanFakeReader) Read(_ context.Context, _ []byte) ([]ai.NumberCandidate, error) {
+	r.calls++
+	if r.err != nil {
+		return nil, r.err
+	}
+	return r.candidates, nil
+}
+
+func newLocalScanOCRService(reader ai.NumberReader, pool *pgxpool.Pool) *ai.OCRService {
+	return &ai.OCRService{
+		Reader:   reader,
+		Store:    ai.NewStore(pool),
+		Mode:     "local",
+		Provider: "fake-ocr",
+		Model:    "fake-model",
+	}
+}
+
+func startScanTestServer(t *testing.T, pool *pgxpool.Pool, photoDir string, svc *ai.OCRService) string {
+	t.Helper()
+	deps := Deps{DB: pool, PhotoDir: photoDir, OCR: svc}
+	ts := startTestServer(t, withMiddleware(deps, routesMux(deps)))
+	return ts.URL
+}
+
+func scanPhotoDirEntryCount(t *testing.T, dir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return 0
+	}
+	if err != nil {
+		t.Fatalf("read scan photo dir: %v", err)
+	}
+	return len(entries)
+}
+
+type scanReadOnlySnapshot struct {
+	Events       int
+	State        string
+	Availability string
+	Reviews      int
+	Surveys      int
+	Photos       int
+	Leases       int
+	Accruals     int
+}
+
+func snapshotScanReadOnly(t *testing.T, pool *pgxpool.Pool) scanReadOnlySnapshot {
+	t.Helper()
+	ctx := context.Background()
+	count := func(table string) int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, "SELECT count(*) FROM "+table).Scan(&n); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		return n
+	}
+	snapshot := scanReadOnlySnapshot{
+		Events:   count("container_events"),
+		Reviews:  count("event_reviews"),
+		Surveys:  count("surveys"),
+		Photos:   count("photos"),
+		Leases:   count("leases"),
+		Accruals: count("accruals"),
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(string_agg(t::text, '|' ORDER BY container_id), '')
+		FROM container_state t`).Scan(&snapshot.State); err != nil {
+		t.Fatalf("snapshot container_state: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `
+		SELECT COALESCE(string_agg(t::text, '|' ORDER BY container_id), '')
+		FROM container_availability t`).Scan(&snapshot.Availability); err != nil {
+		t.Fatalf("snapshot container_availability: %v", err)
+	}
+	return snapshot
+}
+
+func scanTableCount(t *testing.T, pool *pgxpool.Pool, table string) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(context.Background(), "SELECT count(*) FROM "+table).Scan(&n); err != nil {
+		t.Fatalf("count %s: %v", table, err)
+	}
+	return n
+}
+
+type scanAuditRow struct {
+	ActorID       int64
+	Role          string
+	Kind          string
+	InputHash     string
+	Source        string
+	Provider      string
+	Model         string
+	PromptVersion string
+	ResultCount   int
+	ErrorCode     string
+}
+
+func latestScanAudit(t *testing.T, pool *pgxpool.Pool) scanAuditRow {
+	t.Helper()
+	var row scanAuditRow
+	err := pool.QueryRow(context.Background(), `
+		SELECT actor_id, role, kind, input_hash, source, provider, model,
+		       prompt_version, result_count, error_code
+		FROM ai_audit_log
+		ORDER BY id DESC
+		LIMIT 1`).Scan(
+		&row.ActorID, &row.Role, &row.Kind, &row.InputHash, &row.Source,
+		&row.Provider, &row.Model, &row.PromptVersion, &row.ResultCount, &row.ErrorCode,
+	)
+	if err != nil {
+		t.Fatalf("read latest ai_audit_log row: %v", err)
+	}
+	return row
+}
+
+func latestScanAuditRaw(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	var raw string
+	err := pool.QueryRow(context.Background(), `
+		SELECT row_to_json(t)::text
+		FROM (SELECT * FROM ai_audit_log ORDER BY id DESC LIMIT 1) t`).Scan(&raw)
+	if err != nil {
+		t.Fatalf("read latest ai_audit_log raw row: %v", err)
+	}
+	return raw
+}
+
+func scanLogin(t *testing.T, pool *pgxpool.Pool, baseURL, username string) (*http.Client, string) {
+	t.Helper()
+	client := newBrowser()
+	loginClient(t, client, baseURL, username, testDemoPassword)
+	return client, sessionCSRFForUser(t, pool, username)
+}
+
+func scanFormBlock(t *testing.T, body string) string {
+	t.Helper()
+	marker := `class="scan-form"`
+	index := strings.Index(body, marker)
+	if index == -1 {
+		t.Fatalf("body missing scan form: %s", body)
+	}
+	start := strings.LastIndex(body[:index], "<form")
+	if start == -1 {
+		t.Fatalf("body missing <form before scan-form: %s", body)
+	}
+	endRel := strings.Index(body[start:], "</form>")
+	if endRel == -1 {
+		t.Fatalf("scan form missing closing tag: %s", body)
+	}
+	return body[start : start+endRel+len("</form>")]
+}
+
+func assertScanFormAbsent(t *testing.T, body string) {
+	t.Helper()
+	for _, absent := range []string{
+		`class="scan-form"`,
+		`action="/containers/scan"`,
+		`hx-post="/containers/scan"`,
+		`id="scan_photo"`,
+		`id="scan_photo_camera"`,
+		`id="scan-result"`,
+		`<script src="/static/scan.js" defer></script>`,
+	} {
+		if strings.Contains(body, absent) {
+			t.Errorf("inactive OCR page must not contain %q", absent)
+		}
+	}
+}
+
+func assertNoInlineScanMarkup(t *testing.T, block string) {
+	t.Helper()
+	if regexp.MustCompile(`(?i)\sstyle\s*=`).MatchString(block) {
+		t.Errorf("scan form markup must not contain inline styles: %s", block)
+	}
+	if regexp.MustCompile(`(?i)\son[a-z]+\s*=`).MatchString(block) {
+		t.Errorf("scan form markup must not contain inline handlers: %s", block)
+	}
+}
+
+func TestContainerScanInactiveHidesFormScriptAndRoute(t *testing.T) {
+	pool := startWebTestDB(t)
+	seedContainerFixtures(t, pool)
+
+	offReader := &scanFakeReader{candidates: []ai.NumberCandidate{{RawText: "CSQU3054383"}}}
+	cases := []struct {
+		name   string
+		svc    *ai.OCRService
+		reader *scanFakeReader
+	}{
+		{
+			name: "nil_ocr",
+			svc:  nil,
+		},
+		{
+			name:   "mode_off",
+			svc:    &ai.OCRService{Reader: offReader, Store: ai.NewStore(pool), Mode: "off"},
+			reader: offReader,
+		},
+		{
+			name: "local_without_reader",
+			svc:  &ai.OCRService{Store: ai.NewStore(pool), Mode: "local"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			photoDir := t.TempDir()
+			baseURL := startScanTestServer(t, pool, photoDir, tc.svc)
+			client, csrf := scanLogin(t, pool, baseURL, "dispatcher")
+
+			resp, body := getWithClient(t, client, baseURL+"/containers")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET /containers status = %d, want 200; body=%s", resp.StatusCode, body)
+			}
+			assertScanFormAbsent(t, body)
+			for _, preserved := range []string{
+				`class="filters"`,
+				`id="q" name="q"`,
+				`data-row-count=`,
+				`Поиск по номеру`,
+			} {
+				if !strings.Contains(body, preserved) {
+					t.Errorf("inactive OCR page lost existing list markup %q", preserved)
+				}
+			}
+
+			resp, _ = getWithClient(t, newBrowser(), baseURL+"/static/scan.js")
+			if resp.StatusCode != http.StatusNotFound {
+				t.Errorf("off GET /static/scan.js status = %d, want 404", resp.StatusCode)
+			}
+
+			beforeState := snapshotScanReadOnly(t, pool)
+			auditBefore := scanTableCount(t, pool, "ai_audit_log")
+			jpeg := surveyJPEGFixture(t)
+
+			// Multipart without X-CSRF-Token is still rejected by middleware even
+			// when the hidden csrf_token field is present.
+			resp, respBody := postFileMultipart(t, client, baseURL+"/containers/scan", "photo", "scan.jpg", jpeg,
+				map[string]string{"csrf_token": csrf},
+				map[string]string{"HX-Request": "true"})
+			if resp.StatusCode != http.StatusForbidden {
+				t.Errorf("off scan without CSRF header status = %d, want 403; body=%s", resp.StatusCode, respBody)
+			}
+
+			resp, respBody = postFileMultipart(t, client, baseURL+"/containers/scan", "photo", "scan.jpg", jpeg,
+				map[string]string{"csrf_token": csrf},
+				map[string]string{"X-CSRF-Token": csrf, "HX-Request": "true"})
+			if resp.StatusCode != http.StatusNotFound {
+				t.Errorf("off scan with valid CSRF header status = %d, want 404; body=%s", resp.StatusCode, respBody)
+			}
+			if tc.reader != nil && tc.reader.calls != 0 {
+				t.Errorf("off OCR reader calls = %d, want 0", tc.reader.calls)
+			}
+			if got := scanTableCount(t, pool, "ai_audit_log"); got != auditBefore {
+				t.Errorf("off scan wrote audit rows: got %d, want %d", got, auditBefore)
+			}
+			if after := snapshotScanReadOnly(t, pool); after != beforeState {
+				t.Errorf("off scan mutated read-only state: before=%+v after=%+v", beforeState, after)
+			}
+			if got := scanPhotoDirEntryCount(t, photoDir); got != 0 {
+				t.Errorf("off scan wrote photo files: got %d entries", got)
+			}
+			if got := surveyStagingFileCount(t, photoDir); got != 0 {
+				t.Errorf("off scan wrote staging files: got %d", got)
+			}
+		})
+	}
+}
+
+func TestContainerScanFormMarkupScriptAndConditionalInclude(t *testing.T) {
+	pool := startWebTestDB(t)
+	seedContainerFixtures(t, pool)
+	reader := &scanFakeReader{candidates: []ai.NumberCandidate{{RawText: "CSQU3054383"}}}
+	photoDir := t.TempDir()
+	baseURL := startScanTestServer(t, pool, photoDir, newLocalScanOCRService(reader, pool))
+	client, csrf := scanLogin(t, pool, baseURL, "dispatcher")
+
+	resp, body := getWithClient(t, client, baseURL+"/containers")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /containers status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	wantFormOpen := `<form class="scan-form" method="post" action="/containers/scan" enctype="multipart/form-data" hx-post="/containers/scan" hx-encoding="multipart/form-data" hx-headers='{"X-CSRF-Token":"` + csrf + `"}' hx-target="#scan-result" hx-swap="innerHTML">`
+	if !strings.Contains(body, wantFormOpen) {
+		t.Errorf("GET /containers missing exact scan form open tag %q", wantFormOpen)
+	}
+	form := scanFormBlock(t, body)
+	for _, want := range []string{
+		`<input type="hidden" name="csrf_token" value="` + csrf + `">`,
+		`<input id="scan_photo" name="photo" type="file" accept="image/jpeg,image/png" required>`,
+		`id="scan_photo_camera"`,
+		`type="file"`,
+		`capture="environment"`,
+		`<button type="submit" class="primary">Сканировать номер</button>`,
+		`<div id="scan-result" aria-live="polite">`,
+		`<noscript>`,
+		`X-CSRF-Token`,
+		`камер`,
+		`scan.js`,
+	} {
+		if !strings.Contains(form, want) {
+			t.Errorf("scan form missing %q; form=%s", want, form)
+		}
+	}
+	cameraTag := regexp.MustCompile(`<input[^>]*id="scan_photo_camera"[^>]*>`).FindString(form)
+	if cameraTag == "" {
+		t.Fatalf("scan form missing camera input tag: %s", form)
+	}
+	if strings.Contains(cameraTag, " name=") {
+		t.Errorf("camera input must not have a name attribute so it is not submitted by default: %s", cameraTag)
+	}
+	assertNoInlineScanMarkup(t, form)
+	if !strings.Contains(body, `<script src="/static/scan.js" defer></script>`) {
+		t.Errorf("active OCR /containers page missing external scan.js script tag")
+	}
+	for _, preserved := range []string{
+		`class="filters"`,
+		`id="q" name="q"`,
+		`data-row-count=`,
+		`Поиск по номеру`,
+	} {
+		if !strings.Contains(body, preserved) {
+			t.Errorf("active OCR /containers page lost existing list markup %q", preserved)
+		}
+	}
+
+	// scan.js is included only on the fleet list page, not on the card or summary.
+	for _, path := range []string{"/containers/CSQU3054383", "/summary"} {
+		otherResp, otherBody := getWithClient(t, client, baseURL+path)
+		if otherResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200; body=%s", path, otherResp.StatusCode, otherBody)
+		}
+		if strings.Contains(otherBody, `/static/scan.js`) {
+			t.Errorf("GET %s must not include scan.js script tag", path)
+		}
+		assertScanFormAbsent(t, otherBody)
+	}
+
+	resp, script := getWithClient(t, newBrowser(), baseURL+"/static/scan.js")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /static/scan.js status = %d, want 200; body=%s", resp.StatusCode, script)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "javascript") {
+		t.Errorf("GET /static/scan.js Content-Type = %q, want javascript", ct)
+	}
+	for _, want := range []string{
+		"DataTransfer",
+		"#scan_photo",
+		"#scan_photo_camera",
+		"#scan-result",
+		"DOMContentLoaded",
+		"Не удалось перенести фото с камеры. Выберите файл JPEG или PNG вручную.",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("GET /static/scan.js missing %q", want)
+		}
+	}
+	for _, banned := range []string{"<script", "innerHTML", "style=", "onclick="} {
+		if strings.Contains(strings.ToLower(script), strings.ToLower(banned)) {
+			t.Errorf("GET /static/scan.js must not contain %q", banned)
+		}
+	}
+}
+
+func TestContainerScanHTMXFragmentFullPageAndReadOnlyAudit(t *testing.T) {
+	pool := startWebTestDB(t)
+	env := seedContainerFixtures(t, pool)
+	reader := &scanFakeReader{candidates: []ai.NumberCandidate{{RawText: "csqu 3054383", Confidence: 0.98}}}
+	photoDir := t.TempDir()
+	baseURL := startScanTestServer(t, pool, photoDir, newLocalScanOCRService(reader, pool))
+	client, csrf := scanLogin(t, pool, baseURL, "dispatcher")
+
+	jpeg := surveyJPEGFixture(t)
+	hash := sha256.Sum256(jpeg)
+	wantHash := hex.EncodeToString(hash[:])
+	beforeState := snapshotScanReadOnly(t, pool)
+	auditBefore := scanTableCount(t, pool, "ai_audit_log")
+
+	// Multipart with hidden csrf_token but without X-CSRF-Token header fails closed in middleware.
+	resp, body := postFileMultipart(t, client, baseURL+"/containers/scan", "photo", "scan.jpg", jpeg,
+		map[string]string{"csrf_token": csrf},
+		map[string]string{"HX-Request": "true"})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("multipart scan without X-CSRF-Token status = %d, want 403; body=%s", resp.StatusCode, body)
+	}
+	if reader.calls != 0 {
+		t.Fatalf("reader calls after CSRF rejection = %d, want 0", reader.calls)
+	}
+	if got := scanTableCount(t, pool, "ai_audit_log"); got != auditBefore {
+		t.Fatalf("CSRF rejection changed audit rows: got %d, want %d", got, auditBefore)
+	}
+
+	// HTMX request receives only the scan result fragment with data-scan-result.
+	resp, body = postFileMultipart(t, client, baseURL+"/containers/scan", "photo", "scan.jpg", jpeg,
+		map[string]string{"csrf_token": csrf},
+		map[string]string{"X-CSRF-Token": csrf, "HX-Request": "true"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HTMX scan status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Errorf("HTMX scan Content-Type = %q, want text/html", ct)
+	}
+	for _, want := range []string{
+		`data-scan-result`,
+		`Номер: CSQU3054383`,
+		`формат ISO 6346`,
+		`контрольная цифра пройдена`,
+		`href="/containers?q=CSQU3054383"`,
+		`Подставить в поиск`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("HTMX scan fragment missing %q; body=%s", want, body)
+		}
+	}
+	for _, absent := range []string{
+		`<!doctype html>`,
+		`<html`,
+		`<main`,
+		`<form`,
+		`app-shell`,
+	} {
+		if strings.Contains(strings.ToLower(body), strings.ToLower(absent)) {
+			t.Errorf("HTMX scan fragment must not contain full layout marker %q; body=%s", absent, body)
+		}
+	}
+	for _, finance := range []string{"₽", "стоимость", "начислен", "cost_minor", "ставка"} {
+		if strings.Contains(strings.ToLower(body), strings.ToLower(finance)) {
+			t.Errorf("scan result fragment must not contain financial field/marker %q; body=%s", finance, body)
+		}
+	}
+	if reader.calls != 1 {
+		t.Errorf("reader calls after successful scan = %d, want 1", reader.calls)
+	}
+
+	if got := scanTableCount(t, pool, "ai_audit_log"); got != auditBefore+1 {
+		t.Errorf("audit row count after scan = %d, want %d", got, auditBefore+1)
+	}
+	audit := latestScanAudit(t, pool)
+	if audit.Kind != "container_scan" || audit.Source != "ocr" {
+		t.Errorf("audit kind/source = %q/%q, want container_scan/ocr", audit.Kind, audit.Source)
+	}
+	if audit.ActorID != env.dispatcherID || audit.Role != "dispatcher" {
+		t.Errorf("audit actor/role = %d/%q, want %d/dispatcher", audit.ActorID, audit.Role, env.dispatcherID)
+	}
+	if audit.Provider != "fake-ocr" || audit.Model != "fake-model" {
+		t.Errorf("audit provider/model = %q/%q, want fake-ocr/fake-model", audit.Provider, audit.Model)
+	}
+	if audit.InputHash != wantHash || len(audit.InputHash) != 64 {
+		t.Errorf("audit input_hash = %q, want sha256 %q", audit.InputHash, wantHash)
+	}
+	if audit.ResultCount != 1 || audit.ErrorCode != "" {
+		t.Errorf("audit result_count/error_code = %d/%q, want 1/empty", audit.ResultCount, audit.ErrorCode)
+	}
+	rawAudit := latestScanAuditRaw(t, pool)
+	for _, forbidden := range []string{"scan.jpg", "photo", "base64", "raw"} {
+		if strings.Contains(strings.ToLower(rawAudit), forbidden) {
+			t.Errorf("audit row must not store raw photo metadata %q: %s", forbidden, rawAudit)
+		}
+	}
+	if after := snapshotScanReadOnly(t, pool); after != beforeState {
+		t.Errorf("scan mutated events/projection/reviews/photos: before=%+v after=%+v", beforeState, after)
+	}
+	if got := scanPhotoDirEntryCount(t, photoDir); got != 0 {
+		t.Errorf("scan wrote files into PhotoDir: got %d entries", got)
+	}
+	if got := surveyStagingFileCount(t, photoDir); got != 0 {
+		t.Errorf("scan wrote staging files: got %d", got)
+	}
+
+	// Non-HTMX POST returns the full /containers page with the result in #scan-result.
+	resp, body = postFileMultipart(t, client, baseURL+"/containers/scan", "photo", "scan.jpg", jpeg,
+		map[string]string{"csrf_token": csrf},
+		map[string]string{"X-CSRF-Token": csrf})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("full-page scan status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	for _, want := range []string{
+		`<!doctype html>`,
+		`<main id="main"`,
+		`class="app-shell"`,
+		`class="scan-form"`,
+		`id="scan-result"`,
+		`data-scan-result`,
+		`Номер: CSQU3054383`,
+		`href="/containers?q=CSQU3054383"`,
+		`Подставить в поиск`,
+		`data-row-count=`,
+		`data-container-number="CSQU3054383"`,
+		`<script src="/static/scan.js" defer></script>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("full-page scan response missing %q; body=%s", want, body)
+		}
+	}
+	if got := strings.Count(body, "<main"); got != 1 {
+		t.Errorf("full-page scan response has %d <main> elements, want 1", got)
+	}
+	if got := scanTableCount(t, pool, "ai_audit_log"); got != auditBefore+2 {
+		t.Errorf("audit row count after full-page scan = %d, want %d", got, auditBefore+2)
+	}
+	if after := snapshotScanReadOnly(t, pool); after != beforeState {
+		t.Errorf("full-page scan mutated events/projection/reviews/photos: before=%+v after=%+v", beforeState, after)
+	}
+	if got := scanPhotoDirEntryCount(t, photoDir); got != 0 {
+		t.Errorf("full-page scan wrote files into PhotoDir: got %d entries", got)
+	}
+	if got := surveyStagingFileCount(t, photoDir); got != 0 {
+		t.Errorf("full-page scan wrote staging files: got %d", got)
+	}
+}
+
+func TestContainerScanCandidateValidationAndSafeErrors(t *testing.T) {
+	pool := startWebTestDB(t)
+	dispatcherID := lookupUserID(t, pool, "dispatcher")
+
+	postScan := func(t *testing.T, reader *scanFakeReader, data []byte, headers map[string]string) (*http.Response, string, string) {
+		t.Helper()
+		photoDir := t.TempDir()
+		baseURL := startScanTestServer(t, pool, photoDir, newLocalScanOCRService(reader, pool))
+		client, csrf := scanLogin(t, pool, baseURL, "dispatcher")
+		if headers == nil {
+			headers = map[string]string{"HX-Request": "true"}
+		}
+		headers["X-CSRF-Token"] = csrf
+		resp, body := postFileMultipart(t, client, baseURL+"/containers/scan", "photo", "scan.jpg", data,
+			map[string]string{"csrf_token": csrf}, headers)
+		return resp, body, photoDir
+	}
+
+	t.Run("wrong check digit has no substitution link", func(t *testing.T) {
+		reader := &scanFakeReader{candidates: []ai.NumberCandidate{{RawText: "CSQU3054384"}}}
+		resp, body, _ := postScan(t, reader, surveyJPEGFixture(t), nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("wrong check digit status = %d, want 200; body=%s", resp.StatusCode, body)
+		}
+		for _, want := range []string{
+			`data-scan-result`,
+			`Номер: CSQU3054384`,
+			`формат ISO 6346`,
+			`контрольная цифра не пройдена`,
+			`Введите номер вручную`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("wrong check digit response missing %q; body=%s", want, body)
+			}
+		}
+		for _, absent := range []string{`Подставить в поиск`, `/containers?q=CSQU3054384`} {
+			if strings.Contains(body, absent) {
+				t.Errorf("wrong check digit response must not contain %q; body=%s", absent, body)
+			}
+		}
+	})
+
+	t.Run("cyrillic homoglyph warns and has no substitution link", func(t *testing.T) {
+		reader := &scanFakeReader{candidates: []ai.NumberCandidate{{RawText: "\u0421SQU3054383"}}}
+		resp, body, _ := postScan(t, reader, surveyJPEGFixture(t), nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("homoglyph status = %d, want 200; body=%s", resp.StatusCode, body)
+		}
+		for _, want := range []string{
+			`data-scan-result`,
+			`кириллические омоглифы`,
+			`формат ISO 6346`,
+			`Введите номер вручную`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("homoglyph response missing %q; body=%s", want, body)
+			}
+		}
+		for _, absent := range []string{`Подставить в поиск`, `href="/containers?q=`} {
+			if strings.Contains(body, absent) {
+				t.Errorf("homoglyph response must not contain %q; body=%s", absent, body)
+			}
+		}
+	})
+
+	t.Run("no candidates shows manual entry message", func(t *testing.T) {
+		reader := &scanFakeReader{candidates: nil}
+		resp, body, _ := postScan(t, reader, surveyJPEGFixture(t), nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("no candidates status = %d, want 200; body=%s", resp.StatusCode, body)
+		}
+		for _, want := range []string{
+			`data-scan-result`,
+			`Номер не распознан. Введите номер вручную.`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("no candidates response missing %q; body=%s", want, body)
+			}
+		}
+		if strings.Contains(body, `Подставить в поиск`) {
+			t.Errorf("no candidates response must not show substitution link; body=%s", body)
+		}
+	})
+
+	t.Run("broken image is rejected with friendly error", func(t *testing.T) {
+		reader := &scanFakeReader{candidates: []ai.NumberCandidate{{RawText: "CSQU3054383"}}}
+		resp, body, photoDir := postScan(t, reader, []byte("not an image"), nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("broken image status = %d, want 400; body=%s", resp.StatusCode, body)
+		}
+		if !strings.Contains(body, `data-scan-result`) || !strings.Contains(body, "JPEG или PNG") {
+			t.Errorf("broken image response missing result block or friendly text: %s", body)
+		}
+		for _, leak := range []string{"ocr:", "invalid image:", "panic", "goroutine"} {
+			if strings.Contains(body, leak) {
+				t.Errorf("broken image response leaked internal detail %q: %s", leak, body)
+			}
+		}
+		if reader.calls != 0 {
+			t.Errorf("broken image reader calls = %d, want 0", reader.calls)
+		}
+		if scanPhotoDirEntryCount(t, photoDir) != 0 || surveyStagingFileCount(t, photoDir) != 0 {
+			t.Errorf("broken image wrote files to PhotoDir/staging")
+		}
+	})
+
+	t.Run("heic is rejected with friendly error", func(t *testing.T) {
+		reader := &scanFakeReader{candidates: []ai.NumberCandidate{{RawText: "CSQU3054383"}}}
+		resp, body, _ := postScan(t, reader, surveyHEICBytes(), nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("HEIC status = %d, want 400; body=%s", resp.StatusCode, body)
+		}
+		if !strings.Contains(body, `data-scan-result`) || !strings.Contains(body, "HEIC") {
+			t.Errorf("HEIC response missing result block or friendly HEIC text: %s", body)
+		}
+		if reader.calls != 0 {
+			t.Errorf("HEIC reader calls = %d, want 0", reader.calls)
+		}
+	})
+
+	t.Run("empty photo is rejected", func(t *testing.T) {
+		reader := &scanFakeReader{candidates: []ai.NumberCandidate{{RawText: "CSQU3054383"}}}
+		resp, body, _ := postScan(t, reader, []byte{}, nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("empty photo status = %d, want 400; body=%s", resp.StatusCode, body)
+		}
+		if !strings.Contains(body, `data-scan-result`) || !strings.Contains(body, "JPEG или PNG") {
+			t.Errorf("empty photo response missing result block or friendly text: %s", body)
+		}
+		if reader.calls != 0 {
+			t.Errorf("empty photo reader calls = %d, want 0", reader.calls)
+		}
+	})
+
+	t.Run("missing photo part is rejected", func(t *testing.T) {
+		reader := &scanFakeReader{candidates: []ai.NumberCandidate{{RawText: "CSQU3054383"}}}
+		photoDir := t.TempDir()
+		baseURL := startScanTestServer(t, pool, photoDir, newLocalScanOCRService(reader, pool))
+		client, csrf := scanLogin(t, pool, baseURL, "dispatcher")
+		resp := postMultipart(t, client, baseURL+"/containers/scan", map[string]string{"csrf_token": csrf}, map[string]string{
+			"X-CSRF-Token": csrf,
+			"HX-Request":   "true",
+		})
+		defer resp.Body.Close()
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		body := string(bodyBytes)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("missing photo status = %d, want 400; body=%s", resp.StatusCode, body)
+		}
+		if !strings.Contains(body, `data-scan-result`) || !strings.Contains(body, "Выберите фото") {
+			t.Errorf("missing photo response missing result block or friendly text: %s", body)
+		}
+		if reader.calls != 0 {
+			t.Errorf("missing photo reader calls = %d, want 0", reader.calls)
+		}
+	})
+
+	t.Run("broken multipart body is rejected without panic", func(t *testing.T) {
+		reader := &scanFakeReader{candidates: []ai.NumberCandidate{{RawText: "CSQU3054383"}}}
+		photoDir := t.TempDir()
+		baseURL := startScanTestServer(t, pool, photoDir, newLocalScanOCRService(reader, pool))
+		client, csrf := scanLogin(t, pool, baseURL, "dispatcher")
+		req, err := http.NewRequest(http.MethodPost, baseURL+"/containers/scan", strings.NewReader("not-multipart"))
+		if err != nil {
+			t.Fatalf("build broken multipart request: %v", err)
+		}
+		req.Header.Set("Content-Type", "multipart/form-data; boundary=broken")
+		req.Header.Set("X-CSRF-Token", csrf)
+		req.Header.Set("HX-Request", "true")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("POST broken multipart: %v", err)
+		}
+		defer resp.Body.Close()
+		bodyBytes, _ := io.ReadAll(resp.Body)
+		body := string(bodyBytes)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("broken multipart status = %d, want 400; body=%s", resp.StatusCode, body)
+		}
+		if !strings.Contains(body, `data-scan-result`) || !strings.Contains(body, "Форма загрузки повреждена") {
+			t.Errorf("broken multipart response missing result block or friendly text: %s", body)
+		}
+		if reader.calls != 0 {
+			t.Errorf("broken multipart reader calls = %d, want 0", reader.calls)
+		}
+	})
+
+	t.Run("oversized photo file is rejected", func(t *testing.T) {
+		reader := &scanFakeReader{candidates: []ai.NumberCandidate{{RawText: "CSQU3054383"}}}
+		resp, body, _ := postScan(t, reader, make([]byte, photos.MaxBytes+1), nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("oversized file status = %d, want 400; body=%s", resp.StatusCode, body)
+		}
+		if !strings.Contains(body, `data-scan-result`) || !strings.Contains(body, "Фото больше допустимого размера 10 МБ") {
+			t.Errorf("oversized file response missing result block or friendly text: %s", body)
+		}
+		if reader.calls != 0 {
+			t.Errorf("oversized file reader calls = %d, want 0", reader.calls)
+		}
+	})
+
+	t.Run("oversized request body is rejected", func(t *testing.T) {
+		reader := &scanFakeReader{candidates: []ai.NumberCandidate{{RawText: "CSQU3054383"}}}
+		resp, body, _ := postScan(t, reader, make([]byte, photos.MaxBytes+(1<<20)+4096), nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("oversized body status = %d, want 400; body=%s", resp.StatusCode, body)
+		}
+		if !strings.Contains(body, `data-scan-result`) || !strings.Contains(body, "Фото больше допустимого размера 10 МБ") {
+			t.Errorf("oversized body response missing result block or friendly text: %s", body)
+		}
+		if reader.calls != 0 {
+			t.Errorf("oversized body reader calls = %d, want 0", reader.calls)
+		}
+	})
+
+	t.Run("provider error is generic and audited without secrets", func(t *testing.T) {
+		secret := "tesseract failed: /usr/bin/tesseract API_KEY=leaky-secret stderr-detail"
+		reader := &scanFakeReader{err: errors.New(secret)}
+		resp, body, _ := postScan(t, reader, surveyJPEGFixture(t), nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("provider error status = %d, want 400; body=%s", resp.StatusCode, body)
+		}
+		if !strings.Contains(body, `data-scan-result`) || !strings.Contains(body, "Не удалось распознать номер") {
+			t.Errorf("provider error response missing result block or friendly text: %s", body)
+		}
+		for _, leak := range []string{"leaky-secret", "API_KEY", "/usr/bin/tesseract", "stderr-detail", "reader failed", "ocr provider"} {
+			if strings.Contains(body, leak) {
+				t.Errorf("provider error response leaked %q: %s", leak, body)
+			}
+		}
+		if reader.calls != 1 {
+			t.Errorf("provider error reader calls = %d, want 1", reader.calls)
+		}
+		audit := latestScanAudit(t, pool)
+		if audit.Kind != "container_scan" || audit.Source != "ocr" || audit.ErrorCode != "ocr_reader_error" {
+			t.Errorf("provider error audit = kind %q source %q error_code %q, want container_scan/ocr/ocr_reader_error",
+				audit.Kind, audit.Source, audit.ErrorCode)
+		}
+		if audit.ActorID != dispatcherID || audit.Role != "dispatcher" {
+			t.Errorf("provider error audit actor/role = %d/%q, want %d/dispatcher", audit.ActorID, audit.Role, dispatcherID)
+		}
+		rawAudit := latestScanAuditRaw(t, pool)
+		for _, leak := range []string{"leaky-secret", "API_KEY", "/usr/bin/tesseract", "stderr-detail"} {
+			if strings.Contains(rawAudit, leak) {
+				t.Errorf("provider error audit row leaked %q: %s", leak, rawAudit)
+			}
+		}
+	})
+}
+
+func TestContainerScanAllRolesAllowedWithoutFinanceFields(t *testing.T) {
+	pool := startWebTestDB(t)
+	reader := &scanFakeReader{candidates: []ai.NumberCandidate{{RawText: "CSQU3054383"}}}
+	photoDir := t.TempDir()
+	// Use a distinct photo dir per role assertion only via server; scan never writes files.
+	baseURL := startScanTestServer(t, pool, photoDir, newLocalScanOCRService(reader, pool))
+	jpeg := surveyJPEGFixture(t)
+
+	roles := []struct {
+		username string
+		role     string
+	}{
+		{"dispatcher", "dispatcher"},
+		{"lease_mgr", "lease_manager"},
+		{"terminal", "terminal_worker"},
+		{"accountant", "accountant"},
+	}
+	beforeAudit := scanTableCount(t, pool, "ai_audit_log")
+	beforeState := snapshotScanReadOnly(t, pool)
+	for i, tc := range roles {
+		t.Run(tc.username, func(t *testing.T) {
+			client, csrf := scanLogin(t, pool, baseURL, tc.username)
+			resp, body := getWithClient(t, client, baseURL+"/containers")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET /containers as %s status = %d, want 200; body=%s", tc.username, resp.StatusCode, body)
+			}
+			if !strings.Contains(body, `class="scan-form"`) {
+				t.Errorf("GET /containers as %s missing scan form", tc.username)
+			}
+			resp, body = postFileMultipart(t, client, baseURL+"/containers/scan", "photo", "scan.jpg", jpeg,
+				map[string]string{"csrf_token": csrf},
+				map[string]string{"X-CSRF-Token": csrf, "HX-Request": "true"})
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("scan as %s status = %d, want 200; body=%s", tc.username, resp.StatusCode, body)
+			}
+			for _, want := range []string{
+				`data-scan-result`,
+				`Номер: CSQU3054383`,
+				`контрольная цифра пройдена`,
+				`Подставить в поиск`,
+				`href="/containers?q=CSQU3054383"`,
+			} {
+				if !strings.Contains(body, want) {
+					t.Errorf("scan as %s missing %q; body=%s", tc.username, want, body)
+				}
+			}
+			for _, finance := range []string{"₽", "начислен", "стоимость", "ставка", "cost_minor"} {
+				if strings.Contains(strings.ToLower(body), strings.ToLower(finance)) {
+					t.Errorf("scan result as %s contains financial detail %q: %s", tc.username, finance, body)
+				}
+			}
+			audit := latestScanAudit(t, pool)
+			if audit.ActorID != lookupUserID(t, pool, tc.username) || audit.Role != tc.role {
+				t.Errorf("audit actor/role as %s = %d/%q, want %d/%q", tc.username, audit.ActorID, audit.Role, lookupUserID(t, pool, tc.username), tc.role)
+			}
+			if got := scanTableCount(t, pool, "ai_audit_log"); got != beforeAudit+i+1 {
+				t.Errorf("audit count after %s scan = %d, want %d", tc.username, got, beforeAudit+i+1)
+			}
+		})
+	}
+	if after := snapshotScanReadOnly(t, pool); after != beforeState {
+		t.Errorf("role scans mutated events/projection/reviews/photos: before=%+v after=%+v", beforeState, after)
+	}
+	if got := scanPhotoDirEntryCount(t, photoDir); got != 0 {
+		t.Errorf("role scans wrote PhotoDir files: got %d", got)
+	}
+	if got := surveyStagingFileCount(t, photoDir); got != 0 {
+		t.Errorf("role scans wrote staging files: got %d", got)
+	}
 }

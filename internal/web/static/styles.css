@@ -705,6 +705,152 @@ input[type="number"] {
   color: var(--warn-ink);
 }
 
+/* Optional local OCR container-number scan on the fleet page. */
+.scan-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem 1rem;
+  min-width: 0;
+  margin: 0 0 1rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+}
+
+.scan-form .field {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.scan-form .hint {
+  overflow-wrap: anywhere;
+}
+
+.scan-form input[type="file"] {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  padding: 0.35rem;
+}
+
+.scan-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.scan-actions button {
+  min-height: 44px;
+}
+
+.scan-form > noscript,
+.scan-form > #scan-result {
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+.scan-form > #scan-result:empty {
+  display: none;
+}
+
+.scan-result {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  min-width: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-md);
+  background: var(--bg-surface-alt);
+}
+
+.scan-result .scan-error {
+  margin: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--danger-border);
+  border-left: 4px solid var(--danger-ink);
+  border-radius: var(--r-md);
+  background: var(--danger-bg);
+  color: var(--danger-ink);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.scan-result .scan-notice,
+.scan-result .scan-summary,
+.scan-result .scan-hint,
+.scan-result .scan-manual {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.scan-result .scan-notice,
+.scan-result .scan-summary {
+  font-weight: 600;
+}
+
+.scan-candidates {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.65rem;
+  min-width: 0;
+}
+
+.scan-candidate {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  min-width: 0;
+  padding: 0.65rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+}
+
+.scan-number {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.scan-marks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0;
+}
+
+.scan-marks .status-badge {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.scan-warning {
+  margin: 0;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--warn-border);
+  border-left: 4px solid var(--warn-ink);
+  border-radius: var(--r-md);
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.scan-candidate .button-link {
+  align-self: flex-start;
+  justify-content: flex-start;
+  min-height: 44px;
+}
+
 /* Application shell (desktop sidebar + topbar, mobile bottom nav). */
 .app-shell {
   display: grid;
@@ -2388,6 +2534,15 @@ input[type="number"] {
 
   .survey-actions button,
   .photo-preview button {
+    width: 100%;
+  }
+
+  .scan-form {
+    padding: 0.75rem;
+  }
+
+  .scan-actions,
+  .scan-actions button {
     width: 100%;
   }
 

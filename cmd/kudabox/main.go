@@ -47,7 +47,23 @@ func webDeps(cfg config.Config, pool *pgxpool.Pool) (web.Deps, error) {
 	if err != nil {
 		return web.Deps{}, fmt.Errorf("init exchange service: %w", err)
 	}
-	aiSvc := ai.NewService(cfg.AI, ai.NewStore(pool))
+	aiStore := ai.NewStore(pool)
+	aiSvc := ai.NewService(cfg.AI, aiStore)
+	var ocrSvc *ai.OCRService
+	if cfg.OCR.Mode == config.OCRModeLocal {
+		// Local OCR only: provider/model are audit metadata for the in-process
+		// tesseract adapter (`tesseract ... -l eng`), not a cloud endpoint.
+		ocrSvc = &ai.OCRService{
+			Reader: &ai.LocalTesseractReader{
+				Path:    cfg.OCR.TesseractPath,
+				Timeout: time.Duration(cfg.OCR.TimeoutSeconds) * time.Second,
+			},
+			Store:    aiStore,
+			Mode:     config.OCRModeLocal,
+			Provider: "tesseract",
+			Model:    "eng",
+		}
+	}
 	return web.Deps{
 		ListenAddr: cfg.ListenAddr,
 		CheckReady: func(checkCtx context.Context) error {
@@ -59,6 +75,7 @@ func webDeps(cfg config.Config, pool *pgxpool.Pool) (web.Deps, error) {
 		Leases:   leases.NewStore(pool, gw, store, leases.DefaultTerms()),
 		Exchange: exSvc,
 		AI:       aiSvc,
+		OCR:      ocrSvc,
 		PhotoDir: cfg.PhotoDir,
 	}, nil
 }
