@@ -653,6 +653,53 @@ input[type="number"] {
   margin: 0.75rem 0 0;
 }
 
+.important-brief {
+  margin-top: 0.75rem;
+  padding: 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-sm);
+  background: var(--bg-surface-alt);
+}
+
+.important-brief-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+
+.important-brief-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.15rem 0.45rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-xs);
+  background: var(--bg-surface);
+  color: var(--ink-muted);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.important-brief-action {
+  align-self: flex-start;
+}
+
+.important-brief-text {
+  margin: 0;
+  color: var(--ink-primary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.important-brief-error {
+  margin: 0.5rem 0 0;
+  color: var(--warn-ink);
+}
+
 /* Application shell (desktop sidebar + topbar, mobile bottom nav). */
 .app-shell {
   display: grid;

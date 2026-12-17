@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"kudabox/internal/ai"
 	"kudabox/internal/containers"
 	"kudabox/internal/exchange"
 	"kudabox/internal/imports"
@@ -38,6 +39,8 @@ type Deps struct {
 	Leases *leases.Store
 	// Exchange задаёт сервис обмена с 1С (mock или live).
 	Exchange *exchange.Service
+	// AI задаёт read-only ИИ-сервис объяснений; nil означает режим off.
+	AI *ai.Service
 	// PhotoDir задаёт закрытый каталог фото (вне web-root).
 	PhotoDir string
 	// SessionTTL задаёт срок жизни сессии; 0 означает 12 часов.

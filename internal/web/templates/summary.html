@@ -31,6 +31,18 @@
     {{else}}
     <p class="empty-state">Срочных пунктов нет</p>
     {{end}}
+    <div class="important-brief" data-important-brief>
+      <div class="important-brief-header">
+        <span class="important-brief-badge" data-brief-label>{{if eq .BriefSource "live"}}ИИ-объяснение{{else}}шаблон{{end}}</span>
+        {{if .AIExplainAvailable}}
+        <a class="button-link secondary important-brief-action" href="{{.BriefExplainHref}}" data-ai-explain>Объяснить (ИИ)</a>
+        {{end}}
+      </div>
+      <p class="important-brief-text" role="status" data-brief-source="{{.BriefSource}}">{{.BriefText}}</p>
+      {{if .BriefError}}
+      <p class="hint important-brief-error" role="alert" data-brief-error>{{.BriefError}}</p>
+      {{end}}
+    </div>
     <p class="hint important-now-as-of">Рассчитано по снимку парка и сводке на <time datetime="{{.SnapshotAtISO}}">{{.SnapshotAtDisplay}}</time></p>
   </section>
 
