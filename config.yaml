@@ -8,3 +8,9 @@ ai:
   api_key: ""
   model: ""
   timeout_seconds: 10
+# Optional local OCR is disabled by default. Local mode requires tesseract in PATH
+# or an executable tesseract_path; cloud OCR is out of scope.
+ocr:
+  mode: off
+  tesseract_path: ""
+  timeout_seconds: 10
