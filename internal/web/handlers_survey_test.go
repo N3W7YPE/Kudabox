@@ -318,6 +318,14 @@ func TestSurveyStaticAssetsUseDataURLPreviewAndNoLegacyBlobURLs(t *testing.T) {
 	if !strings.Contains(hintBlock, "overflow-wrap: anywhere") {
 		t.Errorf(".survey-form .hint must wrap long photo status/filenames; got %q", strings.TrimSpace(hintBlock))
 	}
+	surveyPhotoItemBlock := cssDeclarationBlock(t, css, ".survey-photo-list li")
+	if !strings.Contains(surveyPhotoItemBlock, "min-width: 0") {
+		t.Errorf(".survey-photo-list li must allow shrinking in the card grid so long descriptions cannot overflow mobile viewports; got %q", strings.TrimSpace(surveyPhotoItemBlock))
+	}
+	surveyPhotoHintBlock := cssDeclarationBlock(t, css, ".survey-photo-list .hint")
+	if !strings.Contains(surveyPhotoHintBlock, "overflow-wrap: anywhere") {
+		t.Errorf(".survey-photo-list .hint must wrap long saved survey descriptions; got %q", strings.TrimSpace(surveyPhotoHintBlock))
+	}
 	if !strings.Contains(css, ".survey-form > noscript") {
 		t.Errorf("styles.css missing .survey-form > noscript grid span selector")
 	} else {
