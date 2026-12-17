@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/url"
@@ -2544,6 +2546,105 @@ func TestContainerScanHTMXFragmentFullPageAndReadOnlyAudit(t *testing.T) {
 	}
 	if got := surveyStagingFileCount(t, photoDir); got != 0 {
 		t.Errorf("full-page scan wrote staging files: got %d", got)
+	}
+}
+
+type scanTempInspectReader struct {
+	candidates []ai.NumberCandidate
+	calls      int
+	tmpDir     string
+	duringCall []string
+	readErr    error
+}
+
+func (r *scanTempInspectReader) Read(_ context.Context, _ []byte) ([]ai.NumberCandidate, error) {
+	r.calls++
+	entries, err := os.ReadDir(r.tmpDir)
+	if err != nil {
+		r.readErr = err
+	} else {
+		for _, entry := range entries {
+			r.duringCall = append(r.duringCall, entry.Name())
+		}
+	}
+	return r.candidates, nil
+}
+
+func largeScanPNGFixture(t *testing.T) []byte {
+	t.Helper()
+	const width, height = 720, 720
+	img := image.NewNRGBA(image.Rect(0, 0, width, height))
+	state := uint32(0x9e3779b9)
+	for i := 0; i < len(img.Pix); i += 4 {
+		state ^= state << 13
+		state ^= state >> 17
+		state ^= state << 5
+		img.Pix[i] = byte(state)
+		img.Pix[i+1] = byte(state >> 8)
+		img.Pix[i+2] = byte(state >> 16)
+		img.Pix[i+3] = 0xff
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode large scan png fixture: %v", err)
+	}
+	if buf.Len() <= 1<<20 {
+		t.Fatalf("large scan PNG fixture = %d bytes, want > 1 MiB", buf.Len())
+	}
+	if int64(buf.Len()) > photos.MaxBytes {
+		t.Fatalf("large scan PNG fixture = %d bytes, want <= %d", buf.Len(), photos.MaxBytes)
+	}
+	return buf.Bytes()
+}
+
+func TestContainerScanLargePhotoStaysInMemory(t *testing.T) {
+	pool := startWebTestDB(t)
+	seedContainerFixtures(t, pool)
+	scanTmpDir := t.TempDir()
+	reader := &scanTempInspectReader{
+		candidates: []ai.NumberCandidate{{RawText: "CSQU3054383"}},
+		tmpDir:     scanTmpDir,
+	}
+	photoDir := t.TempDir()
+	baseURL := startScanTestServer(t, pool, photoDir, newLocalScanOCRService(reader, pool))
+	client, csrf := scanLogin(t, pool, baseURL, "dispatcher")
+	t.Setenv("TMPDIR", scanTmpDir)
+
+	pngData := largeScanPNGFixture(t)
+	resp, body := postFileMultipart(t, client, baseURL+"/containers/scan", "photo", "scan-large.png", pngData,
+		map[string]string{"csrf_token": csrf},
+		map[string]string{"X-CSRF-Token": csrf, "HX-Request": "true"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("large scan status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	if reader.calls != 1 {
+		t.Fatalf("large scan reader calls = %d, want 1", reader.calls)
+	}
+	if reader.readErr != nil {
+		t.Fatalf("inspect temp dir during scan: %v", reader.readErr)
+	}
+	if len(reader.duringCall) != 0 {
+		t.Errorf("large scan created temporary files during OCR: %v", reader.duringCall)
+	}
+	if !strings.Contains(body, `data-scan-result`) || !strings.Contains(body, `Номер: CSQU3054383`) {
+		t.Errorf("large scan response missing OCR result: %s", body)
+	}
+	entries, err := os.ReadDir(scanTmpDir)
+	if err != nil {
+		t.Fatalf("read scan temp dir after request: %v", err)
+	}
+	if len(entries) != 0 {
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			names = append(names, entry.Name())
+		}
+		t.Errorf("large scan left temp files after request: %v", names)
+	}
+	if got := scanPhotoDirEntryCount(t, photoDir); got != 0 {
+		t.Errorf("large scan wrote PhotoDir files: got %d", got)
+	}
+	if got := surveyStagingFileCount(t, photoDir); got != 0 {
+		t.Errorf("large scan wrote staging files: got %d", got)
 	}
 }
 

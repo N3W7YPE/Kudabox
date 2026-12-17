@@ -34,7 +34,6 @@ var staticFiles embed.FS
 
 const (
 	scanMultipartOverhead int64 = 1 << 20
-	scanMultipartMemory   int64 = 1 << 20
 )
 
 var (
@@ -833,49 +832,9 @@ func (h *containerHandlers) handleContainerScan(w http.ResponseWriter, r *http.R
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, photos.MaxBytes+scanMultipartOverhead)
-	if err := r.ParseMultipartForm(scanMultipartMemory); err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			h.renderScanResult(w, r, role, http.StatusBadRequest,
-				scanResultError("Фото больше допустимого размера 10 МБ. Выберите файл меньшего размера."))
-			return
-		}
-		h.renderScanResult(w, r, role, http.StatusBadRequest,
-			scanResultError("Форма загрузки повреждена. Выберите фото JPEG или PNG и отправьте форму ещё раз."))
-		return
-	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
-	}
-
-	file, _, err := r.FormFile("photo")
-	if err != nil {
-		h.renderScanResult(w, r, role, http.StatusBadRequest,
-			scanResultError("Выберите фото с номером контейнера (JPEG или PNG, до 10 МБ)."))
-		return
-	}
-	defer file.Close()
-
-	imageBytes, err := io.ReadAll(io.LimitReader(file, photos.MaxBytes+1))
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			h.renderScanResult(w, r, role, http.StatusBadRequest,
-				scanResultError("Фото больше допустимого размера 10 МБ. Выберите файл меньшего размера."))
-			return
-		}
-		h.renderScanResult(w, r, role, http.StatusBadRequest,
-			scanResultError("Не удалось прочитать фото. Выберите корректное изображение JPEG или PNG."))
-		return
-	}
-	if int64(len(imageBytes)) > photos.MaxBytes {
-		h.renderScanResult(w, r, role, http.StatusBadRequest,
-			scanResultError("Фото больше допустимого размера 10 МБ. Выберите файл меньшего размера."))
-		return
-	}
-	if len(imageBytes) == 0 {
-		h.renderScanResult(w, r, role, http.StatusBadRequest,
-			scanResultError("Файл пустой. Выберите фото JPEG или PNG."))
+	imageBytes, message := readScanMultipartPhoto(r)
+	if message != "" {
+		h.renderScanResult(w, r, role, http.StatusBadRequest, scanResultError(message))
 		return
 	}
 
@@ -885,6 +844,50 @@ func (h *containerHandlers) handleContainerScan(w http.ResponseWriter, r *http.R
 		return
 	}
 	h.renderScanResult(w, r, role, http.StatusOK, buildScanResult(candidates))
+}
+
+// readScanMultipartPhoto streams the scan multipart body into memory only,
+// reading at most photos.MaxBytes from the photo part. It never calls
+// ParseMultipartForm, so mime/multipart cannot spill raw photos to OS temp
+// files before validation and re-encoding.
+func readScanMultipartPhoto(r *http.Request) ([]byte, string) {
+	mr, err := r.MultipartReader()
+	if err != nil {
+		return nil, scanMultipartErrorMessage(err)
+	}
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			return nil, "Выберите фото с номером контейнера (JPEG или PNG, до 10 МБ)."
+		}
+		if err != nil {
+			return nil, scanMultipartErrorMessage(err)
+		}
+		if part.FormName() != "photo" || part.FileName() == "" {
+			_ = part.Close()
+			continue
+		}
+		imageBytes, readErr := io.ReadAll(io.LimitReader(part, photos.MaxBytes+1))
+		_ = part.Close()
+		if readErr != nil {
+			return nil, scanMultipartErrorMessage(readErr)
+		}
+		if int64(len(imageBytes)) > photos.MaxBytes {
+			return nil, "Фото больше допустимого размера 10 МБ. Выберите файл меньшего размера."
+		}
+		if len(imageBytes) == 0 {
+			return nil, "Файл пустой. Выберите фото JPEG или PNG."
+		}
+		return imageBytes, ""
+	}
+}
+
+func scanMultipartErrorMessage(err error) string {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		return "Фото больше допустимого размера 10 МБ. Выберите файл меньшего размера."
+	}
+	return "Форма загрузки повреждена. Выберите фото JPEG или PNG и отправьте форму ещё раз."
 }
 
 func scanResultError(message string) *scanResultView {

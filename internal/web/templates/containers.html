@@ -79,7 +79,7 @@
   <div class="scan-actions">
     <button type="submit" class="primary">Сканировать номер</button>
   </div>
-  <noscript><p class="noscript-warning">Для отправки фото нужен JavaScript: multipart-запрос требует заголовок X-CSRF-Token, который добавляет htmx, а фото с камеры переносится в основное поле скриптом scan.js. Включите JavaScript или выберите фото из галереи в основном поле.</p></noscript>
+  <noscript><p class="noscript-warning">Для отправки фото нужен JavaScript: заголовок X-CSRF-Token добавляет htmx, а фото с камеры переносится в основное поле скриптом scan.js. Включите JavaScript.</p></noscript>
   <div id="scan-result" aria-live="polite">{{template "scan_result" .}}</div>
 </form>
 {{end}}
