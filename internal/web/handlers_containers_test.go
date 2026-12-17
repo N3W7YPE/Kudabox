@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1275,4 +1276,746 @@ func currentStateVersion(t *testing.T, pool *pgxpool.Pool, containerID int64) in
 		t.Fatalf("read state version: %v", err)
 	}
 	return version
+}
+
+func cardHeaderHTML(t *testing.T, body string) string {
+	t.Helper()
+	start := strings.Index(body, `<header class="page-header">`)
+	if start < 0 {
+		t.Fatalf("card header missing in body: %s", body)
+	}
+	end := strings.Index(body[start:], `</header>`)
+	if end < 0 {
+		t.Fatalf("card header closing tag missing in body: %s", body)
+	}
+	return body[start : start+end+len("</header>")]
+}
+
+func cardAvailabilityBadge(t *testing.T, body string) (openTag, inner string) {
+	t.Helper()
+	pattern := regexp.MustCompile(`(?s)<p class="availability-badge"([^>]*)>(.*?)</p>`)
+	match := pattern.FindStringSubmatch(body)
+	if len(match) != 3 {
+		t.Fatalf("availability badge missing in body: %s", body)
+	}
+	return match[1], match[2]
+}
+
+func cardActionPanelByMarker(t *testing.T, body, marker string) (openAttrs, content string) {
+	t.Helper()
+	pattern := regexp.MustCompile(`(?s)<details class="action-panel"([^>]*)>(.*?)</details>`)
+	for _, match := range pattern.FindAllStringSubmatch(body, -1) {
+		if strings.Contains(match[2], marker) {
+			return match[1], match[2]
+		}
+	}
+	t.Fatalf("no action-panel containing %q in body: %s", marker, body)
+	return "", ""
+}
+
+func cardPrimaryActionLink(t *testing.T, header string) (attrs, label string) {
+	t.Helper()
+	pattern := regexp.MustCompile(`<a class="button-link primary"([^>]*)>([^<]*)</a>`)
+	match := pattern.FindStringSubmatch(header)
+	if len(match) != 3 {
+		t.Fatalf("primary action link missing in header: %s", header)
+	}
+	return match[1], match[2]
+}
+
+func cardAxisHTML(t *testing.T, body, axis string) string {
+	t.Helper()
+	pattern := regexp.MustCompile(`(?s)<div class="axis" data-axis="` + regexp.QuoteMeta(axis) + `">.*?</div>`)
+	block := pattern.FindString(body)
+	if block == "" {
+		t.Fatalf("axis %q missing in body: %s", axis, body)
+	}
+	return block
+}
+
+func TestContainerCardPlateProvenanceLocalizedReasonAndActionPanels(t *testing.T) {
+	pool := startWebTestDB(t)
+	env := seedContainerFixtures(t, pool)
+	baseURL := startContainerTestServer(t, pool)
+	ctx := context.Background()
+
+	dispatcher := newBrowser()
+	loginClient(t, dispatcher, baseURL, "dispatcher", testDemoPassword)
+
+	// First container: dispatcher at facility, no active trip -> assignment is primary.
+	resp, body := getWithClient(t, dispatcher, baseURL+"/containers/CSQU3054383")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dispatcher GET first card status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(body, `<h1 class="plate plate-lg">CSQU3054383</h1>`) {
+		t.Errorf("card number missing plate h1 markup")
+	}
+	header := cardHeaderHTML(t, body)
+	for _, want := range []string{
+		`data-availability-reason=""`,
+		`href="#trip-assigned-heading"`,
+		`class="button-link primary"`,
+		"Назначить перевозку",
+		"Без ограничений",
+	} {
+		if !strings.Contains(header, want) {
+			t.Errorf("dispatcher card header missing %q: %s", want, header)
+		}
+	}
+	if strings.Contains(header, "<code") {
+		t.Errorf("card header must not render raw availability code: %s", header)
+	}
+	if got := strings.Count(header, `class="button-link primary"`); got != 1 {
+		t.Errorf("card header primary action count = %d, want 1: %s", got, header)
+	}
+
+	// All dispatcher forms remain in the DOM, wrapped in action panels.
+	dispatcherPanels := []struct {
+		heading string
+		action  string
+		fields  []string
+	}{
+		{"gate-in-heading", `/containers/CSQU3054383/gate-in`, []string{`name="facility_id"`, `name="load_status"`, `name="operation_version"`, `name="form_token"`}},
+		{"gate-out-heading", `/containers/CSQU3054383/gate-out`, []string{`name="fact_date"`, `name="reason"`}},
+		{"trip-assigned-heading", `/containers/CSQU3054383/trip-assigned`, []string{`name="trip_number"`, `name="fact_date"`}},
+		{"trip-released-heading", `/containers/CSQU3054383/trip-released`, []string{`name="planned_or_actual"`, `name="reason"`}},
+		{"inventory-heading", `/containers/CSQU3054383/inventory`, []string{`name="location_mode"`, `name="tech_condition"`}},
+		{"correction-heading", `/containers/CSQU3054383/correction`, []string{`name="target_event_id"`, `name="reason"`}},
+	}
+	if got := strings.Count(body, `<details class="action-panel"`); got != len(dispatcherPanels) {
+		t.Errorf("dispatcher action panel count = %d, want %d", got, len(dispatcherPanels))
+	}
+	for _, panel := range dispatcherPanels {
+		openAttrs, content := cardActionPanelByMarker(t, body, fmt.Sprintf(`id="%s"`, panel.heading))
+		if !strings.Contains(content, fmt.Sprintf(`<h2 id="%s">`, panel.heading)) {
+			t.Errorf("panel %s missing heading inside details", panel.heading)
+		}
+		if !strings.Contains(content, fmt.Sprintf(`action="%s"`, panel.action)) {
+			t.Errorf("panel %s missing form action %s in DOM", panel.heading, panel.action)
+		}
+		for _, field := range panel.fields {
+			if !strings.Contains(content, field) {
+				t.Errorf("panel %s missing field %s in DOM", panel.heading, field)
+			}
+		}
+		if panel.heading == "trip-assigned-heading" {
+			if !strings.Contains(openAttrs, "open") {
+				t.Errorf("primary target panel %s must be open, attrs=%q", panel.heading, openAttrs)
+			}
+		} else if strings.Contains(openAttrs, "open") {
+			t.Errorf("non-primary panel %s must be closed, attrs=%q", panel.heading, openAttrs)
+		}
+	}
+
+	// Each axis with a confirming event links its provenance to the timeline row.
+	var locEvent, loadEvent, tripEvent, techEvent *int64
+	if err := pool.QueryRow(ctx, `
+		SELECT location_event_id, load_event_id, trip_event_id, tech_event_id
+		FROM container_state WHERE container_id = $1`, env.firstContainerID).
+		Scan(&locEvent, &loadEvent, &tripEvent, &techEvent); err != nil {
+		t.Fatalf("load projection event ids: %v", err)
+	}
+	axes := []struct {
+		name string
+		id   *int64
+	}{
+		{"location", locEvent},
+		{"load", loadEvent},
+		{"trip", tripEvent},
+		{"tech", techEvent},
+	}
+	for _, axis := range axes {
+		block := cardAxisHTML(t, body, axis.name)
+		if axis.id == nil {
+			if !strings.Contains(block, "Нет подтверждающего события") {
+				t.Errorf("axis %s without event missing empty provenance: %s", axis.name, block)
+			}
+			continue
+		}
+		link := fmt.Sprintf(`<a href="#event-%d">Событие №%d</a>`, *axis.id, *axis.id)
+		if !strings.Contains(block, link) {
+			t.Errorf("axis %s missing provenance link %q: %s", axis.name, link, block)
+		}
+		if !strings.Contains(block, "<time datetime=") {
+			t.Errorf("axis %s missing provenance time: %s", axis.name, block)
+		}
+		if !strings.Contains(body, fmt.Sprintf(`id="event-%d"`, *axis.id)) {
+			t.Errorf("timeline anchor for event %d missing", *axis.id)
+		}
+	}
+	if strings.Contains(body, "Событие №"+strconv.FormatInt(env.firstEventIDs[0], 10)+" ·") {
+		t.Errorf("legacy non-clickable provenance text still rendered")
+	}
+
+	// Effective raw reasons remain in data attributes while users see localized labels.
+	resp, body = getWithClient(t, dispatcher, baseURL+"/containers/CSQU3050080")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dispatcher GET damaged card status = %d, want 200", resp.StatusCode)
+	}
+	openAttrs, inner := cardAvailabilityBadge(t, body)
+	if !strings.Contains(openAttrs, `data-availability-reason="damaged"`) {
+		t.Errorf("damaged card missing data-availability-reason attribute: %s", openAttrs)
+	}
+	if !strings.Contains(inner, "Повреждён") || strings.Contains(inner, "damaged") || strings.Contains(inner, "<code") {
+		t.Errorf("damaged card badge must show localized reason without raw code: %s", inner)
+	}
+	if strings.Contains(body, `<code>damaged</code>`) {
+		t.Errorf("damaged card still renders raw availability reason code")
+	}
+
+	resp, body = getWithClient(t, dispatcher, baseURL+"/containers/TGHU1234567")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dispatcher GET review card status = %d, want 200", resp.StatusCode)
+	}
+	openAttrs, inner = cardAvailabilityBadge(t, body)
+	if !strings.Contains(openAttrs, `data-availability-reason="needs_review"`) {
+		t.Errorf("review card missing data-availability-reason attribute: %s", openAttrs)
+	}
+	if !strings.Contains(inner, "На сверке") || strings.Contains(inner, "needs_review") || strings.Contains(inner, "<code") {
+		t.Errorf("review card badge must show localized reason without raw code: %s", inner)
+	}
+	if strings.Contains(body, `<code>needs_review</code>`) {
+		t.Errorf("review card still renders raw availability reason code")
+	}
+
+	// A container with no events gets initial inventory as the primary dispatcher action.
+	emptyID := createFixtureContainer(t, pool, "MSCU9999999", "22G1")
+	resp, body = getWithClient(t, dispatcher, baseURL+"/containers/MSCU9999999")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dispatcher GET empty card status = %d, want 200; body=%s", resp.StatusCode, body)
+	}
+	if !strings.Contains(body, fmt.Sprintf(`data-container-number="MSCU9999999"`)) {
+		t.Errorf("empty card missing container marker; id=%d", emptyID)
+	}
+	header = cardHeaderHTML(t, body)
+	for _, want := range []string{`href="#inventory-heading"`, "Провести начальную сверку"} {
+		if !strings.Contains(header, want) {
+			t.Errorf("empty card header missing %q: %s", want, header)
+		}
+	}
+	openAttrs, content := cardActionPanelByMarker(t, body, `id="inventory-heading"`)
+	if !strings.Contains(openAttrs, "open") || !strings.Contains(content, `action="/containers/MSCU9999999/inventory"`) {
+		t.Errorf("empty card inventory panel must be open with form; attrs=%q", openAttrs)
+	}
+	for _, axis := range []string{"location", "load", "trip", "tech"} {
+		block := cardAxisHTML(t, body, axis)
+		if !strings.Contains(block, "Нет подтверждающего события") {
+			t.Errorf("empty container axis %s missing no-event provenance: %s", axis, block)
+		}
+		if strings.Contains(block, `<a href="#event-`) {
+			t.Errorf("empty container axis %s unexpectedly has provenance link: %s", axis, block)
+		}
+	}
+}
+
+func TestContainerCardTemplateOpensErrorPanelsAndKeepsFormsInDOM(t *testing.T) {
+	base := containerCardPage{
+		Title:                 "CSQU3054383 - Kudabox",
+		Number:                "CSQU3054383",
+		RoleLabel:             "Диспетчер",
+		CSRFToken:             "csrf-1",
+		FormToken:             "form-1",
+		Version:               7,
+		Facilities:            []facilityOption{{ID: 1, NameDisplay: "Терминал Северный", TypeLabel: "терминал"}},
+		FormErrors:            map[string]string{},
+		LocationAxis:          cardAxis{ValueCode: "at_facility", ValueLabel: "На площадке"},
+		LoadAxis:              cardAxis{ValueCode: "empty", ValueLabel: "Порожний"},
+		TripAxis:              cardAxis{ValueCode: "none", ValueLabel: "Нет"},
+		TechAxis:              cardAxis{ValueCode: "damaged", ValueLabel: "Повреждён"},
+		CanRecordMovement:     true,
+		CanAssignTrip:         true,
+		CanReleaseTrip:        true,
+		CanInventory:          true,
+		CanCorrectOperational: true,
+		CanIssueLease:         true,
+		CanReturnLease:        true,
+		CanDispatchRepair:     true,
+		CanCompleteRepair:     true,
+		CanConfirmShare:       true,
+		ActiveLease:           &activeLeaseView{ID: 9, IssuedOn: "2026-12-01"},
+		ActiveRepair:          &repairJobView{ID: 12, ContractorName: "Подрядчик", DispatchedDisplay: "01.12.2026 10:00", DispatchedISO: "2026-12-01T10:00:00+02:00"},
+		RepairJobs:            []repairJobView{{ID: 12, ContractorName: "Подрядчик", Completed: true, ShareConfirmed: false, Payer: "company"}},
+	}
+	formKeys := []string{
+		"gate-out", "trip-assigned", "trip-released", "inventory", "correction",
+		"lease-issue", "lease-return", "repair-dispatch", "repair-complete", "repair-confirm-share",
+	}
+	withErrors := base
+	withErrors.GateInError = "Ошибка прибытия"
+	withErrors.FormErrors = map[string]string{}
+	for _, key := range formKeys {
+		withErrors.FormErrors[key] = "Ошибка формы " + key
+	}
+	var buf bytes.Buffer
+	if err := containerCardTemplate.ExecuteTemplate(&buf, "layout", withErrors); err != nil {
+		t.Fatalf("render error card template: %v", err)
+	}
+	body := buf.String()
+
+	expectedForms := map[string]string{
+		"gate-in-heading":             `action="/containers/CSQU3054383/gate-in"`,
+		"gate-out-heading":            `action="/containers/CSQU3054383/gate-out"`,
+		"trip-assigned-heading":       `action="/containers/CSQU3054383/trip-assigned"`,
+		"trip-released-heading":       `action="/containers/CSQU3054383/trip-released"`,
+		"inventory-heading":           `action="/containers/CSQU3054383/inventory"`,
+		"correction-heading":          `action="/containers/CSQU3054383/correction"`,
+		"lease-issue-heading":         `action="/containers/CSQU3054383/lease/issue"`,
+		"lease-return-heading":        `action="/leases/9/return"`,
+		"repair-dispatch-heading":     `action="/containers/CSQU3054383/repair/dispatch"`,
+		"repair-complete-heading":     `action="/repair/12/complete"`,
+		"repair-confirm-share-marker": `action="/repair/12/confirm-share"`,
+	}
+	for marker, action := range expectedForms {
+		searchMarker := marker
+		if marker == "repair-confirm-share-marker" {
+			searchMarker = action
+		} else {
+			searchMarker = fmt.Sprintf(`id="%s"`, marker)
+		}
+		openAttrs, content := cardActionPanelByMarker(t, body, searchMarker)
+		if !strings.Contains(openAttrs, "open") {
+			t.Errorf("error panel %s must have open attribute, attrs=%q", marker, openAttrs)
+		}
+		if !strings.Contains(content, action) || !strings.Contains(content, "<form") {
+			t.Errorf("error panel %s must keep form %s in DOM", marker, action)
+		}
+	}
+	for _, errText := range []string{
+		"Ошибка прибытия",
+		"Ошибка формы gate-out",
+		"Ошибка формы trip-assigned",
+		"Ошибка формы trip-released",
+		"Ошибка формы inventory",
+		"Ошибка формы correction",
+		"Ошибка формы lease-issue",
+		"Ошибка формы lease-return",
+		"Ошибка формы repair-dispatch",
+		"Ошибка формы repair-complete",
+		"Ошибка формы repair-confirm-share",
+	} {
+		if !strings.Contains(body, errText) {
+			t.Errorf("rendered error card missing %q", errText)
+		}
+	}
+
+	// Without errors, non-primary panels stay collapsed while keeping forms in DOM.
+	noErrors := base
+	noErrors.FormErrors = map[string]string{}
+	buf.Reset()
+	if err := containerCardTemplate.ExecuteTemplate(&buf, "layout", noErrors); err != nil {
+		t.Fatalf("render no-error card template: %v", err)
+	}
+	body = buf.String()
+	for marker := range expectedForms {
+		searchMarker := fmt.Sprintf(`id="%s"`, marker)
+		if marker == "repair-confirm-share-marker" {
+			searchMarker = `action="/repair/12/confirm-share"`
+		}
+		openAttrs, content := cardActionPanelByMarker(t, body, searchMarker)
+		if strings.Contains(openAttrs, "open") {
+			t.Errorf("no-error panel %s must be closed, attrs=%q", marker, openAttrs)
+		}
+		if !strings.Contains(content, "<form") {
+			t.Errorf("no-error panel %s must keep form in DOM", marker)
+		}
+	}
+}
+
+func TestContainerCardActionPanelStyles(t *testing.T) {
+	ts := startTestServer(t, staticFileServer())
+	resp, css := getWithClient(t, newBrowser(), ts.URL+"/static/styles.css")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /static/styles.css status = %d, want 200", resp.StatusCode)
+	}
+	for _, selector := range []string{
+		".container-card .page-header h1.plate",
+		".action-panel",
+		".action-panel > summary",
+		".action-panel[open] > summary",
+		".action-panel > summary:focus-visible",
+		".action-panel > .event-form-section",
+		".action-panel > .action-panel-content",
+	} {
+		if !hasCSSSelector(css, selector) {
+			t.Errorf("styles.css missing action panel selector %s", selector)
+		}
+	}
+	if block := cssDeclarationBlock(t, css, ".action-panel > summary"); !strings.Contains(block, "min-height: 44px") {
+		t.Errorf(".action-panel > summary must keep a 44px target; got %q", strings.TrimSpace(block))
+	}
+	if block := cssDeclarationBlock(t, css, ".action-panel > summary:focus-visible"); !strings.Contains(block, "var(--focus-ring)") {
+		t.Errorf(".action-panel > summary:focus-visible must show focus ring; got %q", strings.TrimSpace(block))
+	}
+	if block := cssDeclarationBlock(t, css, ".action-panel > .event-form-section"); !strings.Contains(block, "margin-top: 0") {
+		t.Errorf(".action-panel > .event-form-section must reset section margin; got %q", strings.TrimSpace(block))
+	}
+	mobileBlock := cssDeclarationBlock(t, css, "@media (max-width: 640px)")
+	if !strings.Contains(mobileBlock, ".action-panel > summary") || !strings.Contains(mobileBlock, ".action-panel > .event-form-section") {
+		t.Errorf("@media (max-width: 640px) missing scoped action-panel spacing rules")
+	}
+}
+
+func TestContainerCardPrimaryActionPerRoleMarkup(t *testing.T) {
+	pool := startWebTestDB(t)
+	env := seedContainerFixtures(t, pool)
+	baseURL := startContainerTestServer(t, pool)
+	ctx := context.Background()
+
+	t.Run("lease manager primary is issue and never return", func(t *testing.T) {
+		leaseManager := newBrowser()
+		loginClient(t, leaseManager, baseURL, "lease_mgr", testDemoPassword)
+		resp, body := getWithClient(t, leaseManager, baseURL+"/containers/CSQU3054383")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("lease manager GET card status = %d, want 200", resp.StatusCode)
+		}
+		header := cardHeaderHTML(t, body)
+		for _, want := range []string{`href="#lease-issue-heading"`, "Выдать в аренду"} {
+			if !strings.Contains(header, want) {
+				t.Errorf("lease manager header missing %q: %s", want, header)
+			}
+		}
+		if strings.Contains(header, "lease-return-heading") || strings.Contains(body, `id="lease-return-heading"`) {
+			t.Errorf("lease manager card must not expose lease return action")
+		}
+		if got := strings.Count(header, `class="button-link primary"`); got != 1 {
+			t.Errorf("lease manager header primary action count = %d, want 1", got)
+		}
+		openAttrs, content := cardActionPanelByMarker(t, body, `id="lease-issue-heading"`)
+		if !strings.Contains(openAttrs, "open") {
+			t.Errorf("lease issue panel must be open as primary target, attrs=%q", openAttrs)
+		}
+		if !strings.Contains(content, `action="/containers/CSQU3054383/lease/issue"`) ||
+			!strings.Contains(content, `id="lease_issue_lessee"`) {
+			t.Errorf("lease issue panel missing form or fields in DOM")
+		}
+	})
+
+	t.Run("accountant primary links accruals when no share is pending", func(t *testing.T) {
+		accountant := newBrowser()
+		loginClient(t, accountant, baseURL, "accountant", testDemoPassword)
+		resp, body := getWithClient(t, accountant, baseURL+"/containers/CSQU3054383")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("accountant GET card status = %d, want 200", resp.StatusCode)
+		}
+		header := cardHeaderHTML(t, body)
+		for _, want := range []string{`href="/accruals?container=CSQU3054383"`, "Открыть начисления"} {
+			if !strings.Contains(header, want) {
+				t.Errorf("accountant header missing %q: %s", want, header)
+			}
+		}
+		if strings.Contains(header, `#repair-`) {
+			t.Errorf("accountant header unexpectedly links a repair share when none is pending: %s", header)
+		}
+	})
+
+	var pendingRepairID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO repair_jobs (
+			container_id, contractor_facility_id, dispatched_at, completed_at,
+			dispatched_by, completed_by, cost_minor, payer, company_share_minor,
+			result_condition, share_confirmed_by, share_confirmed_at
+		) VALUES ($1, $2, now() - interval '2 days', now() - interval '1 day',
+			$3, $4, 600000, 'company', NULL, 'ok', NULL, NULL)
+		RETURNING id`,
+		env.secondContainerID, env.contractorID, env.terminalID, env.terminalID).Scan(&pendingRepairID); err != nil {
+		t.Fatalf("insert pending repair share fixture: %v", err)
+	}
+
+	t.Run("accountant primary confirms pending repair share", func(t *testing.T) {
+		accountant := newBrowser()
+		loginClient(t, accountant, baseURL, "accountant", testDemoPassword)
+		resp, body := getWithClient(t, accountant, baseURL+"/containers/CSQU3050080")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("accountant GET second card status = %d, want 200", resp.StatusCode)
+		}
+		header := cardHeaderHTML(t, body)
+		wantHref := fmt.Sprintf(`href="#repair-%d"`, pendingRepairID)
+		for _, want := range []string{wantHref, "Подтвердить долю компании"} {
+			if !strings.Contains(header, want) {
+				t.Errorf("accountant share header missing %q: %s", want, header)
+			}
+		}
+		primaryAttrs, primaryLabel := cardPrimaryActionLink(t, header)
+		if strings.Contains(primaryAttrs, "/accruals?container=") || primaryLabel != "Подтвердить долю компании" {
+			t.Errorf("accountant primary must prioritize pending share over accruals: attrs=%q label=%q", primaryAttrs, primaryLabel)
+		}
+		openAttrs, content := cardActionPanelByMarker(t, body, fmt.Sprintf(`action="/repair/%d/confirm-share"`, pendingRepairID))
+		if !strings.Contains(openAttrs, "open") {
+			t.Errorf("pending share confirm panel must be open, attrs=%q", openAttrs)
+		}
+		for _, want := range []string{
+			fmt.Sprintf(`action="/repair/%d/confirm-share"`, pendingRepairID),
+			fmt.Sprintf(`id="repair_confirm_payer_%d"`, pendingRepairID),
+			fmt.Sprintf(`id="repair_confirm_share_%d"`, pendingRepairID),
+		} {
+			if !strings.Contains(content, want) {
+				t.Errorf("pending share confirm panel missing %q", want)
+			}
+		}
+	})
+
+	terminal := newBrowser()
+	loginClient(t, terminal, baseURL, "terminal", testDemoPassword)
+
+	t.Run("terminal worker primary dispatches damaged container repair", func(t *testing.T) {
+		resp, body := getWithClient(t, terminal, baseURL+"/containers/CSQU3050080")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("terminal GET damaged card status = %d, want 200", resp.StatusCode)
+		}
+		header := cardHeaderHTML(t, body)
+		for _, want := range []string{`href="#repair-dispatch-heading"`, "Передать в ремонт"} {
+			if !strings.Contains(header, want) {
+				t.Errorf("terminal dispatch header missing %q: %s", want, header)
+			}
+		}
+		if strings.Contains(header, "lease-issue-heading") {
+			t.Errorf("terminal_worker must never get lease issue primary: %s", header)
+		}
+		openAttrs, content := cardActionPanelByMarker(t, body, `id="repair-dispatch-heading"`)
+		if !strings.Contains(openAttrs, "open") {
+			t.Errorf("repair dispatch panel must be open as primary target, attrs=%q", openAttrs)
+		}
+		if !strings.Contains(content, `action="/containers/CSQU3050080/repair/dispatch"`) {
+			t.Errorf("repair dispatch panel missing form in DOM")
+		}
+	})
+
+	var activeRepairID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO repair_jobs (container_id, contractor_facility_id, dispatched_at, dispatched_by)
+		VALUES ($1, $2, now() - interval '1 hour', $3)
+		RETURNING id`, env.secondContainerID, env.contractorID, env.terminalID).Scan(&activeRepairID); err != nil {
+		t.Fatalf("insert active repair fixture: %v", err)
+	}
+
+	t.Run("terminal worker primary completes active repair", func(t *testing.T) {
+		resp, body := getWithClient(t, terminal, baseURL+"/containers/CSQU3050080")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("terminal GET active repair card status = %d, want 200", resp.StatusCode)
+		}
+		header := cardHeaderHTML(t, body)
+		for _, want := range []string{`href="#repair-complete-heading"`, "Завершить ремонт"} {
+			if !strings.Contains(header, want) {
+				t.Errorf("terminal complete header missing %q: %s", want, header)
+			}
+		}
+		openAttrs, content := cardActionPanelByMarker(t, body, `id="repair-complete-heading"`)
+		if !strings.Contains(openAttrs, "open") {
+			t.Errorf("repair complete panel must be open as primary target, attrs=%q", openAttrs)
+		}
+		if !strings.Contains(content, fmt.Sprintf(`action="/repair/%d/complete"`, activeRepairID)) {
+			t.Errorf("repair complete panel missing form in DOM")
+		}
+	})
+
+	t.Run("terminal worker primary returns active lease", func(t *testing.T) {
+		leaseContainerID := createFixtureContainer(t, pool, "TCLU1234567", "22G1")
+		var leaseID int64
+		if err := pool.QueryRow(ctx, `
+			INSERT INTO leases (
+				container_id, lessee, issued_on, daily_rate_minor, free_days,
+				day_rule, vat_mode, vat_rate_bps, rounding_mode, currency,
+				timezone, terms_version, status
+			) VALUES ($1, 'ООО Синтетика', DATE '2026-12-15', 120000, 2,
+				'return_day_free', 'vat_on_top', 2200, 'total', 'RUB',
+				'Europe/Kaliningrad', 'v1', 'active')
+			RETURNING id`, leaseContainerID).Scan(&leaseID); err != nil {
+			t.Fatalf("insert active lease fixture: %v", err)
+		}
+		resp, body := getWithClient(t, terminal, baseURL+"/containers/TCLU1234567")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("terminal GET active lease card status = %d, want 200", resp.StatusCode)
+		}
+		header := cardHeaderHTML(t, body)
+		for _, want := range []string{`href="#lease-return-heading"`, "Оформить возврат из аренды"} {
+			if !strings.Contains(header, want) {
+				t.Errorf("terminal return header missing %q: %s", want, header)
+			}
+		}
+		if strings.Contains(header, "lease-issue-heading") || strings.Contains(body, `id="lease-issue-heading"`) {
+			t.Errorf("terminal_worker card must not expose lease issue form or action")
+		}
+		openAttrs, content := cardActionPanelByMarker(t, body, `id="lease-return-heading"`)
+		if !strings.Contains(openAttrs, "open") {
+			t.Errorf("lease return panel must be open as primary target, attrs=%q", openAttrs)
+		}
+		for _, want := range []string{
+			fmt.Sprintf(`action="/leases/%d/return"`, leaseID),
+			`id="lease_return_returned_on"`,
+			`id="lease_return_facility_id"`,
+			`id="lease_return_load_status"`,
+		} {
+			if !strings.Contains(content, want) {
+				t.Errorf("lease return panel missing %q", want)
+			}
+		}
+	})
+}
+
+func TestContainerCardSurveyPrimaryAction(t *testing.T) {
+	env := setupSurveyEnv(t)
+	terminal := newBrowser()
+	loginClient(t, terminal, env.baseURL, "terminal", testDemoPassword)
+	resp, body := getWithClient(t, terminal, env.baseURL+"/containers/CSQU3054383")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("terminal GET survey card status = %d, want 200", resp.StatusCode)
+	}
+	header := cardHeaderHTML(t, body)
+	for _, want := range []string{
+		`href="/containers/CSQU3054383/survey"`,
+		`data-action="survey"`,
+		"Оформить осмотр",
+	} {
+		if !strings.Contains(header, want) {
+			t.Errorf("survey primary header missing %q: %s", want, header)
+		}
+	}
+	if got := strings.Count(header, "Оформить осмотр"); got != 1 {
+		t.Errorf("survey primary header renders %d survey links, want 1: %s", got, header)
+	}
+	if got := strings.Count(header, `data-action="survey"`); got != 1 {
+		t.Errorf("survey primary header renders %d data-action survey links, want 1", got)
+	}
+}
+
+func TestCardPrimaryActionMatrix(t *testing.T) {
+	const number = "CSQU3054383"
+	base := func() containerCardPage {
+		return containerCardPage{
+			Number:       number,
+			LocationAxis: cardAxis{ValueCode: "at_facility", HasEvent: true},
+			LoadAxis:     cardAxis{ValueCode: "empty"},
+			TripAxis:     cardAxis{ValueCode: "none"},
+			TechAxis:     cardAxis{ValueCode: "ok"},
+		}
+	}
+	dispatcherPerms := func(page containerCardPage) containerCardPage {
+		page.CanRecordMovement = true
+		page.CanAssignTrip = true
+		page.CanReleaseTrip = true
+		page.CanInventory = true
+		return page
+	}
+	assertPrimary := func(t *testing.T, got cardPrimaryAction, wantHref, wantLabel string) {
+		t.Helper()
+		if !got.Visible || got.Href != wantHref || got.Label != wantLabel {
+			t.Fatalf("primary action = %+v, want visible label=%q href=%q", got, wantLabel, wantHref)
+		}
+		if !strings.HasPrefix(got.Href, "#") &&
+			got.Href != "/containers/"+number+"/survey" &&
+			!strings.HasPrefix(got.Href, "/accruals?container=") {
+			t.Errorf("primary action href %q is not a navigation link/anchor", got.Href)
+		}
+		for _, forbidden := range []string{
+			"/gate-in", "/gate-out", "/inventory", "/correction",
+			"/trip-assigned", "/trip-released", "/lease/issue",
+			"/leases/", "/return\"", "/repair/", "/complete", "/dispatch", "/confirm-share",
+		} {
+			if strings.Contains(got.Href, forbidden) {
+				t.Errorf("primary action href %q must not be a command endpoint containing %q", got.Href, forbidden)
+			}
+		}
+	}
+	assertHidden := func(t *testing.T, got cardPrimaryAction) {
+		t.Helper()
+		if got.Visible || got.Href != "" || got.Label != "" {
+			t.Fatalf("primary action = %+v, want hidden zero action", got)
+		}
+	}
+
+	t.Run("dispatcher selects state-dependent operational action", func(t *testing.T) {
+		page := dispatcherPerms(base())
+		page.LocationAxis = cardAxis{ValueCode: "unknown"}
+		assertPrimary(t, primaryCardAction(RoleDispatcher, page), "#inventory-heading", "Провести начальную сверку")
+
+		page = dispatcherPerms(base())
+		page.LocationAxis = cardAxis{ValueCode: "in_transit", HasEvent: true}
+		assertPrimary(t, primaryCardAction(RoleDispatcher, page), "#gate-in-heading", "Отметить прибытие")
+
+		page = dispatcherPerms(base())
+		assertPrimary(t, primaryCardAction(RoleDispatcher, page), "#trip-assigned-heading", "Назначить перевозку")
+
+		page = dispatcherPerms(base())
+		page.TripAxis = cardAxis{ValueCode: "active"}
+		assertPrimary(t, primaryCardAction(RoleDispatcher, page), "#trip-released-heading", "Снять назначение перевозки")
+
+		assertHidden(t, primaryCardAction(RoleDispatcher, base()))
+	})
+
+	t.Run("lease manager only issues and never returns", func(t *testing.T) {
+		page := base()
+		page.CanIssueLease = true
+		page.CanReturnLease = true // hostile/inconsistent page must still not grant return
+		page.ActiveLease = &activeLeaseView{ID: 9, IssuedOn: "2026-12-01"}
+		got := primaryCardAction(RoleLeaseManager, page)
+		assertPrimary(t, got, "#lease-issue-heading", "Выдать в аренду")
+		if strings.Contains(got.Href, "lease-return") {
+			t.Fatalf("lease_manager primary must never be lease return: %+v", got)
+		}
+		page.CanIssueLease = false
+		assertHidden(t, primaryCardAction(RoleLeaseManager, page))
+	})
+
+	t.Run("terminal worker gets return survey and repair actions without lease issue", func(t *testing.T) {
+		page := base()
+		page.CanReturnLease = true
+		page.CanIssueLease = true // foreign permission must not leak
+		page.ActiveLease = &activeLeaseView{ID: 5, IssuedOn: "2026-12-01"}
+		got := primaryCardAction(RoleTerminalWorker, page)
+		assertPrimary(t, got, "#lease-return-heading", "Оформить возврат из аренды")
+		if strings.Contains(got.Href, "lease-issue") {
+			t.Fatalf("terminal_worker primary must never be lease issue: %+v", got)
+		}
+
+		page = base()
+		page.CanStartSurvey = true
+		assertPrimary(t, primaryCardAction(RoleTerminalWorker, page), "/containers/"+number+"/survey", "Оформить осмотр")
+
+		page = base()
+		page.CanCompleteRepair = true
+		page.ActiveRepair = &repairJobView{ID: 12}
+		assertPrimary(t, primaryCardAction(RoleTerminalWorker, page), "#repair-complete-heading", "Завершить ремонт")
+
+		page = base()
+		page.TechAxis = cardAxis{ValueCode: "damaged"}
+		page.CanDispatchRepair = true
+		assertPrimary(t, primaryCardAction(RoleTerminalWorker, page), "#repair-dispatch-heading", "Передать в ремонт")
+
+		page = base()
+		page.TechAxis = cardAxis{ValueCode: "ok"}
+		page.CanDispatchRepair = true
+		assertHidden(t, primaryCardAction(RoleTerminalWorker, page))
+	})
+
+	t.Run("accountant prioritizes pending share then accruals", func(t *testing.T) {
+		page := base()
+		page.CanConfirmShare = true
+		page.CanReadAccrual = true
+		page.RepairJobs = []repairJobView{
+			{ID: 41, Completed: false},
+			{ID: 42, Completed: true, ShareConfirmed: false},
+		}
+		assertPrimary(t, primaryCardAction(RoleAccountant, page), "#repair-42", "Подтвердить долю компании")
+
+		page.RepairJobs = []repairJobView{{ID: 42, Completed: true, ShareConfirmed: true}}
+		assertPrimary(t, primaryCardAction(RoleAccountant, page), "/accruals?container="+number, "Открыть начисления")
+
+		page = base()
+		page.CanReadAccrual = true
+		assertPrimary(t, primaryCardAction(RoleAccountant, page), "/accruals?container="+number, "Открыть начисления")
+
+		assertHidden(t, primaryCardAction(RoleAccountant, base()))
+	})
+
+	t.Run("unknown role has no primary action", func(t *testing.T) {
+		page := dispatcherPerms(base())
+		page.CanIssueLease = true
+		page.CanReturnLease = true
+		page.CanStartSurvey = true
+		page.CanDispatchRepair = true
+		page.CanCompleteRepair = true
+		page.CanConfirmShare = true
+		page.CanReadAccrual = true
+		assertHidden(t, primaryCardAction("ghost", page))
+	})
 }

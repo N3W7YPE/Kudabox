@@ -1320,12 +1320,18 @@ input[type="number"] {
   min-width: 0;
 }
 
+.container-card .page-header h1.plate {
+  margin: 0 0 0.35rem;
+  max-width: 100%;
+}
+
 .availability-badge {
   margin: 0;
   padding: 0.45rem 0.75rem;
   border: 1px solid var(--border-subtle);
   border-radius: var(--r-md);
   background: var(--bg-surface);
+  font-weight: 600;
 }
 
 .axes-section {
@@ -1376,6 +1382,50 @@ input[type="number"] {
 
 .event-form-section h2:first-child {
   margin-top: 0;
+}
+
+.action-panel {
+  margin-top: 1rem;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+}
+
+.action-panel > summary {
+  min-height: 44px;
+  padding: 0.65rem 0.9rem;
+  color: var(--ink-primary);
+  font-weight: 700;
+  line-height: 1.4;
+  list-style-position: inside;
+  overflow-wrap: anywhere;
+}
+
+.action-panel > summary:hover {
+  background: var(--bg-hover);
+}
+
+.action-panel > summary:focus-visible {
+  outline: 2px solid transparent;
+  outline-offset: -2px;
+  box-shadow: var(--focus-ring);
+}
+
+.action-panel[open] > summary {
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface-alt);
+}
+
+.action-panel > .event-form-section,
+.action-panel > .action-panel-content {
+  margin-top: 0;
+  padding: 0.9rem 1rem 1rem;
+}
+
+.action-panel > .event-form-section {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
 }
 
 .event-form {
@@ -2142,6 +2192,15 @@ input[type="number"] {
   .card-action,
   .card-action .button-link {
     width: 100%;
+  }
+
+  .action-panel > summary {
+    padding: 0.75rem;
+  }
+
+  .action-panel > .event-form-section,
+  .action-panel > .action-panel-content {
+    padding: 0.75rem;
   }
 }
 

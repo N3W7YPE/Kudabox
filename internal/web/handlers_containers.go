@@ -420,60 +420,68 @@ type cardFormSubmission struct {
 	RepairConfirm  repairConfirmShareFormState
 }
 
+type cardPrimaryAction struct {
+	Label   string
+	Href    string
+	Visible bool
+}
+
 type containerCardPage struct {
-	Title                 string
-	Shell                 shellData
-	ContainerID           int64
-	Number                string
-	SizeTypeCode          string
-	Role                  string
-	RoleLabel             string
-	AvailabilityReason    string
-	AvailabilityLabel     string
-	LocationAxis          cardAxis
-	LoadAxis              cardAxis
-	TripAxis              cardAxis
-	TechAxis              cardAxis
-	Timeline              []timelineRow
-	Facilities            []facilityOption
-	CanRecordMovement     bool
-	CanAssignTrip         bool
-	CanReleaseTrip        bool
-	CanInventory          bool
-	CanCorrectOperational bool
-	CanCorrectFinancial   bool
-	CanIssueLease         bool
-	CanReturnLease        bool
-	CanStartSurvey        bool
-	CanViewPhoto          bool
-	CanReadAccrual        bool
-	CanReviewConflict     bool
-	CanDispatchRepair     bool
-	CanCompleteRepair     bool
-	CanConfirmShare       bool
-	ActiveLease           *activeLeaseView
-	ActiveRepair          *repairJobView
-	RepairJobs            []repairJobView
-	ContractorFacilities  []facilityOption
-	PendingReviews        []pendingReviewView
-	SurveyPhotos          []surveyPhotoView
-	CSRFToken             string
-	FormToken             string
-	Version               int64
-	Form                  gateInFormState
-	GateOutForm           gateOutFormState
-	TripAssignedForm      tripAssignedFormState
-	TripReleasedForm      tripReleasedFormState
-	InventoryForm         inventoryFormState
-	CorrectionForm        correctionFormState
-	LeaseIssueForm        leaseIssueFormState
-	LeaseReturnForm       leaseReturnFormState
-	RepairDispatchForm    repairDispatchFormState
-	RepairCompleteForm    repairCompleteFormState
-	RepairConfirmForm     repairConfirmShareFormState
-	GateInError           string
-	FormErrors            map[string]string
-	Finance               financeView
+	Title                   string
+	Shell                   shellData
+	ContainerID             int64
+	Number                  string
+	SizeTypeCode            string
+	Role                    string
+	RoleLabel               string
+	AvailabilityReason      string
+	AvailabilityReasonLabel string
+	AvailabilityLabel       string
+	PrimaryAction           cardPrimaryAction
+	LocationAxis            cardAxis
+	LoadAxis                cardAxis
+	TripAxis                cardAxis
+	TechAxis                cardAxis
+	Timeline                []timelineRow
+	Facilities              []facilityOption
+	CanRecordMovement       bool
+	CanAssignTrip           bool
+	CanReleaseTrip          bool
+	CanInventory            bool
+	CanCorrectOperational   bool
+	CanCorrectFinancial     bool
+	CanIssueLease           bool
+	CanReturnLease          bool
+	CanStartSurvey          bool
+	CanViewPhoto            bool
+	CanReadAccrual          bool
+	CanReviewConflict       bool
+	CanDispatchRepair       bool
+	CanCompleteRepair       bool
+	CanConfirmShare         bool
+	ActiveLease             *activeLeaseView
+	ActiveRepair            *repairJobView
+	RepairJobs              []repairJobView
+	ContractorFacilities    []facilityOption
+	PendingReviews          []pendingReviewView
+	SurveyPhotos            []surveyPhotoView
+	CSRFToken               string
+	FormToken               string
+	Version                 int64
+	Form                    gateInFormState
+	GateOutForm             gateOutFormState
+	TripAssignedForm        tripAssignedFormState
+	TripReleasedForm        tripReleasedFormState
+	InventoryForm           inventoryFormState
+	CorrectionForm          correctionFormState
+	LeaseIssueForm          leaseIssueFormState
+	LeaseReturnForm         leaseReturnFormState
+	RepairDispatchForm      repairDispatchFormState
+	RepairCompleteForm      repairCompleteFormState
+	RepairConfirmForm       repairConfirmShareFormState
+	GateInError             string
+	FormErrors              map[string]string
+	Finance                 financeView
 }
 
 func queryFacilities(ctx context.Context, q interface {
@@ -1120,15 +1128,16 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 	}
 
 	page := containerCardPage{
-		Title:              numberOut + " - Kudabox",
-		Shell:              newShellData(r),
-		ContainerID:        containerID,
-		Number:             numberOut,
-		SizeTypeCode:       sizeType,
-		Role:               role,
-		RoleLabel:          ruRole(role),
-		AvailabilityReason: availability,
-		AvailabilityLabel:  ruAvailabilityReason(availability),
+		Title:                   numberOut + " - Kudabox",
+		Shell:                   newShellData(r),
+		ContainerID:             containerID,
+		Number:                  numberOut,
+		SizeTypeCode:            sizeType,
+		Role:                    role,
+		RoleLabel:               ruRole(role),
+		AvailabilityReason:      availability,
+		AvailabilityReasonLabel: ruAvailabilityReason(availability),
+		AvailabilityLabel:       ruAvailabilityReason(availability),
 		LocationAxis: cardAxis{
 			Label:          "Местонахождение",
 			ValueCode:      locationMode,
@@ -1207,7 +1216,64 @@ func (h *containerHandlers) loadCardData(ctx context.Context, r *http.Request, n
 		FormErrors:            map[string]string{},
 		Finance:               finance,
 	}
+	page.PrimaryAction = primaryCardAction(role, page)
 	return page, true, nil
+}
+
+func primaryCardAction(role string, page containerCardPage) cardPrimaryAction {
+	switch role {
+	case RoleDispatcher:
+		switch {
+		case page.CanInventory && !page.LocationAxis.HasEvent:
+			return cardPrimaryAction{Label: "Провести начальную сверку", Href: "#inventory-heading", Visible: true}
+		case page.CanRecordMovement && (page.LocationAxis.ValueCode == "unknown" || page.LocationAxis.ValueCode == "in_transit"):
+			return cardPrimaryAction{Label: "Отметить прибытие", Href: "#gate-in-heading", Visible: true}
+		case page.CanReleaseTrip && page.TripAxis.ValueCode == "active":
+			return cardPrimaryAction{Label: "Снять назначение перевозки", Href: "#trip-released-heading", Visible: true}
+		case page.CanAssignTrip && page.TripAxis.ValueCode != "active":
+			return cardPrimaryAction{Label: "Назначить перевозку", Href: "#trip-assigned-heading", Visible: true}
+		}
+	case RoleLeaseManager:
+		if page.CanIssueLease {
+			return cardPrimaryAction{Label: "Выдать в аренду", Href: "#lease-issue-heading", Visible: true}
+		}
+	case RoleTerminalWorker:
+		switch {
+		case page.ActiveLease != nil && page.CanReturnLease:
+			return cardPrimaryAction{Label: "Оформить возврат из аренды", Href: "#lease-return-heading", Visible: true}
+		case page.CanStartSurvey:
+			return cardPrimaryAction{
+				Label:   "Оформить осмотр",
+				Href:    "/containers/" + url.PathEscape(page.Number) + "/survey",
+				Visible: true,
+			}
+		case page.ActiveRepair != nil && page.CanCompleteRepair:
+			return cardPrimaryAction{Label: "Завершить ремонт", Href: "#repair-complete-heading", Visible: true}
+		case page.ActiveRepair == nil && page.CanDispatchRepair &&
+			(page.TechAxis.ValueCode == "damaged" || page.TechAxis.ValueCode == ""):
+			return cardPrimaryAction{Label: "Передать в ремонт", Href: "#repair-dispatch-heading", Visible: true}
+		}
+	case RoleAccountant:
+		if page.CanConfirmShare {
+			for _, job := range page.RepairJobs {
+				if job.Completed && !job.ShareConfirmed {
+					return cardPrimaryAction{
+						Label:   "Подтвердить долю компании",
+						Href:    fmt.Sprintf("#repair-%d", job.ID),
+						Visible: true,
+					}
+				}
+			}
+		}
+		if page.CanReadAccrual {
+			return cardPrimaryAction{
+				Label:   "Открыть начисления",
+				Href:    "/accruals?container=" + url.QueryEscape(page.Number),
+				Visible: true,
+			}
+		}
+	}
+	return cardPrimaryAction{}
 }
 
 func loadCardTimeline(ctx context.Context, tx pgx.Tx, containerID int64, canViewPayload, canViewPhoto bool) ([]timelineRow, error) {

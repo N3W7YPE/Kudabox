@@ -7,16 +7,19 @@
         · <a href="/summary">Сводка</a>
         {{if .CanReadAccrual}} · <a href="/accruals?container={{.Number}}">Начисления по контейнеру</a>{{end}}
       </p>
-      <h1>{{.Number}}</h1>
+      <h1 class="plate plate-lg">{{.Number}}</h1>
       {{if .SizeTypeCode}}<p class="muted">Тип: {{.SizeTypeCode}}</p>{{end}}
       <p class="muted">Роль: {{.RoleLabel}}</p>
     </div>
     <div class="card-header-side">
       <p class="availability-badge" data-availability-reason="{{.AvailabilityReason}}">
-        Доступность: {{.AvailabilityLabel}}{{if .AvailabilityReason}} <code>{{.AvailabilityReason}}</code>{{end}}
+        Доступность: {{if .AvailabilityReasonLabel}}{{.AvailabilityReasonLabel}}{{else}}{{.AvailabilityLabel}}{{end}}
       </p>
-      {{if .CanStartSurvey}}
-      <p class="card-action"><a class="button-link primary" data-action="survey" href="/containers/{{.Number}}/survey">Оформить осмотр</a></p>
+      {{if .PrimaryAction.Visible}}
+      <p class="card-action"><a class="button-link primary"{{if eq .PrimaryAction.Href (printf "/containers/%s/survey" .Number)}} data-action="survey"{{end}} href="{{.PrimaryAction.Href}}">{{.PrimaryAction.Label}}</a></p>
+      {{end}}
+      {{if and .CanStartSurvey (not (and .PrimaryAction.Visible (eq .PrimaryAction.Href (printf "/containers/%s/survey" .Number))))}}
+      <p class="card-action"><a class="button-link secondary" data-action="survey" href="/containers/{{.Number}}/survey">Оформить осмотр</a></p>
       {{end}}
     </div>
   </header>
@@ -65,7 +68,7 @@
           <strong data-value="{{.LocationAxis.ValueCode}}">{{.LocationAxis.ValueLabel}}</strong>
           {{if .LocationAxis.Extra}}<span>{{.LocationAxis.Extra}}</span>{{end}}
           {{if .LocationAxis.HasEvent}}
-          <span class="provenance">Событие №{{.LocationAxis.EventID}} · <time datetime="{{.LocationAxis.EventAtISO}}">{{.LocationAxis.EventAtDisplay}}</time></span>
+          <span class="provenance"><a href="#event-{{.LocationAxis.EventID}}">Событие №{{.LocationAxis.EventID}}</a> · <time datetime="{{.LocationAxis.EventAtISO}}">{{.LocationAxis.EventAtDisplay}}</time></span>
           {{else}}<span class="muted">Нет подтверждающего события</span>{{end}}
         </dd>
       </div>
@@ -74,7 +77,7 @@
         <dd>
           <strong data-value="{{.LoadAxis.ValueCode}}">{{.LoadAxis.ValueLabel}}</strong>
           {{if .LoadAxis.HasEvent}}
-          <span class="provenance">Событие №{{.LoadAxis.EventID}} · <time datetime="{{.LoadAxis.EventAtISO}}">{{.LoadAxis.EventAtDisplay}}</time></span>
+          <span class="provenance"><a href="#event-{{.LoadAxis.EventID}}">Событие №{{.LoadAxis.EventID}}</a> · <time datetime="{{.LoadAxis.EventAtISO}}">{{.LoadAxis.EventAtDisplay}}</time></span>
           {{else}}<span class="muted">Нет подтверждающего события</span>{{end}}
         </dd>
       </div>
@@ -84,7 +87,7 @@
           <strong data-value="{{.TripAxis.ValueCode}}">{{.TripAxis.ValueLabel}}</strong>
           {{if .TripAxis.Extra}}<span>{{.TripAxis.Extra}}</span>{{end}}
           {{if .TripAxis.HasEvent}}
-          <span class="provenance">Событие №{{.TripAxis.EventID}} · <time datetime="{{.TripAxis.EventAtISO}}">{{.TripAxis.EventAtDisplay}}</time></span>
+          <span class="provenance"><a href="#event-{{.TripAxis.EventID}}">Событие №{{.TripAxis.EventID}}</a> · <time datetime="{{.TripAxis.EventAtISO}}">{{.TripAxis.EventAtDisplay}}</time></span>
           {{else}}<span class="muted">Нет подтверждающего события</span>{{end}}
         </dd>
       </div>
@@ -93,7 +96,7 @@
         <dd>
           <strong data-value="{{.TechAxis.ValueCode}}">{{.TechAxis.ValueLabel}}</strong>
           {{if .TechAxis.HasEvent}}
-          <span class="provenance">Событие №{{.TechAxis.EventID}} · <time datetime="{{.TechAxis.EventAtISO}}">{{.TechAxis.EventAtDisplay}}</time></span>
+          <span class="provenance"><a href="#event-{{.TechAxis.EventID}}">Событие №{{.TechAxis.EventID}}</a> · <time datetime="{{.TechAxis.EventAtISO}}">{{.TechAxis.EventAtDisplay}}</time></span>
           {{else}}<span class="muted">Нет подтверждающего события</span>{{end}}
         </dd>
       </div>
@@ -116,7 +119,9 @@
   {{end}}
 
   {{if .CanRecordMovement}}
-  <section class="event-form-section" aria-labelledby="gate-in-heading">
+  <details class="action-panel"{{if or .GateInError (eq .PrimaryAction.Href "#gate-in-heading")}} open{{end}}>
+    <summary>Отметить прибытие</summary>
+    <section class="event-form-section" aria-labelledby="gate-in-heading">
     <h2 id="gate-in-heading">Отметить прибытие (GATE_IN)</h2>
     {{if .GateInError}}<p class="form-error" role="alert">{{.GateInError}}</p>{{end}}
     <form method="post" action="/containers/{{.Number}}/gate-in" class="event-form">
@@ -152,13 +157,16 @@
       </div>
       <button type="submit" class="primary">Отметить прибытие</button>
     </form>
-  </section>
+    </section>
+  </details>
   {{else}}
   <p class="hint">Форма прибытия доступна только диспетчеру.</p>
   {{end}}
 
   {{if .CanRecordMovement}}
-  <section class="event-form-section" aria-labelledby="gate-out-heading">
+  <details class="action-panel"{{if or (index .FormErrors "gate-out") (eq .PrimaryAction.Href "#gate-out-heading")}} open{{end}}>
+    <summary>Отметить убытие</summary>
+    <section class="event-form-section" aria-labelledby="gate-out-heading">
     <h2 id="gate-out-heading">Отметить убытие (GATE_OUT)</h2>
     {{with index .FormErrors "gate-out"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
     <form method="post" action="/containers/{{.Number}}/gate-out" class="event-form">
@@ -176,11 +184,14 @@
       </div>
       <button type="submit" class="primary">Отметить убытие</button>
     </form>
-  </section>
+    </section>
+  </details>
   {{end}}
 
   {{if .CanAssignTrip}}
-  <section class="event-form-section" aria-labelledby="trip-assigned-heading">
+  <details class="action-panel"{{if or (index .FormErrors "trip-assigned") (eq .PrimaryAction.Href "#trip-assigned-heading")}} open{{end}}>
+    <summary>Назначить перевозку</summary>
+    <section class="event-form-section" aria-labelledby="trip-assigned-heading">
     <h2 id="trip-assigned-heading">Назначить перевозку (TRIP_ASSIGNED)</h2>
     {{with index .FormErrors "trip-assigned"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
     <form method="post" action="/containers/{{.Number}}/trip-assigned" class="event-form">
@@ -202,11 +213,14 @@
       </div>
       <button type="submit" class="primary">Назначить перевозку</button>
     </form>
-  </section>
+    </section>
+  </details>
   {{end}}
 
   {{if .CanReleaseTrip}}
-  <section class="event-form-section" aria-labelledby="trip-released-heading">
+  <details class="action-panel"{{if or (index .FormErrors "trip-released") (eq .PrimaryAction.Href "#trip-released-heading")}} open{{end}}>
+    <summary>Снять назначение перевозки</summary>
+    <section class="event-form-section" aria-labelledby="trip-released-heading">
     <h2 id="trip-released-heading">Снять назначение перевозки (TRIP_RELEASED)</h2>
     {{with index .FormErrors "trip-released"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
     <form method="post" action="/containers/{{.Number}}/trip-released" class="event-form">
@@ -235,11 +249,14 @@
       </div>
       <button type="submit" class="primary">Снять назначение</button>
     </form>
-  </section>
+    </section>
+  </details>
   {{end}}
 
   {{if .CanInventory}}
-  <section class="event-form-section" aria-labelledby="inventory-heading">
+  <details class="action-panel"{{if or (index .FormErrors "inventory") (eq .PrimaryAction.Href "#inventory-heading")}} open{{end}}>
+    <summary>Начальная сверка</summary>
+    <section class="event-form-section" aria-labelledby="inventory-heading">
     <h2 id="inventory-heading">Начальная сверка контейнера (INVENTORY_CONFIRMED)</h2>
     {{with index .FormErrors "inventory"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
     <form method="post" action="/containers/{{.Number}}/inventory" class="event-form">
@@ -312,11 +329,14 @@
       </div>
       <button type="submit" class="primary">Подтвердить сверку</button>
     </form>
-  </section>
+    </section>
+  </details>
   {{end}}
 
   {{if or .CanCorrectOperational .CanCorrectFinancial}}
-  <section class="event-form-section" aria-labelledby="correction-heading">
+  <details class="action-panel"{{if or (index .FormErrors "correction") (eq .PrimaryAction.Href "#correction-heading")}} open{{end}}>
+    <summary>Корректировка факта</summary>
+    <section class="event-form-section" aria-labelledby="correction-heading">
     <h2 id="correction-heading">Корректировка подтверждённого факта (CORRECTION)</h2>
     {{with index .FormErrors "correction"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
     <p class="hint">Исходная запись остаётся в истории; создаётся новая запись коррекции с причиной.</p>
@@ -405,11 +425,14 @@
       </div>
       <button type="submit" class="primary">Записать корректировку</button>
     </form>
-  </section>
+    </section>
+  </details>
   {{end}}
 
   {{if .CanIssueLease}}
-  <section class="event-form-section" aria-labelledby="lease-issue-heading">
+  <details class="action-panel"{{if or (index .FormErrors "lease-issue") (eq .PrimaryAction.Href "#lease-issue-heading")}} open{{end}}>
+    <summary>Выдать в аренду</summary>
+    <section class="event-form-section" aria-labelledby="lease-issue-heading">
     <h2 id="lease-issue-heading">Выдать в аренду (LEASE_ISSUED)</h2>
     {{with index .FormErrors "lease-issue"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
     {{if .ActiveLease}}
@@ -442,11 +465,14 @@
       </div>
       <button type="submit" class="primary">Выдать в аренду</button>
     </form>
-  </section>
+    </section>
+  </details>
   {{end}}
 
   {{if .CanReturnLease}}
-  <section class="event-form-section" aria-labelledby="lease-return-heading">
+  <details class="action-panel"{{if or (index .FormErrors "lease-return") (eq .PrimaryAction.Href "#lease-return-heading")}} open{{end}}>
+    <summary>Оформить возврат из аренды</summary>
+    <section class="event-form-section" aria-labelledby="lease-return-heading">
     <h2 id="lease-return-heading">Оформить возврат из аренды (LEASE_RETURNED)</h2>
     {{with index .FormErrors "lease-return"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
     {{if .ActiveLease}}
@@ -480,15 +506,18 @@
     {{else}}
     <p class="hint">Активной аренды для возврата нет.</p>
     {{end}}
-  </section>
+    </section>
+  </details>
   {{end}}
 
-  {{if .CanCompleteRepair}}
+  {{if and .CanCompleteRepair (not .ActiveRepair)}}
   {{with index .FormErrors "repair-complete"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
   {{end}}
 
   {{if .CanDispatchRepair}}
-  <section class="repair-section event-form-section" aria-labelledby="repair-dispatch-heading">
+  <details class="action-panel"{{if or (index .FormErrors "repair-dispatch") (eq .PrimaryAction.Href "#repair-dispatch-heading")}} open{{end}}>
+    <summary>Передать в ремонт</summary>
+    <section class="repair-section event-form-section" aria-labelledby="repair-dispatch-heading">
     <h2 id="repair-dispatch-heading">Передача в ремонт (REPAIR_DISPATCHED)</h2>
     {{with index .FormErrors "repair-dispatch"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
     {{if .ActiveRepair}}
@@ -517,12 +546,16 @@
       </div>
       <button type="submit" class="primary">Передать в ремонт</button>
     </form>
-  </section>
+    </section>
+  </details>
   {{end}}
 
   {{if and .CanCompleteRepair .ActiveRepair}}
-  <section class="repair-section event-form-section" aria-labelledby="repair-complete-heading">
+  <details class="action-panel"{{if or (index .FormErrors "repair-complete") (eq .PrimaryAction.Href "#repair-complete-heading")}} open{{end}}>
+    <summary>Завершить ремонт</summary>
+    <section class="repair-section event-form-section" aria-labelledby="repair-complete-heading">
     <h2 id="repair-complete-heading">Завершение ремонта (REPAIR_COMPLETED)</h2>
+    {{with index .FormErrors "repair-complete"}}<p class="form-error" role="alert">{{.}}</p>{{end}}
     <p class="hint">Ремонт №{{.ActiveRepair.ID}} · Подрядчик: {{.ActiveRepair.ContractorName}} · Передан: <time datetime="{{.ActiveRepair.DispatchedISO}}">{{.ActiveRepair.DispatchedDisplay}}</time></p>
     <form method="post" action="/repair/{{.ActiveRepair.ID}}/complete" class="event-form">
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
@@ -556,7 +589,8 @@
       </div>
       <button type="submit" class="primary">Завершить ремонт</button>
     </form>
-  </section>
+    </section>
+  </details>
   {{end}}
 
   {{if .RepairJobs}}
@@ -584,20 +618,25 @@
         {{end}}
       {{end}}
       {{if and $.CanConfirmShare .Completed (not .ShareConfirmed)}}
-      <form method="post" action="/repair/{{.ID}}/confirm-share" class="event-form">
-        <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
-        <input type="hidden" name="operation_version" value="{{$.Version}}">
-        <input type="hidden" name="form_token" value="{{$.FormToken}}">
-        <div class="field">
-          <label for="repair_confirm_payer_{{.ID}}">Плательщик</label>
-          <input id="repair_confirm_payer_{{.ID}}" name="payer" type="text" value="{{if eq $.RepairConfirmForm.JobID .ID}}{{$.RepairConfirmForm.Payer}}{{else}}{{.Payer}}{{end}}" required autocomplete="off">
+      <details class="action-panel"{{if or (index $.FormErrors "repair-confirm-share") (eq $.PrimaryAction.Href (printf "#repair-%d" .ID))}} open{{end}}>
+        <summary>Подтвердить долю компании</summary>
+        <div class="action-panel-content">
+        <form method="post" action="/repair/{{.ID}}/confirm-share" class="event-form">
+          <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+          <input type="hidden" name="operation_version" value="{{$.Version}}">
+          <input type="hidden" name="form_token" value="{{$.FormToken}}">
+          <div class="field">
+            <label for="repair_confirm_payer_{{.ID}}">Плательщик</label>
+            <input id="repair_confirm_payer_{{.ID}}" name="payer" type="text" value="{{if eq $.RepairConfirmForm.JobID .ID}}{{$.RepairConfirmForm.Payer}}{{else}}{{.Payer}}{{end}}" required autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="repair_confirm_share_{{.ID}}">Доля компании (коп., 0 допускается)</label>
+            <input id="repair_confirm_share_{{.ID}}" name="company_share_minor" type="number" min="0" step="1" value="{{if eq $.RepairConfirmForm.JobID .ID}}{{$.RepairConfirmForm.CompanyShareMinor}}{{else}}{{.ProposedShareValue}}{{end}}" required>
+          </div>
+          <button type="submit" class="primary">Подтвердить долю компании</button>
+        </form>
         </div>
-        <div class="field">
-          <label for="repair_confirm_share_{{.ID}}">Доля компании (коп., 0 допускается)</label>
-          <input id="repair_confirm_share_{{.ID}}" name="company_share_minor" type="number" min="0" step="1" value="{{if eq $.RepairConfirmForm.JobID .ID}}{{$.RepairConfirmForm.CompanyShareMinor}}{{else}}{{.ProposedShareValue}}{{end}}" required>
-        </div>
-        <button type="submit" class="primary">Подтвердить долю компании</button>
-      </form>
+      </details>
       {{end}}
     </article>
     {{end}}
