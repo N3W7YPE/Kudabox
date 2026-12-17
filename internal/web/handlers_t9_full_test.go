@@ -861,6 +861,165 @@ func TestProductionImportPagesUseExternalStylesheetAndStrictCSP(t *testing.T) {
 	}
 }
 
+func TestAllMainPagesHaveStrictCSPAndNoInlineStyles(t *testing.T) {
+	env := setupSurveyEnv(t)
+
+	anonymous := newBrowser()
+	dispatcher := newBrowser()
+	loginClient(t, dispatcher, env.baseURL, "dispatcher", testDemoPassword)
+	accountant := newBrowser()
+	loginClient(t, accountant, env.baseURL, "accountant", testDemoPassword)
+	terminal := newBrowser()
+	loginClient(t, terminal, env.baseURL, "terminal", testDemoPassword)
+
+	styleTag := regexp.MustCompile(`(?i)<style`)
+	styleAttr := regexp.MustCompile(`(?i)\sstyle\s*=`)
+	const htmxConfigMeta = `<meta name="htmx-config" content='{"includeIndicatorStyles":false}'>`
+
+	cases := []struct {
+		name   string
+		path   string
+		client *http.Client
+		want   []string
+	}{
+		{name: "login", path: "/login", client: anonymous, want: []string{`action="/login"`}},
+		{name: "containers", path: "/containers", client: dispatcher, want: []string{"Парк контейнеров"}},
+		{name: "container card", path: "/containers/CSQU3054383", client: dispatcher, want: []string{"CSQU3054383"}},
+		{name: "summary", path: "/summary", client: dispatcher, want: []string{"Сводка"}},
+		{name: "accruals", path: "/accruals", client: accountant, want: []string{`action="/accruals/`, "Передать в 1С"}},
+		{name: "survey", path: "/containers/CSQU3054383/survey", client: terminal, want: []string{`action="/containers/CSQU3054383/survey"`, `name="verdict"`, `name="photo"`}},
+		{name: "import registry", path: "/imports/registry", client: dispatcher, want: []string{`action="/imports/registry/preview"`}},
+		{name: "import events", path: "/imports/events", client: dispatcher, want: []string{`action="/imports/events/preview"`}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, body := getWithClient(t, tc.client, env.baseURL+tc.path)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200; body=%s", tc.path, resp.StatusCode, body)
+			}
+			csp := resp.Header.Get("Content-Security-Policy")
+			if !strings.Contains(csp, "default-src 'self'") || strings.Contains(csp, "unsafe-inline") {
+				t.Fatalf("GET %s CSP = %q, want strict self-only CSP without unsafe-inline", tc.path, csp)
+			}
+			if styleTag.MatchString(body) {
+				t.Errorf("GET %s page contains inline <style> block", tc.path)
+			}
+			if styleAttr.MatchString(body) {
+				t.Errorf("GET %s page contains inline style attribute", tc.path)
+			}
+			if !strings.Contains(body, htmxConfigMeta) {
+				t.Errorf("GET %s page missing htmx config meta %s", tc.path, htmxConfigMeta)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(body, want) {
+					t.Errorf("GET %s page missing %q", tc.path, want)
+				}
+			}
+		})
+	}
+
+	resp, css := getWithClient(t, anonymous, env.baseURL+"/static/styles.css")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /static/styles.css status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(css, ".inline-form") {
+		t.Errorf("styles.css missing .inline-form class used by accrual exchange forms")
+	}
+
+	// Both send and refresh forms in accruals.html must keep their action and
+	// hidden fields while moving their display rule to the stylesheet.
+	var buf bytes.Buffer
+	if err := accrualsTemplate.ExecuteTemplate(&buf, "layout", accrualsPageData{
+		Title:           "Начисления — Kudabox",
+		RoleLabel:       "Бухгалтер",
+		IntegrationMode: "mock",
+		CanExchange:     true,
+		CSRFToken:       "csrf-tok",
+		FormToken:       "form-tok",
+		Accruals: []accrualRowView{
+			{
+				ID:               1,
+				Number:           "A-0001",
+				Kind:             "ORIGINAL",
+				KindLabel:        "Исходное",
+				ContainerNumber:  "CSQU3054383",
+				Lessee:           "ООО Альфа",
+				PeriodText:       "2026-12-03 — 2026-12-10",
+				TotalText:        "7320,00 ₽",
+				TotalMinor:       732000,
+				CanSendExchange:  true,
+				OperationVersion: 0,
+			},
+			{
+				ID:                   2,
+				Number:               "A-0002",
+				Kind:                 "ORIGINAL",
+				KindLabel:            "Исходное",
+				ContainerNumber:      "MSCU1234567",
+				Lessee:               "ООО Нулевая",
+				PeriodText:           "2026-12-03 (0 дн.)",
+				TotalText:            "0,00 ₽",
+				TotalMinor:           0,
+				CanSendExchange:      false,
+				HasExchange:          true,
+				ExchangeMode:         "mock",
+				CorrelationID:        "corr-zero",
+				TransportStatusLabel: "Требует сверки",
+				DocumentStatusLabel:  "Не найден",
+				OperationVersion:     3,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("render accruals template: %v", err)
+	}
+	accrualsBody := buf.String()
+	if styleTag.MatchString(accrualsBody) {
+		t.Errorf("accruals template contains inline <style> block")
+	}
+	if styleAttr.MatchString(accrualsBody) {
+		t.Errorf("accruals template contains inline style attribute")
+	}
+	formCases := []struct {
+		action string
+		want   []string
+	}{
+		{
+			action: "/accruals/1/exchange/send",
+			want: []string{
+				`name="csrf_token" value="csrf-tok"`,
+				`name="operation_version" value="0"`,
+				`name="form_token" value="form-tok"`,
+				`Передать в 1С`,
+			},
+		},
+		{
+			action: "/accruals/2/exchange/refresh",
+			want: []string{
+				`name="csrf_token" value="csrf-tok"`,
+				`name="operation_version" value="3"`,
+				`name="form_token" value="form-tok"`,
+				`Обновить статус`,
+			},
+		},
+	}
+	for _, fc := range formCases {
+		formRe := regexp.MustCompile(`(?s)<form[^>]*action="` + regexp.QuoteMeta(fc.action) + `"[^>]*>(.*?)</form>`)
+		match := formRe.FindStringSubmatch(accrualsBody)
+		if len(match) != 2 {
+			t.Fatalf("accruals template missing form action %q", fc.action)
+		}
+		openingTag := strings.SplitN(match[0], ">", 2)[0]
+		if !strings.Contains(openingTag, `class="inline-form"`) {
+			t.Errorf("accruals form %q opening tag missing class inline-form: %s", fc.action, openingTag)
+		}
+		for _, want := range fc.want {
+			if !strings.Contains(match[0], want) {
+				t.Errorf("accruals form %q missing %q", fc.action, want)
+			}
+		}
+	}
+}
+
 func t9RegistryWorkbook(t *testing.T, rows [][2]string) []byte {
 	t.Helper()
 	f := excelize.NewFile()

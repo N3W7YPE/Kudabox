@@ -90,7 +90,7 @@
         {{if $.CanExchange}}
         <td>
           {{if .CanSendExchange}}
-          <form method="post" action="/accruals/{{.ID}}/exchange/send" style="display:inline">
+          <form method="post" action="/accruals/{{.ID}}/exchange/send" class="inline-form">
             <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
             <input type="hidden" name="operation_version" value="{{.OperationVersion}}">
             <input type="hidden" name="form_token" value="{{$.FormToken}}">
@@ -100,7 +100,7 @@
           <span class="muted">Нулевое начисление (в 1С не передаётся)</span>
           {{end}}
           {{if .HasExchange}}
-          <form method="post" action="/accruals/{{.ID}}/exchange/refresh" style="display:inline">
+          <form method="post" action="/accruals/{{.ID}}/exchange/refresh" class="inline-form">
             <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
             <input type="hidden" name="operation_version" value="{{.OperationVersion}}">
             <input type="hidden" name="form_token" value="{{$.FormToken}}">
