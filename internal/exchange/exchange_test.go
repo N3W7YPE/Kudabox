@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
@@ -699,6 +700,102 @@ LIMIT 1`, id).Scan(&marker); err != nil {
 				t.Fatalf("bounded raw payload length = %d, want 1..%d", len(rawValue), 64*1024)
 			}
 		}
+	}
+}
+
+func TestNormalizeResponsePayloadWrapsInvalidUTF8JSONObject(t *testing.T) {
+	raw := []byte("{\"a\":\"\xff\"}")
+	got := normalizeResponsePayload(raw)
+	if len(got) == 0 {
+		t.Fatal("normalized payload is empty, want raw wrapper object")
+	}
+	if len(got) > ResponsePayloadLimit {
+		t.Fatalf("normalized payload length = %d, want <= %d", len(got), ResponsePayloadLimit)
+	}
+	if !utf8.Valid(got) {
+		t.Fatalf("normalized payload is not valid UTF-8: % x", got)
+	}
+	if !json.Valid(got) {
+		t.Fatalf("normalized payload is not valid JSON: % x", got)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(got, &obj); err != nil {
+		t.Fatalf("unmarshal normalized payload: %v", err)
+	}
+	if _, preserved := obj["a"]; preserved {
+		t.Fatalf("invalid UTF-8 JSON object was preserved verbatim: %s", got)
+	}
+	rawText, ok := obj["raw"].(string)
+	if !ok {
+		t.Fatalf("normalized payload missing raw wrapper string: %s", got)
+	}
+	if !utf8.ValidString(rawText) {
+		t.Fatalf("raw wrapper string is not valid UTF-8: % x", rawText)
+	}
+	if !strings.Contains(rawText, `"a"`) {
+		t.Fatalf("raw wrapper lost JSON-looking body content: %q", rawText)
+	}
+}
+
+func TestExchangeStoresJSONLookingInvalidUTF8ResponsePayloadSafely(t *testing.T) {
+	pool, facilityID, authorID := openTestPool(t)
+	ctx := context.Background()
+	accrualID := seedTestAccrual(t, pool, facilityID, authorID, "CSQU3054383")
+	invalidBody := []byte("{\"a\":\"\xff\"}")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"mode":"mock","transportStatus":"accepted_by_transport","documentStatus":"issued","currentInvoiceNumber":"DEMO-0001"}`))
+	}))
+	defer srv.Close()
+
+	svc, err := NewService(pool, Config{Mode: ModeMock, MockURL: srv.URL})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	if _, err := svc.Send(ctx, accrualID); err != nil {
+		t.Fatalf("Send initial exchange: %v", err)
+	}
+	if _, err := svc.applyAndPersistObservation(ctx, accrualID, Observation{
+		ObservedAt:      time.Now().UTC(),
+		Source:          "mock1c",
+		TransportState:  TransportAcceptedByTransport,
+		DocumentState:   DocumentIssued,
+		ResponsePayload: invalidBody,
+	}, nil); err != nil {
+		t.Fatalf("persist invalid UTF-8 response payload: %v", err)
+	}
+
+	var stored []byte
+	if err := pool.QueryRow(ctx, `
+SELECT h.response_payload
+FROM exchange_record_history h
+JOIN exchange_records r ON r.id = h.exchange_record_id
+WHERE r.accrual_id = $1
+ORDER BY h.id DESC
+LIMIT 1`, accrualID).Scan(&stored); err != nil {
+		t.Fatalf("load stored response_payload: %v", err)
+	}
+	if !utf8.Valid(stored) {
+		t.Fatalf("stored response_payload is not valid UTF-8: % x", stored)
+	}
+	if !json.Valid(stored) {
+		t.Fatalf("stored response_payload is not valid JSON: % x", stored)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(stored, &obj); err != nil {
+		t.Fatalf("unmarshal stored response_payload: %v", err)
+	}
+	if _, preserved := obj["a"]; preserved {
+		t.Fatalf("stored response_payload preserved invalid UTF-8 object: %s", stored)
+	}
+	rawText, ok := obj["raw"].(string)
+	if !ok || rawText == "" {
+		t.Fatalf("stored response_payload missing raw wrapper: %s", stored)
+	}
+	if !utf8.ValidString(rawText) {
+		t.Fatalf("stored raw wrapper is not valid UTF-8: % x", rawText)
 	}
 }
 

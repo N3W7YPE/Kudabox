@@ -1464,8 +1464,8 @@ input[type="number"] {
 .accrual-history summary,
 .accrual-payload summary {
   min-height: 44px;
-  display: flex;
-  align-items: center;
+  display: list-item;
+  padding-block: 0.55rem;
 }
 
 .payload-json {

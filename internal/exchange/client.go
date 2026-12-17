@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Mode задает явный режим интеграции с 1С на старте приложения.
@@ -215,10 +216,17 @@ func boundedResponsePayload(raw []byte) []byte {
 	if len(raw) == 0 {
 		return nil
 	}
-	if len(raw) > ResponsePayloadLimit {
-		raw = raw[:ResponsePayloadLimit]
+	bounded := raw
+	if len(bounded) > ResponsePayloadLimit {
+		bounded = truncateUTF8Bytes(bounded, ResponsePayloadLimit)
 	}
-	return append([]byte(nil), raw...)
+	if !utf8.Valid(bounded) {
+		bounded = bytes.ToValidUTF8(bounded, []byte("\uFFFD"))
+		if len(bounded) > ResponsePayloadLimit {
+			bounded = truncateUTF8Bytes(bounded, ResponsePayloadLimit)
+		}
+	}
+	return append([]byte(nil), bounded...)
 }
 
 func transportRank(s TransportState) int {

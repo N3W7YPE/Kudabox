@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestValidateConfigFailClosed(t *testing.T) {
@@ -496,6 +497,126 @@ func TestMockClientCapturesBoundedResponsePayload(t *testing.T) {
 	}
 }
 
+func assertBoundedUTF8Payload(t *testing.T, got []byte, wantPrefix string) {
+	t.Helper()
+	if len(got) > ResponsePayloadLimit {
+		t.Fatalf("ResponsePayload length = %d, want <= %d", len(got), ResponsePayloadLimit)
+	}
+	if !utf8.Valid(got) {
+		t.Fatalf("ResponsePayload is not valid UTF-8 (len=%d, tail=% x)", len(got), got[max(0, len(got)-4):])
+	}
+	if strings.ContainsRune(string(got), utf8.RuneError) {
+		t.Fatalf("ResponsePayload contains U+FFFD replacement corruption")
+	}
+	if string(got) != wantPrefix {
+		t.Fatalf("ResponsePayload = len %d prefix %q, want len %d prefix %q", len(got), got[:min(len(got), 32)], len(wantPrefix), wantPrefix[:min(len(wantPrefix), 32)])
+	}
+}
+
+func TestMockClientBoundedResponsePayloadKeepsUTF8Boundary(t *testing.T) {
+	cyrillicPrefix := "Кириллица-"
+	cases := []struct {
+		name     string
+		body     string
+		wantTail string
+	}{
+		{
+			name:     "two-byte acute straddles limit",
+			body:     strings.Repeat("a", ResponsePayloadLimit-1) + "é" + "tail",
+			wantTail: strings.Repeat("a", ResponsePayloadLimit-1),
+		},
+		{
+			name:     "cyrillic repeat straddles limit",
+			body:     cyrillicPrefix + strings.Repeat("a", ResponsePayloadLimit-1-len(cyrillicPrefix)) + strings.Repeat("я", 16) + "хвост",
+			wantTail: cyrillicPrefix + strings.Repeat("a", ResponsePayloadLimit-1-len(cyrillicPrefix)),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			mc, err := NewMockClient(srv.URL, srv.Client())
+			if err != nil {
+				t.Fatalf("NewMockClient: %v", err)
+			}
+			ctx := context.Background()
+
+			sendObs, err := mc.Send(ctx, "idem-boundary", "corr-boundary", AccrualPayload{ExternalID: "accrual-boundary", TotalMinor: 100})
+			if err != nil {
+				t.Fatalf("Send: %v", err)
+			}
+			assertBoundedUTF8Payload(t, sendObs.ResponsePayload, tc.wantTail)
+
+			refreshObs, err := mc.RefreshStatus(ctx, "accrual-boundary")
+			if err != nil {
+				t.Fatalf("RefreshStatus: %v", err)
+			}
+			assertBoundedUTF8Payload(t, refreshObs.ResponsePayload, tc.wantTail)
+		})
+	}
+}
+
+func TestLiveAdapterBoundedResponsePayloadKeepsUTF8Boundary(t *testing.T) {
+	const refKey = "11111111-2222-3333-4444-555555555555"
+	prefix := `{"Ref_Key":"` + refKey + `","Number":"0000-000042","Posted":true,"note":"`
+	pad := ResponsePayloadLimit - 1 - len(prefix)
+	if pad <= 0 {
+		t.Fatalf("JSON prefix length %d too large for boundary fixture", len(prefix))
+	}
+	wantPrefix := prefix + strings.Repeat("a", pad)
+	cases := []struct {
+		name  string
+		multi string
+	}{
+		{name: "two-byte acute straddles limit", multi: "é"},
+		{name: "cyrillic repeat straddles limit", multi: strings.Repeat("я", 16)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := wantPrefix + tc.multi + `"}`
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Method == http.MethodPost {
+					w.WriteHeader(http.StatusCreated)
+				}
+				_, _ = w.Write([]byte(body))
+			}))
+			defer srv.Close()
+
+			la, err := NewLiveAdapter(Config{
+				Mode:          ModeLive,
+				LiveBaseURL:   srv.URL,
+				LiveUsername:  "u",
+				LivePassword:  "p",
+				LiveEntitySet: "Document_Invoice",
+				ExternalField: "KudaboxExternalId",
+			}, srv.Client())
+			if err != nil {
+				t.Fatalf("NewLiveAdapter: %v", err)
+			}
+			ctx := context.Background()
+
+			_, createObs, err := la.CreateDraft(ctx, map[string]any{"KudaboxExternalId": "accrual-boundary"})
+			if err != nil {
+				t.Fatalf("CreateDraft: %v", err)
+			}
+			assertBoundedUTF8Payload(t, createObs.ResponsePayload, wantPrefix)
+
+			_, readObs, err := la.ReadByRefKey(ctx, refKey)
+			if err != nil {
+				t.Fatalf("ReadByRefKey: %v", err)
+			}
+			assertBoundedUTF8Payload(t, readObs.ResponsePayload, wantPrefix)
+		})
+	}
+}
+
 func TestLiveAdapterCapturesBoundedResponsePayload(t *testing.T) {
 	const refKey = "11111111-2222-3333-4444-555555555555"
 	createBody := `{"Ref_Key":"11111111-2222-3333-4444-555555555555","Posted":false}`
@@ -565,6 +686,69 @@ func TestLiveAdapterCapturesBoundedResponsePayload(t *testing.T) {
 	}
 	if string(failObs.ResponsePayload) != errorBody {
 		t.Fatalf("fail ResponsePayload = %q, want %q", failObs.ResponsePayload, errorBody)
+	}
+}
+
+func TestLiveAdapterCapturesResponsePayloadFor404AndDecodeErrors(t *testing.T) {
+	const refKey = "11111111-2222-3333-4444-555555555555"
+	missingBody := `{"error":{"message":"not found"}}`
+	badJSONBody := `{"Ref_Key":`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/Document_Invoice":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(badJSONBody))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "missing-ref"):
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(missingBody))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "bad-json-ref"):
+			_, _ = w.Write([]byte(badJSONBody))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	la, err := NewLiveAdapter(Config{
+		Mode:          ModeLive,
+		LiveBaseURL:   srv.URL,
+		LiveUsername:  "u",
+		LivePassword:  "p",
+		LiveEntitySet: "Document_Invoice",
+		ExternalField: "KudaboxExternalId",
+	}, srv.Client())
+	if err != nil {
+		t.Fatalf("NewLiveAdapter: %v", err)
+	}
+	ctx := context.Background()
+
+	_, createObs, err := la.CreateDraft(ctx, map[string]any{"KudaboxExternalId": "accrual-1"})
+	if !errors.Is(err, ErrNeedsReconciliation) {
+		t.Fatalf("CreateDraft decode error = %v, want ErrNeedsReconciliation", err)
+	}
+	if string(createObs.ResponsePayload) != badJSONBody {
+		t.Fatalf("CreateDraft decode-error ResponsePayload = %q, want %q", createObs.ResponsePayload, badJSONBody)
+	}
+
+	_, missingObs, err := la.ReadByRefKey(ctx, "missing-ref")
+	if !errors.Is(err, ErrRemoteNotFound) {
+		t.Fatalf("ReadByRefKey(404) error = %v, want ErrRemoteNotFound", err)
+	}
+	if string(missingObs.ResponsePayload) != missingBody {
+		t.Fatalf("ReadByRefKey(404) ResponsePayload = %q, want %q", missingObs.ResponsePayload, missingBody)
+	}
+	if missingObs.DocumentState != DocumentMissing {
+		t.Fatalf("ReadByRefKey(404) DocumentState = %q, want %q", missingObs.DocumentState, DocumentMissing)
+	}
+
+	_, badObs, err := la.ReadByRefKey(ctx, "bad-json-ref")
+	if !errors.Is(err, ErrNeedsReconciliation) {
+		t.Fatalf("ReadByRefKey(decode error) = %v, want ErrNeedsReconciliation", err)
+	}
+	if string(badObs.ResponsePayload) != badJSONBody {
+		t.Fatalf("ReadByRefKey(decode-error) ResponsePayload = %q, want %q", badObs.ResponsePayload, badJSONBody)
 	}
 }
 

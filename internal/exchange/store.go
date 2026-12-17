@@ -793,7 +793,7 @@ func normalizeResponsePayload(raw []byte) []byte {
 	if len(trimmed) > ResponsePayloadLimit {
 		trimmed = truncateUTF8Bytes(trimmed, ResponsePayloadLimit)
 	}
-	if len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed) {
+	if len(trimmed) > 0 && trimmed[0] == '{' && utf8.Valid(trimmed) && json.Valid(trimmed) {
 		return append([]byte(nil), trimmed...)
 	}
 	return wrapRawResponsePayload(trimmed)
