@@ -29,6 +29,9 @@ go.work.sum
 # env file
 .env
 
+# Offline deploy runtime state, data, binaries and logs
+.kudabox-offline/
+
 # Editor/IDE
 # .idea/
 # .vscode/

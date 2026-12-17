@@ -1,11 +1,16 @@
 FROM golang:1.27.5-alpine AS build
 
 WORKDIR /src
+ENV GOFLAGS=-mod=vendor \
+    GOPROXY=off \
+    GOSUMDB=off \
+    GOTOOLCHAIN=local \
+    CGO_ENABLED=0
 COPY go.mod go.sum ./
-RUN go mod download
+COPY vendor ./vendor
 COPY cmd ./cmd
 COPY internal ./internal
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/kudabox ./cmd/kudabox
+RUN go build -trimpath -ldflags="-s -w" -o /out/kudabox ./cmd/kudabox
 
 FROM alpine:3.22
 

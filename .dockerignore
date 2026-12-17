@@ -9,6 +9,7 @@
 
 # Runtime data, scratch, and test output
 data
+.kudabox-offline
 tmp
 *.tmp
 *.out

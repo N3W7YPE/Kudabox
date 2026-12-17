@@ -1,8 +1,14 @@
 FROM golang:1.27.5-alpine AS builder
 WORKDIR /src
+ENV GOFLAGS=-mod=vendor \
+    GOPROXY=off \
+    GOSUMDB=off \
+    GOTOOLCHAIN=local \
+    CGO_ENABLED=0
 COPY go.mod go.sum ./
+COPY vendor ./vendor
 COPY cmd/mock1c ./cmd/mock1c
-RUN CGO_ENABLED=0 GOOS=linux go build -o /out/mock1c ./cmd/mock1c
+RUN GOOS=linux go build -o /out/mock1c ./cmd/mock1c
 
 FROM alpine:3.21
 WORKDIR /app
