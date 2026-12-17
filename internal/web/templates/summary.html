@@ -12,11 +12,6 @@
         Состояние парка на <time datetime="{{.SnapshotAtISO}}">{{.SnapshotAtDisplay}}</time>
       </p>
     </div>
-    <nav class="top-nav" aria-label="Навигация">
-      <a href="/containers">Парк контейнеров</a>
-      {{if .CanReadAccrual}}<a href="/accruals">Начисления</a>{{end}}
-      <a href="/summary" aria-current="page">Сводка</a>
-    </nav>
   </header>
 
   <section class="summary-buckets" aria-labelledby="summary-buckets-heading">

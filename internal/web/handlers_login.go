@@ -36,6 +36,7 @@ type loginPageData struct {
 	Error     string
 	Username  string
 	CSRFToken string
+	Shell     shellData
 }
 
 func handleLoginGet(w http.ResponseWriter, r *http.Request) {
@@ -44,7 +45,7 @@ func handleLoginGet(w http.ResponseWriter, r *http.Request) {
 		WriteAuthError(w, err)
 		return
 	}
-	renderLoginPage(w, http.StatusOK, token, "", "")
+	renderLoginPage(w, r, http.StatusOK, token, "", "")
 }
 
 func handleLoginPost(w http.ResponseWriter, r *http.Request) {
@@ -67,7 +68,7 @@ func handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	username := strings.ToLower(strings.TrimSpace(r.PostFormValue("username")))
 	password := r.PostFormValue("password")
 	if username == "" || password == "" {
-		renderLoginPage(w, http.StatusUnauthorized, csrfToken, username, "Неверный логин или пароль")
+		renderLoginPage(w, r, http.StatusUnauthorized, csrfToken, username, "Неверный логин или пароль")
 		return
 	}
 
@@ -88,14 +89,14 @@ func handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(password))
-			renderLoginPage(w, http.StatusUnauthorized, csrfToken, username, "Неверный логин или пароль")
+			renderLoginPage(w, r, http.StatusUnauthorized, csrfToken, username, "Неверный логин или пароль")
 			return
 		}
 		http.Error(w, "Внутренняя ошибка", http.StatusInternalServerError)
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(password)); err != nil || !active {
-		renderLoginPage(w, http.StatusUnauthorized, csrfToken, username, "Неверный логин или пароль")
+		renderLoginPage(w, r, http.StatusUnauthorized, csrfToken, username, "Неверный логин или пароль")
 		return
 	}
 
@@ -323,13 +324,18 @@ func clearCookie(w http.ResponseWriter, name string, r *http.Request, env *authE
 	})
 }
 
-func renderLoginPage(w http.ResponseWriter, status int, csrfToken, username, message string) {
+func renderLoginPage(w http.ResponseWriter, r *http.Request, status int, csrfToken, username, message string) {
+	shell := shellDataFor("", "", "", cookieTheme(r), nil)
+	shell.ShowShell = false
+	shell.ShowLogout = false
+	shell.IncludeSurveyJS = false
 	var buf bytes.Buffer
 	err := loginTemplate.ExecuteTemplate(&buf, "layout", loginPageData{
 		Title:     "Вход - Kudabox",
 		Error:     message,
 		Username:  username,
 		CSRFToken: csrfToken,
+		Shell:     shell,
 	})
 	if err != nil {
 		http.Error(w, "Внутренняя ошибка", http.StatusInternalServerError)
