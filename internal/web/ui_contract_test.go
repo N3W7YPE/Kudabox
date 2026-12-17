@@ -167,6 +167,19 @@ func TestStylesDefineContractClasses(t *testing.T) {
 		if ratio < 4.5 {
 			t.Errorf("contrast %s sidebar-ink on sidebar-active-bg = %.2f:1, want >= 4.5:1", theme.Name, ratio)
 		}
+		for _, bg := range []string{"--bg-canvas", "--bg-surface"} {
+			ratio := contrastRatio(t, theme.Tokens["--ink-muted"], theme.Tokens[bg])
+			if ratio < 4.5 {
+				t.Errorf("contrast %s ink-muted on %s = %.2f:1, want >= 4.5:1", theme.Name, bg, ratio)
+			}
+		}
+	}
+	placeholderBlock := cssDeclarationBlock(t, css, "::placeholder")
+	if !regexp.MustCompile(`(?i)color\s*:\s*var\(--ink-muted\)`).MatchString(placeholderBlock) {
+		t.Errorf("::placeholder must use var(--ink-muted) for WCAG AA contrast in both themes; got %q", strings.TrimSpace(placeholderBlock))
+	}
+	if !regexp.MustCompile(`(?i)opacity\s*:\s*1\s*;?`).MatchString(placeholderBlock) {
+		t.Errorf("::placeholder must set opacity: 1 so Firefox does not dim the muted color; got %q", strings.TrimSpace(placeholderBlock))
 	}
 	sidebarHover := cssDeclarationBlock(t, css, ".sidebar a:hover")
 	if !regexp.MustCompile(`(?i)color\s*:\s*var\(--sidebar-ink\)`).MatchString(sidebarHover) {

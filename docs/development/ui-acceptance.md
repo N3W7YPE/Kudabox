@@ -1,0 +1,212 @@
+# Kudabox — браузерная/визуальная приёмка UI на синтетическом парке (Task 17)
+
+**Дата:** 17.12.2026.  
+**Ветка:** `feat/ui-task17-acceptance` от `main` `af9be127f4065a27a20c5768407721d811cd50d411bdeb6d8ed2c308d6349718` (задачи плана 1–16 влиты).  
+**Объём:** только Task 17 плана `2026-12-17-kudabox-improvement-plan`; по ходу приёмки найдены и исправлены два UI-дефекта в объёме плана (см. §4). Новые функции вне плана не добавлялись, Playwright/Node в репозиторий и CI не добавлялись.
+
+## 1. Методика, инструмент и стенд
+
+### 1.1. Инструмент
+
+- Использован **Chrome DevTools MCP** (инструменты `chrome-devtools`: `new_page` с изолированными контекстами на роль, `emulate`, `navigate_page`, `evaluate_script`, `take_screenshot`, `list_console_messages`, `list_network_requests`, `press_key`, `close_page`). Playwright MCP не использовался; в CI/репозиторий Playwright/Node не добавлялись (`go.mod`/`go.sum` не менялись, новых зависимостей нет).
+- Для каждого сочетания «страница × роль × viewport»: навигация, снятие DOM-метрик через `evaluate_script` (результат сохранялся в `/tmp/opencode/kudabox-task17-run/metrics/<slug>.json`), снимок viewport через `take_screenshot` в `/tmp/opencode/kudabox-task17-screens/<slug>.png`, проверка консоли через `list_console_messages`.
+- Viewport-эмуляция задавалась как CSS-viewport `WxHx1` без эмуляции устройства/камеры/сети: **320×640, 375×812, 768×1024, 1280×900**. Эмуляция viewport **не заменяет реальный телефон**, реальную камеру и HTTPS (см. §6).
+- Доменный HTTP-слой дополнительно проверен `scripts/smoke.sh` на чистом стенде до браузерного прохода. Браузерные сценарии форм/редиректов/CSRF/flash и осмотра выполнялись на том же стенде.
+
+### 1.2. Чистый стенд и синтетика
+
+- Зарезервированные порты: приложение `127.0.0.1:18117`, PostgreSQL `127.0.0.1:55447`, mock-1C `127.0.0.1:18128`.
+- PostgreSQL: podman-контейнер `kudabox-task17-postgres` (`postgres:16-alpine`, `POSTGRES_DB/USER=kudabox`, пароль демо-стенда из `.env.example`/`docker-compose.yml`).
+- mock-1C: собранный локально `cmd/mock1c` с постоянным каталогом состояния (`MOCK1C_DATA_DIR=/tmp/opencode/kudabox-task17-run/mock1c-data`), `MOCK1C_LISTEN_ADDR=127.0.0.1:18128`.
+- Приложение: собранный локально `cmd/kudabox` с `DATABASE_URL=postgres://kudabox:kudabox@127.0.0.1:55447/kudabox?sslmode=disable`, `LISTEN_ADDR=127.0.0.1:18117`, `PHOTO_DIR=/tmp/opencode/kudabox-task17-run/photos`, `INTEGRATION_MODE=mock`, `MOCK1C_URL=http://127.0.0.1:18128`, `AI_MODE=off`.
+- Дождались `GET /healthz` → `{"status":"ok"}` и `GET /readyz` → `{"status":"ok"}`.
+- Наполнение: полный `scripts/smoke.sh` под демо-учётками из [docs/team-workflow.md](../team-workflow.md) (пароль взят из документа, в отчёт не переносится; реальные данные/ключи не использовались):
+  - `BASE_URL=http://127.0.0.1:18117 MOCK1C_URL=http://127.0.0.1:18128 DEMO_PASSWORD=<demo-pass из docs/team-workflow.md> ./scripts/smoke.sh`
+  - Результат: **PASS**, 130 строк `OK:`, 0 `FAIL`, финал: `SMOKE CHECK COMPLETED: CSQU3054383 -> lease 1 -> accrual 1 -> invoice issued -> survey /photos/1 -> repair 1 -> summary 4 800,00 ₽`.
+  - Создано 1000 контейнеров из `testdata/demo_registry.xlsx` (включая `CSQU3054383` и нетронутый `CSQU3054399`), события из `testdata/demo_events.xlsx`, аренда/возврат, начисление 1 (`7 320,00 ₽`, счёт `DEMO-`), осмотр с фото `/photos/1`, ремонт и подтверждённая доля `4 800,00 ₽`.
+- Дополнительно браузерными действиями (не прямым SQL) на `CSQU3054383` оформлена вторая аренда (`lease_mgr`: выдача 12.12.2026), проверен конфликт позднего возврата и его отклонение диспетчером, затем возврат терминалом с корректной датой 18.12.2026 → состояние `awaiting_survey` для сценария осмотра; после сценария осмотра контейнер перешёл в `damaged`. Итоговое состояние БД: 1000 контейнеров; `CSQU3054383` — `at_facility/empty/none/damaged` (`availability_reason=damaged`), `CSQU3054399` не затронут (нет строки `container_state`, `unknown`); 2 начисления (`ORIGINAL`: `732000` и `585600` коп. = `7 320,00 ₽` и `5 856,00 ₽`); 2 осмотра и 2 фото (один осмотр из smoke + один успешный повтор после офлайн-ошибки; офлайн-попытка дубля не создала).
+- После проверок процессы `kudabox`/`mock1c` остановлены, контейнер `kudabox-task17-postgres` остановлен и удалён; порты `18117`, `55447`, `18128` свободны, контейнеров с префиксом `kudabox-task17` нет. Логи/метрики остались в `/tmp/opencode/kudabox-task17-run/` (вне Git), снимки — в `/tmp/opencode/kudabox-task17-screens/` (вне Git); курируемый набор 28 PNG скопирован в [docs/development/ui-acceptance/](ui-acceptance/).
+
+### 1.3. Матрица и объём
+
+- 116 матричных сочетаний: `/login` (анонимно) × 4 viewport = 4; `/containers`, `/containers/CSQU3054383`, `/summary` — 4 роли × 4 viewport = 16 каждый; `/accruals`, `/containers/CSQU3054383/survey`, `/imports/registry`, `/imports/events` — 4 роли × 4 viewport = 16 каждый (включая ожидаемые/проверяемые 403).
+- Плюс 16 повторных проверок карточки `CSQU3054383` после осмотра (все 4 роли × 4 viewport) — для подтверждения исправления дефекта №1 на состоянии с длинным описанием осмотра. Итого 132 JSON-метрики: **88 ответов HTTP 200 (`text/html`)** и **44 ответа HTTP 403 (`text/plain`)**.
+- Снимков в локальном каталоге `/tmp/opencode/kudabox-task17-screens/`: **143 PNG** (116 матричных + 8 пост-осмотр + 19 дополнительных сценариев/тем/флешей); итоговый курируемый набор — 28 PNG в `docs/development/ui-acceptance/`.
+
+### 1.4. Сводка матрицы (страница × роль × 4 viewport)
+
+| Страница | Роли с HTTP 200 | Роли с HTTP 403 (`Доступ запрещён`, `text/plain`) | viewport | Результат |
+|---|---|---|---|---|
+| `/login` (анонимно) | все (без оболочки) | — | 320×640, 375×812, 768×1024, 1280×900 | **PASS** |
+| `/containers` | dispatcher, lease_mgr, terminal, accountant | — | все 4 | **PASS** |
+| `/containers/CSQU3054383` | dispatcher, lease_mgr, terminal, accountant | — | все 4 | **PASS** |
+| `/summary` | dispatcher, lease_mgr, terminal, accountant | — | все 4 | **PASS** |
+| `/accruals` | lease_mgr, accountant | dispatcher, terminal | все 4 | **PASS** (403 — ожидаемо, ноль форм/оболочки) |
+| `/containers/CSQU3054383/survey` | terminal (в состоянии `awaiting_survey`) | dispatcher, lease_mgr, accountant | все 4 | **PASS** (403 — ожидаемо) |
+| `/imports/registry` | dispatcher | lease_mgr, terminal, accountant | все 4 | **PASS** (403 — ожидаемо) |
+| `/imports/events` | dispatcher | lease_mgr, terminal, accountant | все 4 | **PASS** (403 — ожидаемо) |
+
+Во всех 132 комбинациях:
+- `document.documentElement.scrollWidth <= window.innerWidth` — **0 нарушений**; `document.body.scrollWidth <= window.innerWidth` — **0 нарушений**; горизонтального скролла страницы нет ни на одной ширине (таблица парка на мобильных раскладывается в карточки, широкая хронология/таблицы — внутри `.table-wrap` с `overflow-x: auto`).
+- HTML-страницы (88): ровно один `<main>`, `inlineStyles=0`, `inlineHandlers=0`, внешние скрипты/стили только same-origin `/static/...` (`/static/styles.css`, `/static/htmx.min.js`, `/static/theme.js`, на осмотре `/static/survey.js`), `forms`/`csrf` соответствуют шаблонам, `Опишите выборку` и фиктивный `Сеть: Онлайн` отсутствуют (0 совпадений).
+- 403-ответы (44): `text/plain`, ровно `Доступ запрещён`, `mainCount=0`, `forms=0`, оболочки/ссылок/скрытых полей нет; в консоли — 1 ожидаемая ошибка загрузки самого документа 403 (не CSP).
+- CSP-заголовок на всех ответах: `default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`; **0 CSP-ошибок/нарушений inline-политики** в консоли; `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin` присутствуют.
+- Предсуществующий `/favicon.ico` → `404 text/plain` (ссылки на favicon в шаблоне нет) отмечен отдельно: на первом открытии новой вкладки браузер пишет `Failed to load resource: 404`; к CSP/вёрстке не относится, не исправлялся в рамках Task 17.
+
+## 2. Проверенные требования и фактические результаты
+
+### 2.1. `/login` и аутентификация
+
+- Форма входа без оболочки: `aside.sidebar`, `.topbar`, `.mobile-bottom-nav`, `.app-shell` отсутствуют (`shell=false`), `main count=1`.
+- Центрирование: `centerOffset=0` на всех 4 viewport; ширина формы `292.8px` (320), `347.8px` (375), `420px` (768 и 1280) — поля и кнопка не растягиваются на всю страницу.
+- Ошибочный вход через форму: HTTP `401`, `role="alert"` с текстом «Неверный логин или пароль», введённый логин сохраняется (`dispatcher`), пароль очищается, оболочка отсутствует.
+- CSRF: `POST /login` без `csrf_token` → `403` «Недействительный CSRF-токен»; успешный вход через форму → `303` на `/` → `/containers`, оболочка и роль отображаются.
+- Выход: форма `POST /logout` с скрытым `csrf_token`; `POST /logout` без токена и с неверным токеном → `403`; штатный выход через форму → `303 /login`, после чего `GET /containers` → `401 text/plain` «Требуется вход».
+- Все поля/кнопки входа имеют видимый фокус (см. §2.7), размер 44px.
+
+### 2.2. Оболочка, навигация, поиск, PWA-мета, тема
+
+- Desktop: sidebar виден на 1280 (224px), скрыт на 320/375/768; нижняя навигация скрыта на 1280 и видна на 320/375/768 (58px + `env(safe-area-inset-bottom)` в CSS).
+- Наборы ссылок sidebar по ролям (фактические):
+  - dispatcher: `Парк, Загрузки, Импорт событий, Сводка`;
+  - lease_mgr: `Парк, Начисления, Сводка`;
+  - terminal: `Парк, Сводка`;
+  - accountant: `Парк, Начисления, Сводка`.
+- Нижняя навигация по ролям: dispatcher — `/containers, /imports/registry, /summary`; lease_mgr/accountant — `/containers, /accruals, /summary`; terminal — `/containers, /summary` (на странице осмотра — `Парк/Осмотр`). На импортных страницах доступна поднавигация «Реестр / События» (оба пункта присутствуют; `/imports/events` доступен с мобильного).
+- Глобальный поиск в topbar (`form.topbar-search`, `#shell_q`) присутствует на всех 84 HTML-страницах с оболочкой; отправка формы из браузера привела на `/containers?q=CSQU3054383` с 1 строкой. На 320 поиск переносится отдельной полноширинной строкой (метрики/скриншот 320).
+- Выход: форма с CSRF присутствует на всех 84 страницах с оболочкой (`logoutForm=true`, `logoutCsrf=true`); на login/403 — отсутствует.
+- PWA-мета на всех 88 HTML-страницах: `link rel="manifest" href="/static/manifest.webmanifest"`, `meta theme-color="#162231"`, `viewport="width=device-width, initial-scale=1, viewport-fit=cover"`, `apple-mobile-web-app-capable=yes`, `mobile-web-app-capable=yes`.
+- Статика: `/static/manifest.webmanifest` → `200 application/manifest+json` (валидный JSON: `name/short_name=Kudabox`, `display=standalone`, `start_url=/containers`, `theme_color=#162231`, иконки 192/512), `/static/icon-192.png` → `200 image/png` (1295 B), `/static/icon-512.png` → `200 image/png` (6434 B), `/static/styles.css` → `200 text/css`, `/static/theme.js` → `200 text/javascript`, `/static/survey.js` → `200 text/javascript`. Service worker не зарегистрирован (`navigator.serviceWorker.getRegistrations().length=0`), файлов SW/офлайн-кэша нет.
+- Тема: переключатель в topbar (`data-theme-toggle`, внешний `theme.js`, без inline-скриптов/стилей):
+  - начально `data-theme="light"`, метка «Тёмная», `aria-pressed="false"`;
+  - клик → `data-theme="dark"`, метка «Светлая», `aria-pressed="true"`, cookie `kudabox_theme=dark`, фон canvas `rgb(15, 20, 26)`, sidebar `rgb(11, 16, 22)`;
+  - перезагрузка → сервер рендерит `data-theme="dark"` из cookie; на 375 то же самое;
+  - обратный клик → `data-theme="light"`, cookie `kudabox_theme=light`, перезагрузка сохраняет светлую тему.
+- Счётчики «Статусы парка» в sidebar, счётчики доступности в `/containers` и корзины `/summary` совпадают во всех 132 метриках: `{on_review:0, in_repair:0, in_use:0, idle:0, unavailable:1000}` (до завершения осмотра — `awaiting_survey` входил в `unavailable`; после осмотра `damaged` также остаётся в `unavailable`). `fleet_total=1000`, `bucket_sum=1000`.
+
+### 2.3. Формы, редиректы, CSRF и flash
+
+- Реальные браузерные отправки форм (с CSRF из шаблонов):
+  - `lease_mgr`: выдача аренды `CSQU3054383` → `303` на карточку, flash «Аренда сохранена» (`role="status"`), повторный GET карточки — flash отсутствует (одноразовый).
+  - `terminal`: возврат по аренде 2 с датой 16.12.2026 → `409`, запись ушла на сверку (поздний/неоднозначный факт относительно завершённого ремонта 17.12.2026), состояние не изменилось; `dispatcher` отклонил запись сверки через форму карточки → `303` на карточку, flash «Решение по конфликту сохранено», `pendingReviews` 1→0, доступность «В аренде»; повторный GET — flash отсутствует.
+  - `terminal`: повторный возврат с датой 18.12.2026 → `303` на карточку, flash «Аренда сохранена», состояние `awaiting_survey` («Ждёт осмотра»), появилась кнопка/ссылка «Оформить осмотр»; повторный GET — flash отсутствует.
+  - `terminal`: осмотр через htmx (`HX-Redirect`) после офлайн-ошибки и повтора → `303`-эквивалентный переход на карточку, flash «Осмотр сохранён», состояние `damaged` («Повреждён»); повторный GET — flash отсутствует.
+- `POST /logout` без/с неверным CSRF → `403` (см. §2.1). Все проверенные POST защищены CSRF; на 403-страницах форм нет.
+
+### 2.4. `/containers`: поиск, фильтры, пустые состояния
+
+- Полный парк 1000 строк рендерится на всех ширинах без горизонтального скролла страницы; таблица на ≤719px превращается в карточки с подписями `data-label`, на десктопе — ведомость в `.table-wrap`. Поиск нормализует регистр/пробелы: `q="csqu 3054383"` → 1 строка `CSQU3054383`.
+- Пустой результат фильтра `q="ZZZ NOPE"`: 0 строк, `rowCount=0`, блок «Ничего не найдено» + ссылка «Сбросить фильтры» (`/containers`), на 320/375 без переполнения.
+- Ссылка из «Что важно сейчас» `/containers?tech=awaiting_survey` (до осмотра) → 1 строка `CSQU3054383`, tech=`awaiting_survey`; после осмотра `/containers?tech=damaged` → 1 строка `CSQU3054383` (паритет с блоком важного).
+- Пустой парк (0 контейнеров) в браузере на заполненном стенде не воспроизводился (см. §6); пустой результат поиска/фильтра проверен.
+
+### 2.5. `/summary`, «Что важно сейчас» и ИИ
+
+- Все 4 роли видят `/summary`: `data-fleet-total=1000`, `data-bucket-sum=1000`; корзины `{on_review:0, in_repair:0, in_use:0, idle:0, unavailable:1000}`; блок «Что важно сейчас» с шаблонным объяснением:
+  - до осмотра: `important = {awaiting_survey: 1}`, ссылка `/containers?tech=awaiting_survey`, `data-brief-source="rules"`, метка «шаблон» (CSS `text-transform: uppercase` → отображается «ШАБЛОН»), текст «Требуют внимания: контейнеры, ждущие осмотра — 1.», ошибок нет;
+  - после осмотра: `important = {damaged: 1}`, ссылка `/containers?tech=damaged`, текст «Требуют внимания: повреждённые контейнеры — 1.» (паритет со списком — 1 строка).
+  - `AIExplainAvailable`/кнопка «Объяснить (ИИ)» отсутствуют (`AI_MODE=off`); `GET /summary?explain=1` возвращает шаблон (`data-brief-source="rules"`, без ошибки), внешних вызовов нет, `ai_audit_log` содержит 0 строк.
+- Расходы на ремонт: видны `accountant` и `lease_mgr` (в текущей RBAC-матрице), скрыты от `dispatcher`/`terminal`; у финансовых ролей `data-repair-expense-total="480000"` → «4 800,00 ₽», подтверждённых 1, ожидающих 0, 1 строка ремонта; пустой период `from=2026-12-01&to=2026-12-02` → «За выбранный период завершённых ремонтов нет.», сумма `0,00 ₽`, 0 строк.
+- Live-ИИ-объяснение внешним провайдером **NOT RUN** (см. §6); в базисе честно показан шаблон «шаблон».
+
+### 2.6. `/containers/CSQU3054383`, `/accruals`, `/containers/CSQU3054383/survey`, импорт
+
+- Карточка контейнера (все 4 роли × 4 viewport): номер-табличка, 4 оси состояния с кликабельными provenance-ссылками, история событий, аренда/начисления; для `terminal`/`dispatcher`/`accountant` видны фото осмотров (`/photos/1`, `/photos/2`), для `lease_mgr` фото и финансовые поля скрыты (`photoLinks=0`, но финансовые блоки видны по RBAC); финансовые поля `lease_mgr`/`accountant` содержат ставку `1 200,00 ₽`, стоимость `6 000,00 ₽`, долю `4 800,00 ₽`; у `terminal` эти суммы скрыты (`rate/share/cost=false`), первичное действие — «Оформить осмотр» при `awaiting_survey`.
+- `/accruals`: 403 `dispatcher`/`terminal` (plain text); `lease_mgr`/`accountant` видят бейдж «Режим 1С: mock (демо-заглушка)» (`data-integration-mode="mock"`), 2 карточки начислений (`7 320,00 ₽` и `5 856,00 ₽`), разложение (период, дни, ставка, база, НДС, итог, события), запрос/ответы 1С (`requestPayloadDetails=1`, `responsePayloadDetails=2`, 3 записи истории, 1 «ответ не сохранён» для ещё не отправленного начисления). У `lease_mgr` формы отправки/обновления скрыты (только чтение), у `accountant` — 2 формы `exchange/send` и 1 `exchange/refresh`. Фильтр без совпадений `?container=NOEXIST` показывает пустое состояние и ссылку сброса.
+- Страница осмотра (`terminal`, состояние `awaiting_survey`): 200, 11 полей, 3 крупные карточки вердикта со штампами `OK/DMG/CHK` (`wear/damage/bad_repair`), CEDEX-поле `name="cedex_code"`, описание `maxlength=4000`, основной file input `accept="image/jpeg,image/png"`, камера `capture="environment"`, `<noscript>`-предупреждение, preview по умолчанию скрыт; поля «Опишите выборку» нет. После завершения осмотра повторный GET даёт `409` с ошибкой (форма недоступна для повторного осмотра) — это ожидаемое поведение.
+- Браузерный сценарий осмотра (375×812, `terminal`):
+  1. Выбран вердикт `damage`, реальный JPEG (`/photos/1`, 1350 B) подан в основной `#survey_photo` через `DataTransfer` + `change`: `FileReader.readAsDataURL` дал `preview.src = data:image/jpeg;base64,...`, **без `blob:`**, статус «Выбрано: sample.jpg (2 КБ)», preview видим (`previewUsesData=true`, `previewHasBlob=false`).
+  2. Сбой `DataTransfer` камеры (честная симуляция: `camera.files` задан, `window.DataTransfer` временно бросает исключение при создании в обработчике): ложного превью нет — `previewHidden=true`, `src` снят, `main.files=0`, `camera.files=0`, статус «Не удалось выбрать фото камерой. Выберите файл JPEG или PNG из галереи.».
+  3. Крупные поля: `damage_type="SCF-10 SCF-20"`, `cedex_code="CEDEX-42"`, описание 826 символов с длинным неразрывным токеном; на 375 и 320 `docScrollWidth==innerWidth`, textarea/поля не создают горизонтального скролла (после исправления дефекта №1; см. §4).
+  4. Офлайн-отправка (`emulate networkConditions=Offline`): `MutationObserver` зафиксировал точную цепочку статусов `["Выбрано: sample.jpg (2 КБ)", "Отправляется…", "Ошибка отправки. Проверьте соединение и повторите отправку."]`; форма и введённые значения сохранены, preview остался data-URL, кнопка снова активна, `#survey_error` не подменяет транспортную ошибку. В консоли при этом ожидаемо появились сообщения htmx `sendError`/`ERR_INTERNET_DISCONNECTED` (симуляция обрыва сети, не CSP).
+  5. Восстановление сети и повторная отправка той же формы: успех, переход на `/containers/CSQU3054383`, flash «Осмотр сохранён», `tech=damaged`, в БД 2 осмотра/2 фото (офлайн-попытка не создала запись и не задублировала успешный осмотр).
+- Импорт: `/imports/registry` и `/imports/events` доступны только `dispatcher` (200), остальным — 403 plain text без форм (проверено все 4 роли × 4 viewport). У диспетчера на обеих страницах оболочка, поднавигация «Реестр/События», форма загрузки XLSX (`methods=post`, htmx multipart с CSRF-заголовком, hidden `csrf_token`), `<noscript>`-предупреждение, ссылки возврата в парк; фактическая загрузка/предпросмотр/подтверждение реестра и событий проверены полным `scripts/smoke.sh` (HTTP).
+
+### 2.7. Доступность: фокус и контраст (WCAG 2.2 AA)
+
+- **Видимый фокус клавиатуры** (Chrome `Tab` + `:focus-visible` + computed `box-shadow`/`outline`): проверены 16 остановок на `/containers` 1280 (skip-link, бренд/sidebar-ссылки, счётчики, поиск topbar, переключатель темы, выход, поиск/фильтры), 12 остановок на `/containers` 375, 5 на `/login` 375, 8 на `/survey` 375. У всех интерактивных контролов `focusVisible=true`, кольцо `0 0 0 2px #FFFFFF, 0 0 0 4px #1D4ED8`, `outline: solid 2px`; высота input/select/button — 44px. Skip-link появляется вверху при фокусе.
+- **Контраст**: расчёт по фактическим computed `color`/`background-color` (эффективный фон с композицией слоёв) в браузере; норматив 4.5:1 для обычного текста и 3:1 для крупного (≥24px или ≥18.66px bold). Проверено:
+  - светлая тема: 14 страниц/состояний (`/login`, `/containers`, карточка, `/summary`, `/accruals`, `/survey` 409, `/imports/registry`, `/imports/events`) на 375 и 1280: **0 нарушений**, минимум `4.61:1` (до исправления placeholder; после исправления placeholder `6.00:1` на `--bg-surface`), основные токены: `--ink-muted` на canvas `5.45:1`, на surface `6.00:1`;
+  - тёмная тема: 11 страниц/состояний на 375 и 1280: **0 нарушений** после исправления дефекта №2, минимум `5.49:1` (на 375 — `6.02:1`), placeholder `6.62:1`;
+  - точечная проверка классов/токенов в обеих темах (computed styles): `status-badge` ok/warn/danger/info/neutral — `4.79–6.87:1` (light), `6.02–9.47:1` (dark); `badge-mock/live/info/danger` — `4.79–5.91:1` (light), `6.14–9.47:1` (dark); flash info/ok/error — `4.79–5.91:1` (light), `6.14–8.96:1` (dark); `button.primary`/`.button-link.primary` — `6.70:1` (light), `7.02:1` (dark); secondary — `17.74:1` / `15.49:1`; `important-brief-badge` — `6.00:1` / `6.62:1`; `availability-badge` — `17.74:1` / `15.49:1`.
+  - Все проверенные пары проходят WCAG 2.2 AA (обычный текст ≥4.5:1, крупный/жирный ≥3:1).
+
+## 3. Что подтверждают курируемые снимки в `docs/development/ui-acceptance/`
+
+Курируемый набор (28 PNG, 2.1 МБ) — финальные снимки после исправлений (кроме снимков сценария осмотра, см. примечание). Все снимки сделаны Chrome DevTools MCP на локальном синтетическом стенде; это не baseline/референсы.
+
+| Файл | Что подтверждает |
+|---|---|
+| `login-anonymous-1280x900.png`, `login-anonymous-375x812.png`, `login-anonymous-320x640.png` | `/login` без оболочки, компактная центрированная форма на десктопе/планшете/минимуме 320 |
+| `login-wrong-password-375x812.png` | Ошибка входа `role="alert"`, сохранён логин, форма без оболочки |
+| `containers-dispatcher-1280x900.png`, `...-768x1024.png`, `...-375x812.png`, `...-320x640.png` | Оболочка, sidebar/счётчики на 1280, нижняя навигация и карточки парка на 768/375/320, 1000 строк без переполнения |
+| `containers-filter-empty-dispatcher-375x812.png` | Пустой результат поиска «Ничего не найдено» + сброс фильтров |
+| `card-accountant-1280x900.png` | Карточка: финансы, разложение начисления, фото осмотров, история, provenance |
+| `card-terminal-375x812.png` | Карточка на 375: мобильная раскладка, оси/фото, роль terminal без сумм |
+| `card-terminal-survey-photos-wrap-375x812.png` | Исправление №1: длинное описание осмотра переносится в списке фото, нет горизонтального скролла |
+| `summary-accountant-1280x900.png`, `summary-dispatcher-375x812.png` | «Что важно сейчас» + шаблонное объяснение (без кнопки ИИ), корзины/расходы, мобильная сводка |
+| `accruals-accountant-1280x900.png` | Бейдж `mock`, 2 начисления, формула, запрос/ответы 1С, кнопки отправки/обновления |
+| `imports-registry-dispatcher-1280x900.png`, `imports-events-dispatcher-375x812.png` | Оболочка импорта, поднавигация «Реестр/События», форма XLSX, noscript |
+| `imports-registry-terminal-375x812.png` | Ожидаемый 403 plain text без оболочки и форм |
+| `dispatcher-containers-dark-1280x900.png`, `dispatcher-containers-dark-375x812.png` | Тёмная тема из cookie `kudabox_theme=dark`, контрастный placeholder после исправления №2 |
+| `lease_mgr-lease-issue-flash-1280x900.png` | Flash «Аренда сохранена» после выдачи (одноразовый) |
+| `survey-terminal-375x812.png`, `survey-terminal-320x640.png` | Реализованная форма осмотра: карточки вердиктов OK/DMG/CHK, крупные поля, CEDEX, фото/камера, кнопка сохранения (снято до CSS-правки placeholder; светлый placeholder уже проходил AA 4.61:1) |
+| `survey-preview-375x812.png` | FileReader data-URL превью (`data:image/jpeg;base64,...`, не `blob:`), статус «Выбрано…» |
+| `survey-camera-dt-failure-375x812.png` | Сбой DataTransfer камеры: превью скрыто/очищено, ложного фото нет, понятная ошибка |
+| `survey-filled-large-320x640.png` | Крупные поля (826 символов, длинный токен) на 320 без переполнения |
+| `survey-offline-error-375x812.png` | Статус ошибки отправки с сохранением формы/значений/превью и возможностью повтора |
+| `terminal-survey-saved-flash-375x812.png` | Успешный повтор осмотра: flash «Осмотр сохранён», `Повреждён`, без дубля |
+
+**Полный локальный набор снимков и метрик (вне Git):**
+- `/tmp/opencode/kudabox-task17-screens/<page>-<role>-<W>x<H>.png` — матрица (`login-anonymous-*`, `containers-*`, `card-*`, `summary-*`, `accruals-*`, `survey-*`, `imports-registry-*`, `imports-events-*`), 116 файлов; `card-postsurvey-*` — 8 файлов постролевой проверки после осмотра; дополнительные сценарии: `containers-filter-empty-dispatcher-375x812.png`, `containers-search-normalized-dispatcher-375x812.png`, `containers-important-awaiting-survey-dispatcher-375x812.png`, `accruals-empty-filter-accountant-375x812.png`, `summary-empty-period-accountant-375x812.png`, `dispatcher-containers-dark-{1280x900,375x812}.png`, `dispatcher-review-reject-flash-1280x900.png`, `lease_mgr-lease-issue-flash-1280x900.png`, `terminal-lease-return-flash-1280x900.png`, `terminal-lease-return-ok-flash-1280x900.png`, `survey-preview-375x812.png`, `survey-camera-dt-failure-375x812.png`, `survey-filled-large-{375x812,320x640}.png`, `survey-offline-error-375x812.png`, `terminal-survey-saved-flash-375x812.png`, `card-terminal-survey-photos-wrap-375x812.png`; `final/` — 28 курируемых снимков (скопированы в репозиторий).
+- `/tmp/opencode/kudabox-task17-run/metrics/<slug>.json` — 132 JSON с DOM-метриками; `/tmp/opencode/kudabox-task17-run/` — `smoke.log` (130 OK / 0 FAIL), `go-test.log`, `govulncheck.log`, конфигурационные логи стенда (без паролей/ключей).
+
+## 4. Найденные дефекты и исправления
+
+По ходу приёмки найдены два реальных UI-дефекта в объёме плана; оба исправлены минимально, с регрессионными тестами по циклу RED → GREEN.
+
+### Дефект 1: горизонтальное переполнение карточки на мобильном после сохранения осмотра с длинным описанием
+
+- **Симптом:** после успешного осмотра с описанием 826 символов (включая длинный неразрывный токен) на `/containers/CSQU3054383` при 375px `document.documentElement.scrollWidth = 1757` при `innerWidth = 375`. Виноват элемент `.survey-photo-list li` шириной 1730px и `<p class="hint">` без переноса: grid-элемент имел `min-width: auto`, а длинный токен раздвигал колонку и всю карточку.
+- **Исправление:** в `internal/web/static/styles.css` добавлено `min-width: 0` для `.survey-photo-list li` и `overflow-wrap: anywhere` для `.survey-photo-list .hint`.
+- **Регрессионный тест:** `TestSurveyStaticAssetsUseDataURLPreviewAndNoLegacyBlobURLs` в `internal/web/handlers_survey_test.go` проверяет оба объявления. RED до правки: `styles.css missing ...` / `got "display: flex; ..."` и `got "margin: 0;"`; GREEN после правки: `ok`.
+- **Проверка в браузере после пересборки/перезапуска:** все 4 роли × 4 viewport на карточке после осмотра (16 метрик `card-postsurvey-*`) имеют `docScrollWidth == innerWidth` (320/375/768/1280), список фото `li` шириной 322px, `.hint` 296px; снят снимок `card-terminal-survey-photos-wrap-375x812.png`.
+
+### Дефект 2: недостаточный контраст placeholder в тёмной теме (WCAG 2.2 AA)
+
+- **Симптом:** в тёмной теме placeholder полей поиска/фильтров/осмотра рендерился браузерным цветом `rgb(117, 117, 117)` на фоне `--bg-surface` `#161D26` → контраст **3.68:1** (<4.5:1). Причина: правило `::placeholder` в `styles.css` отсутствовало, браузер использовал UA-цвет; в светлой теме он давал 4.61:1, в тёмной — недостаточно.
+- **Исправление:** добавлено правило `::placeholder { color: var(--ink-muted); opacity: 1; }` (работает в обеих темах, подавляет Firefox-затемнение).
+- **Регрессионный тест:** `TestStylesDefineContractClasses` в `internal/web/ui_contract_test.go` проверяет наличие правила `::placeholder` с `var(--ink-muted)` и `opacity: 1`, а также контраст `--ink-muted` на `--bg-canvas`/`--bg-surface` в обеих темах. RED до правки: `styles.css missing ::placeholder declaration block`; GREEN после правки: `ok`.
+- **Проверка в браузере после пересборки/перезапуска:** в тёмной теме placeholder теперь `rgb(148, 163, 184)` (`--ink-muted`) на `rgb(22, 29, 38)` → **6.62:1**; повторный аудит 11 страниц тёмной темы — 0 нарушений, минимум `5.49:1`. В светлой теме placeholder `6.00:1`.
+
+Других дефектов в рамках проверенной матрицы не выявлено.
+
+## 5. Проверки и фактические команды
+
+| Команда | Результат |
+|---|---|
+| `scripts/smoke.sh` на чистом стенде (`BASE_URL=http://127.0.0.1:18117 MOCK1C_URL=http://127.0.0.1:18128 DEMO_PASSWORD=<demo-pass>`) | **PASS**: 130 `OK:`, 0 `FAIL`, `SMOKE CHECK COMPLETED ... 4 800,00 ₽` |
+| `gofmt -l .` | **PASS**: пустой вывод (exit 0) |
+| `go vet ./...` | **PASS** (exit 0) |
+| `go build ./...` | **PASS** (exit 0) |
+| `bash -n scripts/smoke.sh` | **PASS** (exit 0) |
+| `DOCKER_HOST=unix:///run/user/1000/podman/podman.sock TESTCONTAINERS_RYUK_DISABLED=true go test ./...` | **PASS** (exit 0): `cmd/kudabox`, `cmd/mock1c`, `internal/ai`, `internal/config`, `internal/containers`, `internal/db`, `internal/domain`, `internal/exchange`, `internal/imports`, `internal/inspections`, `internal/leases`, `internal/web` — все `ok`; `internal/photos` — `[no test files]` |
+| `govulncheck ./...` | **PASS** (exit 0), `govulncheck` v1.11.0 установлен локально в `/tmp/opencode/kudabox-task17-run/bin` (в PATH изначально отсутствовал): `No vulnerabilities found. ... 0 vulnerabilities in project code; 3 in modules required, not called` |
+| `git status` после коммита | чистый; изменены только `docs/development/ui-acceptance.md`, `docs/development/ui-acceptance/*.png`, `internal/web/static/styles.css`, `internal/web/handlers_survey_test.go`, `internal/web/ui_contract_test.go` |
+
+Playwright/Node в CI не добавлялись; `go.mod`/`go.sum` не менялись.
+
+## 6. Что осталось `NOT RUN` (честно, с причинами)
+
+1. **Live-ИИ-объяснение «Что важно сейчас»** — `NOT RUN`: в стенде `AI_MODE=off`, внешний live-провайдер не подключался (секреты/внешние вызовы не использовались); проверен только детерминированный шаблон `rules`/«шаблон» и `GET /summary?explain=1` без внешнего вызова и без записи в `ai_audit_log`.
+2. **OCR-скан номера контейнера (форма сканирования, htmx-загрузка фото, камера/`scan.js`)** — `NOT RUN`: в ветке Task 17 опциональный OCR-контур задач 19–20 ещё не влит (`OCR_MODE` не поддерживается конфигом, `tesseract` в PATH отсутствует: `which tesseract` → not found, `/static/scan.js` → 404); форма «Сканировать номер» отсутствует (`scanFormPresent=false`), что соответствует `OCR_MODE=off`.
+3. **Реальный телефон/камера/HTTPS** — `NOT RUN`: все проверки выполнены в Chrome DevTools MCP с CSS-viewport-эмуляцией 320/375/768/1280; это не заменяет реальный iOS/Android, камеру/галерею, HEIC, реальный HTTPS/TLS и `Secure`-cookie, установку PWA на устройство, касания/жесты и реальную сеть.
+4. **Живой тенант 1С:Фреш (OData)** — `NOT RUN`: проверен только постоянный mock-1C на `127.0.0.1:18128` (`INTEGRATION_MODE=mock`); live-подключение к тестовому тенанту требует доступа/секретов и вне объёма локального стенда.
+5. **Пустой парк (0 контейнеров) в браузере** — `NOT RUN` на заполненном синтетическом стенде (1000 контейнеров): пустой результат поиска/фильтра и пустой период расходов проверены в браузере; пустой парк покрыт автотестами (`handlers_*_test.go`), но не воспроизводился очисткой рабочей БД.
+6. **Backup/restore drill, ручная репетиция втроём, 152-ФЗ/юридическая оценка, реальные данные оператора и рабочие Excel/фото** — `NOT RUN`: вне объёма Task 17/локального синтетического стенда; см. также [acceptance-run.md](acceptance-run.md).
+
+## 7. Отчёт и артефакты
+
+- Полный отчёт задачи: `/tmp/opencode/kudabox-ui-task17/.superpowers/sdd/2026-12-17-kudabox-improvement-plan/task-17-report.md` (вне Git).
+- Снимки: `/tmp/opencode/kudabox-task17-screens/` (143 PNG), курируемые — `docs/development/ui-acceptance/` (28 PNG).
+- Метрики и логи прогона: `/tmp/opencode/kudabox-task17-run/` (132 JSON метрик, `smoke.log`, `go-test.log`, `govulncheck.log`).

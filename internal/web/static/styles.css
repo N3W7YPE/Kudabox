@@ -202,6 +202,11 @@ textarea {
   resize: vertical;
 }
 
+::placeholder {
+  color: var(--ink-muted);
+  opacity: 1;
+}
+
 input:hover,
 select:hover,
 textarea:hover {
@@ -2001,6 +2006,7 @@ input[type="number"] {
   display: flex;
   flex-direction: column;
   gap: 0.35rem;
+  min-width: 0;
   padding: 0.75rem;
   border: 1px solid var(--border-subtle);
   border-radius: var(--r-md);
@@ -2014,6 +2020,7 @@ input[type="number"] {
 
 .survey-photo-list .hint {
   margin: 0;
+  overflow-wrap: anywhere;
 }
 
 /* Survey verdict cards, photo states and form alerts. */
