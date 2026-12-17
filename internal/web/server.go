@@ -130,7 +130,7 @@ func routesMux(deps Deps) *http.ServeMux {
 
 func withMiddleware(deps Deps, next http.Handler) http.Handler {
 	env := newAuthEnv(deps)
-	return securityHeaders(withAuthContext(env, csrfProtect(next)))
+	return securityHeaders(withAuthContext(env, withFlash(env, csrfProtect(next))))
 }
 
 func handleHealthz(w http.ResponseWriter, _ *http.Request) {

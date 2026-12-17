@@ -203,6 +203,7 @@ func (h *leaseHandlers) handleIssueLease(w http.ResponseWriter, r *http.Request)
 		h.respondLeaseCommandError(w, r, number, role, "lease-issue", forms, err)
 		return
 	}
+	setFlash(w, r, "lease_saved")
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, "/containers/"+url.PathEscape(number), http.StatusSeeOther)
 }
@@ -299,6 +300,7 @@ WHERE l.id = $1`, leaseID).Scan(&containerID, &containerNum); err != nil {
 		return
 	}
 
+	setFlash(w, r, "lease_saved")
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, "/containers/"+url.PathEscape(containerNum), http.StatusSeeOther)
 }

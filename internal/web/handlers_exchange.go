@@ -87,13 +87,14 @@ func (h *exchangeHandlers) handleSendExchange(w http.ResponseWriter, r *http.Req
 		FormToken:   formToken,
 		BeforeCheck: authorizeExchangeLock(authorID, ActionSendExchange, opToken),
 	}
-	if _, err := h.svc.SendWithOptions(r.Context(), accrualID, opts); err != nil {
+	_, sendErr := h.svc.SendWithOptions(r.Context(), accrualID, opts)
+	if sendErr != nil {
 		switch {
-		case errors.Is(err, ErrStaleOperation), errors.Is(err, ErrInvalidOperationToken),
-			errors.Is(err, ErrForbidden), errors.Is(err, ErrUnauthenticated):
-			WriteAuthError(w, err)
+		case errors.Is(sendErr, ErrStaleOperation), errors.Is(sendErr, ErrInvalidOperationToken),
+			errors.Is(sendErr, ErrForbidden), errors.Is(sendErr, ErrUnauthenticated):
+			WriteAuthError(w, sendErr)
 			return
-		case errors.Is(err, exchange.ErrZeroAccrual):
+		case errors.Is(sendErr, exchange.ErrZeroAccrual):
 			const msg = "Нулевое начисление (0,00 ₽) не передаётся в 1С"
 			if h.leases != nil && h.leases.leases != nil {
 				h.leases.renderAccrualsPage(w, r, role, http.StatusBadRequest, msg)
@@ -101,26 +102,29 @@ func (h *exchangeHandlers) handleSendExchange(w http.ResponseWriter, r *http.Req
 			}
 			http.Error(w, msg, http.StatusBadRequest)
 			return
-		case errors.Is(err, exchange.ErrNotFound):
+		case errors.Is(sendErr, exchange.ErrNotFound):
 			http.Error(w, "начисление не найдено", http.StatusNotFound)
 			return
-		case errors.Is(err, exchange.ErrInProgress):
+		case errors.Is(sendErr, exchange.ErrInProgress):
 			http.Error(w, "отправка начисления в 1С уже выполняется", http.StatusConflict)
 			return
-		case errors.Is(err, exchange.ErrAlreadySent):
+		case errors.Is(sendErr, exchange.ErrAlreadySent):
 			http.Error(w, "начисление уже отправлено в 1С — используйте обновление статуса", http.StatusConflict)
 			return
-		case errors.Is(err, exchange.ErrPayloadMismatch):
+		case errors.Is(sendErr, exchange.ErrPayloadMismatch):
 			http.Error(w, "конфликт содержимого запроса обмена (требуется сверка)", http.StatusConflict)
 			return
-		case errors.Is(err, exchange.ErrRemoteNotFound),
-			errors.Is(err, exchange.ErrNeedsReconciliation),
-			errors.Is(err, exchange.ErrBusinessRejected):
+		case errors.Is(sendErr, exchange.ErrRemoteNotFound),
+			errors.Is(sendErr, exchange.ErrNeedsReconciliation),
+			errors.Is(sendErr, exchange.ErrBusinessRejected):
 			// Состояние уже зафиксировано в exchange_records; возвращаем пользователя к таблице.
 		default:
 			http.Error(w, "ошибка обмена с 1С", http.StatusBadGateway)
 			return
 		}
+	}
+	if sendErr == nil {
+		setFlash(w, r, "exchange_sent")
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, "/accruals", http.StatusSeeOther)
@@ -162,23 +166,27 @@ func (h *exchangeHandlers) handleRefreshExchange(w http.ResponseWriter, r *http.
 		FormToken:   formToken,
 		BeforeCheck: authorizeExchangeLock(authorID, ActionRefreshExchange, opToken),
 	}
-	if _, err := h.svc.RefreshStatusWithOptions(r.Context(), accrualID, opts); err != nil {
+	_, refreshErr := h.svc.RefreshStatusWithOptions(r.Context(), accrualID, opts)
+	if refreshErr != nil {
 		switch {
-		case errors.Is(err, ErrStaleOperation), errors.Is(err, ErrInvalidOperationToken),
-			errors.Is(err, ErrForbidden), errors.Is(err, ErrUnauthenticated):
-			WriteAuthError(w, err)
+		case errors.Is(refreshErr, ErrStaleOperation), errors.Is(refreshErr, ErrInvalidOperationToken),
+			errors.Is(refreshErr, ErrForbidden), errors.Is(refreshErr, ErrUnauthenticated):
+			WriteAuthError(w, refreshErr)
 			return
-		case errors.Is(err, exchange.ErrNotFound):
+		case errors.Is(refreshErr, exchange.ErrNotFound):
 			http.Error(w, "запись обмена не найдена", http.StatusNotFound)
 			return
-		case errors.Is(err, exchange.ErrRemoteNotFound),
-			errors.Is(err, exchange.ErrNeedsReconciliation),
-			errors.Is(err, exchange.ErrBusinessRejected):
+		case errors.Is(refreshErr, exchange.ErrRemoteNotFound),
+			errors.Is(refreshErr, exchange.ErrNeedsReconciliation),
+			errors.Is(refreshErr, exchange.ErrBusinessRejected):
 			// Состояние ('missing' / 'needs_reconciliation' / 'rejected') уже зафиксировано в exchange_records.
 		default:
 			http.Error(w, "ошибка сверки статуса с 1С", http.StatusBadGateway)
 			return
 		}
+	}
+	if refreshErr == nil {
+		setFlash(w, r, "exchange_refreshed")
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, "/accruals", http.StatusSeeOther)
