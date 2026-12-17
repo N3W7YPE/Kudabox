@@ -342,3 +342,60 @@ func htmlHasClass(body, class string) bool {
 	}
 	return false
 }
+
+func TestFleetLedgerStylesMobileCardsAndFilterHierarchy(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.Handle("GET /static/", staticFileServer())
+	ts := startTestServer(t, mux)
+
+	resp, css := getWithClient(t, newBrowser(), ts.URL+"/static/styles.css")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /static/styles.css status = %d, want 200", resp.StatusCode)
+	}
+	if !hasCSSSelector(css, ".status-badge.status-neutral") {
+		t.Errorf("styles.css missing .status-badge.status-neutral alias")
+	}
+
+	tableWrapBlock := cssDeclarationBlock(t, css, ".table-wrap")
+	if !strings.Contains(tableWrapBlock, "overflow-x: auto") {
+		t.Errorf(".table-wrap must contain horizontal scrolling; got %q", strings.TrimSpace(tableWrapBlock))
+	}
+	fleetBlock := cssDeclarationBlock(t, css, ".fleet-table")
+	if !strings.Contains(fleetBlock, "min-width: 780px") {
+		t.Errorf("desktop .fleet-table should keep ledger min-width inside .table-wrap; got %q", strings.TrimSpace(fleetBlock))
+	}
+	plateFocusBlock := cssDeclarationBlock(t, css, ".plate:focus-visible")
+	if !strings.Contains(plateFocusBlock, "box-shadow: var(--focus-ring)") {
+		t.Errorf(".plate:focus-visible must keep the visible focus ring over the plate shadow; got %q", strings.TrimSpace(plateFocusBlock))
+	}
+
+	searchBlock := cssDeclarationBlock(t, css, ".filters .field-search")
+	if !strings.Contains(searchBlock, "grid-column: 1 / -1") {
+		t.Errorf(".filters .field-search must span the primary search row; got %q", strings.TrimSpace(searchBlock))
+	}
+
+	mobileBlock := cssDeclarationBlock(t, css, "@media (max-width: 719px)")
+	for _, want := range []string{
+		".table-wrap",
+		"overflow-x: visible",
+		".fleet-table",
+		"display: block",
+		"min-width: 0",
+		"thead",
+		"position: absolute",
+		"tbody tr",
+		"border-radius: var(--r-md)",
+		"tbody td::before",
+		"content: attr(data-label)",
+		"tbody tr.row-review",
+		"background: var(--warn-bg)",
+		"min-height: 44px",
+	} {
+		if !strings.Contains(mobileBlock, want) {
+			t.Errorf("@media (max-width: 719px) missing %q; block=%s", want, mobileBlock)
+		}
+	}
+	if strings.Contains(mobileBlock, "min-width: 780px") {
+		t.Errorf("@media (max-width: 719px) must not keep fleet table min-width 780px")
+	}
+}
