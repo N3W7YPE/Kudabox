@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -980,5 +981,450 @@ ORDER BY er.id DESC LIMIT 1`, containerBID).Scan(&reviewID); err != nil {
 	res = postReview(fmt.Sprintf("/reviews/%d/reject", reviewID), url.Values{"reason": {"отклоняю cross-container"}})
 	if res.Code != http.StatusOK {
 		t.Fatalf("cross-container reject handler = %d; body=%s", res.Code, res.Body.String())
+	}
+}
+
+func acceptReviewForms(t *testing.T, body string, reviewID int64) (structured, jsonFallback string) {
+	t.Helper()
+	pattern := regexp.MustCompile(`(?s)<form[^>]*action="/reviews/` + strconv.FormatInt(reviewID, 10) + `/accept"[^>]*>(.*?)</form>`)
+	matches := pattern.FindAllStringSubmatch(body, -1)
+	if len(matches) != 2 {
+		t.Fatalf("accept forms for review %d = %d, want 2; body=%s", reviewID, len(matches), body)
+	}
+	for _, match := range matches {
+		inner := match[1]
+		if strings.Contains(inner, `name="correction_payload"`) {
+			if jsonFallback != "" {
+				t.Fatalf("multiple JSON fallback accept forms for review %d", reviewID)
+			}
+			jsonFallback = inner
+			continue
+		}
+		if structured != "" {
+			t.Fatalf("multiple structured accept forms for review %d", reviewID)
+		}
+		structured = inner
+	}
+	if structured == "" || jsonFallback == "" {
+		t.Fatalf("review %d missing structured or JSON fallback accept form", reviewID)
+	}
+	for name, inner := range map[string]string{"structured": structured, "json fallback": jsonFallback} {
+		if strings.Contains(inner, "<form") {
+			t.Errorf("%s accept form contains a nested form", name)
+		}
+	}
+	return structured, jsonFallback
+}
+
+func htmlFormElement(t *testing.T, markup, name string) string {
+	t.Helper()
+	pattern := regexp.MustCompile(`(?s)<(?:input|select|textarea)[^>]*name="` + regexp.QuoteMeta(name) + `"[^>]*>`)
+	loc := pattern.FindStringIndex(markup)
+	if loc == nil {
+		t.Fatalf("field %q missing in markup: %s", name, markup)
+	}
+	tag := markup[loc[0]:loc[1]]
+	if strings.HasPrefix(tag, "<select") {
+		tail := markup[loc[1]:]
+		end := strings.Index(tail, "</select>")
+		if end < 0 {
+			t.Fatalf("select %q is not closed", name)
+		}
+		return tag + tail[:end] + "</select>"
+	}
+	return tag
+}
+
+func htmlTagHasAttr(tag, attr string) bool {
+	return regexp.MustCompile(`\s` + regexp.QuoteMeta(attr) + `(?:\s|=|>|/)`).MatchString(tag)
+}
+
+func TestEventsReviewFormRendersWithEmptyFacilities(t *testing.T) {
+	handler, err := NewEventsImportHandler(imports.NewEventsImporter(nil), func(*http.Request) (int64, string, error) {
+		return 1, "dispatcher", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewID := int64(7)
+	page := handler.newPage(httptest.NewRequest(http.MethodGet, "/imports/events", nil), "dispatcher", "confirm")
+	page.Outcomes = []importEventsOutcomeView{{
+		RowID:        1,
+		RowNo:        1,
+		Status:       imports.StatusConflict,
+		StatusLabel:  eventsStatusLabel(imports.StatusConflict),
+		Reason:       "конфликт",
+		ReviewID:     &reviewID,
+		ReviewStatus: "pending",
+	}}
+	res := httptest.NewRecorder()
+	handler.render(res, http.StatusOK, page)
+	if res.Code != http.StatusOK {
+		t.Fatalf("render with empty facilities status = %d, want 200; body=%s", res.Code, res.Body.String())
+	}
+	body := res.Body.String()
+	structured, _ := acceptReviewForms(t, body, reviewID)
+	for _, name := range []string{"facility_id", "last_facility_id"} {
+		field := htmlFormElement(t, structured, name)
+		if !strings.Contains(field, `<option value="">`) {
+			t.Errorf("empty facilities %s select missing optional empty option: %s", name, field)
+		}
+		if got := strings.Count(field, "<option"); got != 1 {
+			t.Errorf("empty facilities %s select options = %d, want only empty option: %s", name, got, field)
+		}
+	}
+}
+
+func TestEventsReviewStructuredAcceptAndJSONFallback(t *testing.T) {
+	ctx := context.Background()
+	pool := eventsHandlerTestPool(t)
+	var dispatcherID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM users WHERE username = 'dispatcher'`).Scan(&dispatcherID); err != nil {
+		t.Fatal(err)
+	}
+	var containerID int64
+	if err := pool.QueryRow(ctx, `INSERT INTO containers (container_number, size_type_code) VALUES ('CSQU3054383', '22G1') RETURNING id`).Scan(&containerID); err != nil {
+		t.Fatal(err)
+	}
+	var northID, southID int64
+	if err := pool.QueryRow(ctx, `SELECT id FROM facilities WHERE name_normalized = 'terminal-severny'`).Scan(&northID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT id FROM facilities WHERE name_normalized = 'terminal-yuzhny'`).Scan(&southID); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewEventsImportHandler(imports.NewEventsImporter(pool), func(*http.Request) (int64, string, error) {
+		return dispatcherID, "dispatcher", nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := handler.Handler()
+	confirmRequest := func(batchID, rowID int64) *http.Request {
+		form := url.Values{
+			"batch_id": {strconv.FormatInt(batchID, 10)},
+			"row_ids":  {strconv.FormatInt(rowID, 10)},
+		}
+		req := httptest.NewRequest(http.MethodPost, "/imports/events/confirm", strings.NewReader(form.Encode())).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return req
+	}
+	confirm := func(batchID, rowID int64) string {
+		t.Helper()
+		res := httptest.NewRecorder()
+		mux.ServeHTTP(res, confirmRequest(batchID, rowID))
+		if res.Code != http.StatusOK {
+			t.Fatalf("confirm status = %d, want 200; body=%s", res.Code, res.Body.String())
+		}
+		return res.Body.String()
+	}
+	uploadAndConfirm := func(row []string) (int64, int64, string) {
+		t.Helper()
+		res := httptest.NewRecorder()
+		mux.ServeHTTP(res, eventsMultipartPreviewRequest(t, eventsHandlerWorkbook(t, row)))
+		if res.Code != http.StatusOK {
+			t.Fatalf("preview status = %d, want 200; body=%s", res.Code, res.Body.String())
+		}
+		var batchID, rowID int64
+		if err := pool.QueryRow(ctx, `
+SELECT b.id, r.id
+FROM import_batches b JOIN import_rows r ON r.batch_id = b.id
+ORDER BY r.id DESC LIMIT 1`).Scan(&batchID, &rowID); err != nil {
+			t.Fatal(err)
+		}
+		return batchID, rowID, confirm(batchID, rowID)
+	}
+	projectionSnapshot := func() string {
+		t.Helper()
+		var snapshot string
+		if err := pool.QueryRow(ctx, `SELECT to_jsonb(s)::text FROM container_state s WHERE container_id = $1`, containerID).Scan(&snapshot); err != nil {
+			t.Fatal(err)
+		}
+		return snapshot
+	}
+	counts := func() (int, int) {
+		t.Helper()
+		var events, reviews int
+		if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM container_events WHERE container_id = $1), (SELECT count(*) FROM event_reviews WHERE container_id = $1)`, containerID).Scan(&events, &reviews); err != nil {
+			t.Fatal(err)
+		}
+		return events, reviews
+	}
+
+	_, createdRow, createdBody := uploadAndConfirm([]string{"CSQU3054383", "GATE_IN", "actual", "2026-12-01", "", "Терминал Северный", "full", "", "", "structured-1"})
+	if !strings.Contains(createdBody, `data-status="created"`) {
+		t.Fatalf("created confirm body missing created status")
+	}
+	var targetEventID int64
+	if err := pool.QueryRow(ctx, `SELECT created_event_id FROM import_rows WHERE id = $1`, createdRow).Scan(&targetEventID); err != nil {
+		t.Fatal(err)
+	}
+	conflictBatchID, conflictRowID, conflictBody := uploadAndConfirm([]string{"CSQU3054383", "GATE_IN", "actual", "2026-12-01", "", "Терминал Южный", "empty", "", "", "structured-1"})
+	if !strings.Contains(conflictBody, `data-status="conflict"`) {
+		t.Fatalf("conflict confirm body missing conflict status")
+	}
+	var reviewID int64
+	if err := pool.QueryRow(ctx, `SELECT event_review_id FROM import_rows WHERE id = $1`, conflictRowID).Scan(&reviewID); err != nil {
+		t.Fatal(err)
+	}
+	pendingBody := confirm(conflictBatchID, conflictRowID)
+	assertImportShell(t, pendingBody, "Диспетчер")
+	main := importMainContent(t, pendingBody)
+	assertImportSubnav(t, main, "/imports/events")
+	if got := strings.Count(main, "<form"); got != 3 {
+		t.Fatalf("pending conflict main forms = %d, want 3 (structured accept, JSON fallback accept, reject); main=%s", got, main)
+	}
+	for _, banned := range []string{"style=", "<script"} {
+		if strings.Contains(main, banned) {
+			t.Errorf("pending conflict main contains inline markup %q", banned)
+		}
+	}
+	structured, jsonFallback := acceptReviewForms(t, pendingBody, reviewID)
+
+	if strings.Contains(structured, "correction_payload") || strings.Contains(structured, "tech_condition") {
+		t.Errorf("structured accept form must not contain correction_payload or tech_condition: %s", structured)
+	}
+	targetField := htmlFormElement(t, structured, "target_event_id")
+	if !strings.Contains(targetField, `type="number"`) || !htmlTagHasAttr(targetField, "required") {
+		t.Errorf("target_event_id field must be required number: %s", targetField)
+	}
+	locationField := htmlFormElement(t, structured, "location_mode")
+	for _, value := range []string{"unknown", "at_facility", "in_transit"} {
+		if !strings.Contains(locationField, fmt.Sprintf(`value="%s"`, value)) {
+			t.Errorf("location_mode select missing option %q: %s", value, locationField)
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		field    string
+		required bool
+		options  []string
+	}{
+		{"facility_id", "facility_id", false, []string{`<option value="">`, fmt.Sprintf(`<option value="%d">Терминал Северный</option>`, northID), fmt.Sprintf(`<option value="%d">Терминал Южный</option>`, southID)}},
+		{"last_facility_id", "last_facility_id", false, []string{`<option value="">`, fmt.Sprintf(`<option value="%d">Терминал Северный</option>`, northID), fmt.Sprintf(`<option value="%d">Терминал Южный</option>`, southID)}},
+		{"load_status", "load_status", false, []string{`value="full"`, `value="empty"`, `value="unknown"`}},
+		{"trip_status", "trip_status", false, []string{`value="none"`, `value="active"`}},
+	} {
+		field := htmlFormElement(t, structured, tc.field)
+		for _, want := range tc.options {
+			if !strings.Contains(field, want) {
+				t.Errorf("structured %s missing %q: %s", tc.name, want, field)
+			}
+		}
+		if got := htmlTagHasAttr(field, "required"); got != tc.required {
+			t.Errorf("structured %s required attr = %v, want %v: %s", tc.name, got, tc.required, field)
+		}
+	}
+	tripNumberField := htmlFormElement(t, structured, "trip_number")
+	if !strings.Contains(tripNumberField, `type="text"`) || htmlTagHasAttr(tripNumberField, "required") {
+		t.Errorf("structured trip_number must be optional text: %s", tripNumberField)
+	}
+	structuredReason := htmlFormElement(t, structured, "reason")
+	if !htmlTagHasAttr(structuredReason, "required") {
+		t.Errorf("structured reason must be required: %s", structuredReason)
+	}
+
+	detailsOpen := regexp.MustCompile(`<details[^>]*>`).FindString(pendingBody)
+	if detailsOpen == "" || strings.Contains(strings.ToLower(detailsOpen), " open") {
+		t.Errorf("JSON fallback details must be closed by default: %q", detailsOpen)
+	}
+	detailsBlock := regexp.MustCompile(`(?s)<details[^>]*>(.*?)</details>`).FindStringSubmatch(pendingBody)
+	if len(detailsBlock) != 2 || !strings.Contains(detailsBlock[1], `name="correction_payload"`) {
+		t.Errorf("JSON fallback form must live inside closed details")
+	}
+	payloadField := htmlFormElement(t, jsonFallback, "correction_payload")
+	if !strings.HasPrefix(payloadField, "<textarea") || !htmlTagHasAttr(payloadField, "required") {
+		t.Errorf("JSON fallback correction_payload must be required textarea: %s", payloadField)
+	}
+	jsonReason := htmlFormElement(t, jsonFallback, "reason")
+	if !htmlTagHasAttr(jsonReason, "required") {
+		t.Errorf("JSON fallback reason must be required: %s", jsonReason)
+	}
+	if !strings.Contains(jsonFallback, `name="csrf_token"`) {
+		t.Errorf("JSON fallback form missing csrf_token hidden input")
+	}
+	for _, name := range []string{"target_event_id", "location_mode", "facility_id", "last_facility_id", "load_status", "trip_status", "trip_number", "tech_condition"} {
+		if strings.Contains(jsonFallback, `name="`+name+`"`) {
+			t.Errorf("JSON fallback form must not contain field %q: %s", name, jsonFallback)
+		}
+	}
+
+	acceptPath := fmt.Sprintf("/reviews/%d/accept", reviewID)
+	postReview := func(form url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, acceptPath, strings.NewReader(form.Encode())).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		res := httptest.NewRecorder()
+		mux.ServeHTTP(res, req)
+		return res
+	}
+	baseStructured := url.Values{
+		"reason":           {"структурированное исправление"},
+		"target_event_id":  {strconv.FormatInt(targetEventID, 10)},
+		"location_mode":    {"unknown"},
+		"facility_id":      {""},
+		"last_facility_id": {""},
+		"load_status":      {"full"},
+		"trip_status":      {"none"},
+		"trip_number":      {""},
+	}
+	cloneForm := func(src url.Values) url.Values {
+		out := url.Values{}
+		for key, values := range src {
+			out[key] = append([]string(nil), values...)
+		}
+		return out
+	}
+	pendingSnapshot := projectionSnapshot()
+	for _, tc := range []struct {
+		name      string
+		form      url.Values
+		wantField string
+	}{
+		{"structured tech_condition field", func() url.Values {
+			form := cloneForm(baseStructured)
+			form.Set("tech_condition", "ok")
+			return form
+		}(), "tech_condition"},
+		{"structured at_facility with empty facility_id", func() url.Values {
+			form := cloneForm(baseStructured)
+			form.Set("location_mode", "at_facility")
+			form.Set("facility_id", "")
+			return form
+		}(), "facility_id"},
+		{"structured at_facility without facility_id", func() url.Values {
+			form := cloneForm(baseStructured)
+			form.Set("location_mode", "at_facility")
+			form.Del("facility_id")
+			return form
+		}(), "facility_id"},
+		{"structured non-at_facility with facility_id", func() url.Values {
+			form := cloneForm(baseStructured)
+			form.Set("facility_id", strconv.FormatInt(southID, 10))
+			return form
+		}(), "facility_id"},
+		{"structured active trip without trip_number", func() url.Values {
+			form := cloneForm(baseStructured)
+			form.Set("trip_status", "active")
+			return form
+		}(), "trip_number"},
+		{"structured invalid load_status", func() url.Values {
+			form := cloneForm(baseStructured)
+			form.Set("load_status", "broken")
+			return form
+		}(), "load_status"},
+		{"structured invalid location_mode", func() url.Values {
+			form := cloneForm(baseStructured)
+			form.Set("location_mode", "moon")
+			return form
+		}(), "location_mode"},
+		{"structured missing target_event_id", func() url.Values {
+			form := cloneForm(baseStructured)
+			form.Del("target_event_id")
+			return form
+		}(), "target_event_id"},
+	} {
+		res := postReview(tc.form)
+		body := res.Body.String()
+		if res.Code != http.StatusBadRequest || !strings.Contains(body, tc.wantField) || strings.Contains(body, "только диспетчеру") {
+			t.Errorf("%s: status = %d, want 400 naming %q; body=%s", tc.name, res.Code, tc.wantField, body)
+		}
+	}
+	jsonWithTech := fmt.Sprintf(`{"target_event_id":%d,"location_mode":"unknown","facility_id":null,"last_facility_id":null,"load_status":"full","trip_status":"none","trip_number":"","tech_condition":"ok"}`, targetEventID)
+	res := postReview(url.Values{
+		"reason":             {"JSON с tech_condition"},
+		"correction_payload": {jsonWithTech},
+	})
+	if res.Code != http.StatusBadRequest || !strings.Contains(res.Body.String(), "tech_condition") || strings.Contains(res.Body.String(), "только диспетчеру") {
+		t.Errorf("JSON fallback with tech_condition: status = %d, want 400 naming field; body=%s", res.Code, res.Body.String())
+	}
+	res = postReview(url.Values{
+		"reason":             {"невалидный JSON"},
+		"correction_payload": {"{"},
+	})
+	if res.Code != http.StatusBadRequest {
+		t.Errorf("JSON fallback malformed payload status = %d, want 400", res.Code)
+	}
+	var pendingReview bool
+	if err := pool.QueryRow(ctx, `SELECT status = 'pending' AND reviewed_by IS NULL AND reviewed_at IS NULL AND accepted_event_id IS NULL FROM event_reviews WHERE id = $1`, reviewID).Scan(&pendingReview); err != nil {
+		t.Fatal(err)
+	}
+	if events, reviews := counts(); !pendingReview || events != 1 || reviews != 1 || projectionSnapshot() != pendingSnapshot {
+		t.Fatalf("invalid accept requests changed decision, events, or projection: pending=%v events=%d reviews=%d", pendingReview, events, reviews)
+	}
+
+	res = postReview(baseStructured)
+	if res.Code != http.StatusOK {
+		t.Fatalf("structured accept status = %d, want 200; body=%s", res.Code, res.Body.String())
+	}
+	wantFlashCookie(t, res.Result(), "review_saved", false)
+	var reviewStatus string
+	var acceptedEventID *int64
+	if err := pool.QueryRow(ctx, `SELECT status, accepted_event_id FROM event_reviews WHERE id = $1`, reviewID).Scan(&reviewStatus, &acceptedEventID); err != nil {
+		t.Fatal(err)
+	}
+	if reviewStatus != "accepted" || acceptedEventID == nil {
+		t.Fatalf("review after structured accept = status %q accepted %v, want accepted", reviewStatus, acceptedEventID)
+	}
+	var eventsCount, reviewsCount int
+	if err := pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM container_events WHERE container_id = $1), (SELECT count(*) FROM event_reviews WHERE container_id = $1)`, containerID).Scan(&eventsCount, &reviewsCount); err != nil {
+		t.Fatal(err)
+	}
+	if eventsCount != 2 || reviewsCount != 1 {
+		t.Fatalf("after structured accept events=%d reviews=%d, want 2 and 1", eventsCount, reviewsCount)
+	}
+	var correctionRaw []byte
+	if err := pool.QueryRow(ctx, `SELECT payload FROM container_events WHERE container_id = $1 AND event_type = 'CORRECTION' ORDER BY id DESC LIMIT 1`, containerID).Scan(&correctionRaw); err != nil {
+		t.Fatal(err)
+	}
+	var correctionPayload map[string]any
+	if err := json.Unmarshal(correctionRaw, &correctionPayload); err != nil {
+		t.Fatalf("decode structured correction payload: %v", err)
+	}
+	if correctionPayload["target_event_id"] != float64(targetEventID) ||
+		correctionPayload["location_mode"] != "unknown" ||
+		correctionPayload["load_status"] != "full" ||
+		correctionPayload["trip_status"] != "none" ||
+		correctionPayload["trip_number"] != "" ||
+		correctionPayload["tech_condition"] != "unknown" {
+		t.Fatalf("structured correction payload = %v, want target/unknown/full/none/empty/tech unknown", correctionPayload)
+	}
+	for _, field := range []string{"facility_id", "last_facility_id"} {
+		value, present := correctionPayload[field]
+		if present && value != nil {
+			t.Errorf("structured correction %s = %#v, want null or absent (not empty string)", field, value)
+		}
+	}
+	var locationMode, loadStatus, tripStatus, tripNumber, techCondition string
+	var facilityID, lastFacilityID *int64
+	var version int64
+	if err := pool.QueryRow(ctx, `
+SELECT location_mode, facility_id, last_facility_id, load_status, trip_status, trip_number, tech_condition, version
+FROM container_state WHERE container_id = $1`, containerID).Scan(
+		&locationMode, &facilityID, &lastFacilityID, &loadStatus, &tripStatus, &tripNumber, &techCondition, &version,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if locationMode != "unknown" || facilityID != nil || lastFacilityID != nil ||
+		loadStatus != "full" || tripStatus != "none" || tripNumber != "" ||
+		techCondition != "unknown" || version != 2 {
+		t.Fatalf("projection after structured accept = mode %q facility %v last %v load %q trip %q/%q tech %q version %d",
+			locationMode, facilityID, lastFacilityID, loadStatus, tripStatus, tripNumber, techCondition, version)
+	}
+	acceptedSnapshot := projectionSnapshot()
+	replay := postReview(baseStructured)
+	if replay.Code != http.StatusOK {
+		t.Errorf("repeat structured accept status = %d, want 200; body=%s", replay.Code, replay.Body.String())
+	}
+	if events, reviews := counts(); events != 2 || reviews != 1 || projectionSnapshot() != acceptedSnapshot {
+		t.Errorf("repeat structured accept changed state: events=%d reviews=%d", events, reviews)
+	}
+	different := cloneForm(baseStructured)
+	different.Set("load_status", "empty")
+	res = postReview(different)
+	if res.Code != http.StatusConflict {
+		t.Errorf("repeat structured accept with different payload status = %d, want 409; body=%s", res.Code, res.Body.String())
+	}
+	if events, reviews := counts(); events != 2 || reviews != 1 || projectionSnapshot() != acceptedSnapshot {
+		t.Errorf("conflicting repeat changed state: events=%d reviews=%d", events, reviews)
 	}
 }

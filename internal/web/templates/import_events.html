@@ -99,11 +99,51 @@
 {{else}}
 <form method="post" action="/reviews/{{.ReviewID}}/accept">
 <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+<p><label for="accept-target-{{.ReviewID}}">Целевое событие (target_event_id)</label><br>
+<input id="accept-target-{{.ReviewID}}" name="target_event_id" type="number" min="1" step="1" required></p>
+<p><label for="accept-location-{{.ReviewID}}">Режим локации (location_mode)</label><br>
+<select id="accept-location-{{.ReviewID}}" name="location_mode">
+<option value="unknown" selected>unknown — неизвестно</option>
+<option value="at_facility">at_facility — на площадке</option>
+<option value="in_transit">in_transit — в пути</option>
+</select></p>
+<p><label for="accept-facility-{{.ReviewID}}">Площадка (facility_id)</label><br>
+<select id="accept-facility-{{.ReviewID}}" name="facility_id" aria-describedby="accept-facility-hint-{{.ReviewID}}">
+<option value="">Не указано</option>
+{{range $.Facilities}}<option value="{{.ID}}">{{.NameDisplay}}</option>
+{{end}}</select><br>
+<span id="accept-facility-hint-{{.ReviewID}}" class="hint">Обязательно только при location_mode=at_facility; иначе оставьте пустым.</span></p>
+<p><label for="accept-last-facility-{{.ReviewID}}">Предыдущая площадка (last_facility_id)</label><br>
+<select id="accept-last-facility-{{.ReviewID}}" name="last_facility_id">
+<option value="">Не указано</option>
+{{range $.Facilities}}<option value="{{.ID}}">{{.NameDisplay}}</option>
+{{end}}</select></p>
+<p><label for="accept-load-{{.ReviewID}}">Гружёность (load_status)</label><br>
+<select id="accept-load-{{.ReviewID}}" name="load_status">
+<option value="full">full — гружёный</option>
+<option value="empty">empty — порожний</option>
+<option value="unknown" selected>unknown — неизвестно</option>
+</select></p>
+<p><label for="accept-trip-status-{{.ReviewID}}">Статус рейса (trip_status)</label><br>
+<select id="accept-trip-status-{{.ReviewID}}" name="trip_status">
+<option value="none" selected>none — нет рейса</option>
+<option value="active">active — активный рейс</option>
+</select></p>
+<p><label for="accept-trip-number-{{.ReviewID}}">Номер рейса (trip_number)</label><br>
+<input id="accept-trip-number-{{.ReviewID}}" name="trip_number" type="text" placeholder="Обязателен при trip_status=active"></p>
 <p><label for="accept-reason-{{.ReviewID}}">Причина принятия</label><br><input id="accept-reason-{{.ReviewID}}" name="reason" type="text" required></p>
-<p><label for="accept-payload-{{.ReviewID}}">Новые значения осей (JSON-объект: target_event_id, location_mode, facility_id, last_facility_id, load_status, trip_status, trip_number)</label><br>
-<textarea id="accept-payload-{{.ReviewID}}" name="correction_payload" rows="5" cols="60" required placeholder='{"target_event_id":1,"location_mode":"at_facility","facility_id":1,"last_facility_id":1,"load_status":"full","trip_status":"none","trip_number":""}'></textarea></p>
 <button type="submit">Принять с исправлением</button>
 </form>
+<details>
+<summary>JSON-фолбэк для коррекции</summary>
+<form method="post" action="/reviews/{{.ReviewID}}/accept">
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+<p><label for="accept-payload-{{.ReviewID}}">Новые значения осей (JSON-объект: target_event_id, location_mode, facility_id, last_facility_id, load_status, trip_status, trip_number)</label><br>
+<textarea id="accept-payload-{{.ReviewID}}" name="correction_payload" rows="5" cols="60" required placeholder='{"target_event_id":1,"location_mode":"at_facility","facility_id":1,"last_facility_id":1,"load_status":"full","trip_status":"none","trip_number":""}'></textarea></p>
+<p><label for="accept-json-reason-{{.ReviewID}}">Причина принятия (JSON-фолбэк)</label><br><input id="accept-json-reason-{{.ReviewID}}" name="reason" type="text" required></p>
+<button type="submit">Принять через JSON-фолбэк</button>
+</form>
+</details>
 {{end}}
 <form method="post" action="/reviews/{{.ReviewID}}/reject">
 <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">

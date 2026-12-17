@@ -145,6 +145,7 @@ type importEventsPage struct {
 	Rows         []importEventsRowView
 	StatusCounts []importStatusCount
 	Outcomes     []importEventsOutcomeView
+	Facilities   []imports.Facility
 	ReturnTo     string
 }
 
@@ -464,6 +465,17 @@ func (h *EventsImportHandler) handleEventsConfirm(w http.ResponseWriter, r *http
 			ReviewRejectOnly:  outcome.ReviewRejectOnly,
 		})
 	}
+	for _, outcome := range page.Outcomes {
+		if outcome.ReviewID != nil && outcome.ReviewStatus == "pending" && !outcome.ReviewRejectOnly {
+			facilities, err := h.Importer.Facilities(r.Context())
+			if err != nil {
+				h.renderServiceError(w, r, "confirm", err)
+				return
+			}
+			page.Facilities = facilities
+			break
+		}
+	}
 	h.render(w, http.StatusOK, page)
 }
 
@@ -471,6 +483,88 @@ func parseEventReviewID(r *http.Request) (int64, bool) {
 	raw := strings.TrimSpace(r.PathValue("id"))
 	id, err := strconv.ParseInt(raw, 10, 64)
 	return id, err == nil && id > 0
+}
+
+type structuredCorrectionFormError struct {
+	Field  string
+	Reason string
+}
+
+func (e structuredCorrectionFormError) Error() string {
+	return fmt.Sprintf("Некорректное поле %q: %s", e.Field, e.Reason)
+}
+
+func parseOptionalCorrectionFacilityID(raw string) (*int64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	id, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || id <= 0 {
+		return nil, errors.New("ожидается положительный целочисленный ID")
+	}
+	return &id, nil
+}
+
+func buildStructuredCorrectionPayload(r *http.Request) (json.RawMessage, error) {
+	targetID, err := strconv.ParseInt(strings.TrimSpace(r.FormValue("target_event_id")), 10, 64)
+	if err != nil || targetID <= 0 {
+		return nil, structuredCorrectionFormError{Field: "target_event_id", Reason: "ожидается положительное целое число"}
+	}
+	locationMode := strings.TrimSpace(r.FormValue("location_mode"))
+	switch locationMode {
+	case "unknown", "at_facility", "in_transit":
+	default:
+		return nil, structuredCorrectionFormError{Field: "location_mode", Reason: "ожидается unknown, at_facility или in_transit"}
+	}
+	facilityID, err := parseOptionalCorrectionFacilityID(r.FormValue("facility_id"))
+	if err != nil {
+		return nil, structuredCorrectionFormError{Field: "facility_id", Reason: err.Error()}
+	}
+	if locationMode == "at_facility" {
+		if facilityID == nil {
+			return nil, structuredCorrectionFormError{Field: "facility_id", Reason: "обязательно при location_mode=at_facility"}
+		}
+	} else if facilityID != nil {
+		return nil, structuredCorrectionFormError{Field: "facility_id", Reason: "должно быть пустым при location_mode != at_facility"}
+	}
+	lastFacilityID, err := parseOptionalCorrectionFacilityID(r.FormValue("last_facility_id"))
+	if err != nil {
+		return nil, structuredCorrectionFormError{Field: "last_facility_id", Reason: err.Error()}
+	}
+	loadStatus := strings.TrimSpace(r.FormValue("load_status"))
+	switch loadStatus {
+	case "full", "empty", "unknown":
+	default:
+		return nil, structuredCorrectionFormError{Field: "load_status", Reason: "ожидается full, empty или unknown"}
+	}
+	tripStatus := strings.TrimSpace(r.FormValue("trip_status"))
+	switch tripStatus {
+	case "none", "active":
+	default:
+		return nil, structuredCorrectionFormError{Field: "trip_status", Reason: "ожидается none или active"}
+	}
+	tripNumber := strings.TrimSpace(r.FormValue("trip_number"))
+	if tripStatus == "active" {
+		if tripNumber == "" {
+			return nil, structuredCorrectionFormError{Field: "trip_number", Reason: "обязателен при trip_status=active"}
+		}
+	} else if tripNumber != "" {
+		return nil, structuredCorrectionFormError{Field: "trip_number", Reason: "должно быть пустым при trip_status != active"}
+	}
+	payload, err := json.Marshal(map[string]any{
+		"target_event_id":  targetID,
+		"location_mode":    locationMode,
+		"facility_id":      facilityID,
+		"last_facility_id": lastFacilityID,
+		"load_status":      loadStatus,
+		"trip_status":      tripStatus,
+		"trip_number":      tripNumber,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode structured correction payload: %w", err)
+	}
+	return payload, nil
 }
 
 func (h *EventsImportHandler) handleReviewAccept(w http.ResponseWriter, r *http.Request) {
@@ -491,11 +585,27 @@ func (h *EventsImportHandler) handleReviewAccept(w http.ResponseWriter, r *http.
 		h.renderError(w, r, http.StatusBadRequest, "review", "Некорректная форма решения.")
 		return
 	}
+	if _, present := r.Form["tech_condition"]; present {
+		h.renderServiceError(w, r, "review", imports.CorrectionFieldError{Field: "tech_condition"})
+		return
+	}
 	reason := r.FormValue("reason")
 	correction := strings.TrimSpace(r.FormValue("correction_payload"))
 	var correctionPayload json.RawMessage
 	if correction != "" {
 		correctionPayload = json.RawMessage(correction)
+	} else {
+		payload, err := buildStructuredCorrectionPayload(r)
+		if err != nil {
+			var fieldErr structuredCorrectionFormError
+			if errors.As(err, &fieldErr) {
+				h.renderError(w, r, http.StatusBadRequest, "review", fieldErr.Error())
+			} else {
+				h.renderServiceError(w, r, "review", err)
+			}
+			return
+		}
+		correctionPayload = payload
 	}
 	if err := h.Importer.AcceptReview(r.Context(), reviewID, authorID, role, reason, correctionPayload); err != nil {
 		h.renderServiceError(w, r, "review", err)
