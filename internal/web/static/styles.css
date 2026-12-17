@@ -1620,6 +1620,158 @@ input[type="number"] {
   margin: 0;
 }
 
+/* Survey verdict cards, photo states and form alerts. */
+.survey-form .verdict-grid {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 0.75rem;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.verdict-grid legend {
+  grid-column: 1 / -1;
+  padding: 0;
+  margin-bottom: 0.25rem;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.verdict-card {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  min-width: 0;
+  min-height: 64px;
+  margin: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-md);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.verdict-card:hover {
+  border-color: var(--ink-muted);
+  background: var(--bg-hover);
+}
+
+.verdict-card:has(input:checked) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.verdict-card:focus-within {
+  outline: 2px solid transparent;
+  outline-offset: 2px;
+  box-shadow: var(--focus-ring);
+}
+
+.verdict-card input[type="radio"] {
+  flex: 0 0 44px;
+}
+
+.verdict-stamp {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-width: 3.1rem;
+  min-height: 2rem;
+  padding: 0.2rem 0.4rem;
+  border: 2px solid currentColor;
+  border-radius: var(--r-sm);
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1;
+}
+
+.verdict-card-ok .verdict-stamp {
+  color: var(--ok-ink);
+  background: var(--ok-bg);
+  border-color: var(--ok-border);
+}
+
+.verdict-card-dmg .verdict-stamp {
+  color: var(--danger-ink);
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+
+.verdict-card-chk .verdict-stamp {
+  color: var(--warn-ink);
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+
+.verdict-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  min-width: 0;
+}
+
+.verdict-title {
+  overflow-wrap: anywhere;
+}
+
+.verdict-detail {
+  color: var(--ink-muted);
+  font-size: 0.85rem;
+  font-weight: 400;
+}
+
+.survey-form .form-error,
+.survey-form #survey_error {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--danger-border);
+  border-left: 4px solid var(--danger-ink);
+  border-radius: var(--r-md);
+  background: var(--danger-bg);
+  color: var(--danger-ink);
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.noscript-warning {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 0.75rem;
+  border: 1px solid var(--warn-border);
+  border-left: 4px solid var(--warn-ink);
+  border-radius: var(--r-md);
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  font-weight: 600;
+}
+
+.survey-form .field input[type="text"],
+.survey-form .field textarea {
+  min-height: 48px;
+  font-size: 1rem;
+}
+
+.survey-form .field textarea {
+  min-height: 132px;
+}
+
+.survey-actions .primary {
+  min-height: 48px;
+  padding: 0.65rem 1.25rem;
+  font-size: 1rem;
+  font-weight: 700;
+}
+
 /* Responsive shell and content. */
 @media (max-width: 1023px) {
   .app-shell {
@@ -1756,6 +1908,14 @@ input[type="number"] {
 
   .survey-form {
     grid-template-columns: 1fr;
+  }
+
+  .survey-form .verdict-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .verdict-card {
+    width: 100%;
   }
 
   .survey-actions button,
