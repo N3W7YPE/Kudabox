@@ -17,6 +17,11 @@ var configEnvKeys = []string{
 	"LEGACY_1C_USER",
 	"LEGACY_1C_PASSWORD",
 	"LEGACY_1C_EXTERNAL_FIELD",
+	"AI_MODE",
+	"AI_BASE_URL",
+	"AI_API_KEY",
+	"AI_MODEL",
+	"AI_TIMEOUT_SECONDS",
 }
 
 const validConfigYAML = `database_url: postgres://kudabox:kudabox@localhost:5432/kudabox?sslmode=disable
@@ -48,6 +53,13 @@ func clearConfigEnv(t *testing.T) {
 			}
 		})
 	}
+}
+
+func setMockIntegrationEnv(t *testing.T) {
+	t.Helper()
+	clearConfigEnv(t)
+	t.Setenv("INTEGRATION_MODE", "mock")
+	t.Setenv("MOCK1C_URL", "http://mock-1c.invalid:8080")
 }
 
 func TestLoadMockValidWithEnvOverride(t *testing.T) {
@@ -204,5 +216,186 @@ func TestLoadMissingFile(t *testing.T) {
 
 	if _, err := Load(filepath.Join(t.TempDir(), "missing.yaml")); err == nil {
 		t.Fatal("Load() error = nil, want error for missing file")
+	}
+}
+
+func TestLoadAIDefaultsToOffWithDefaultTimeout(t *testing.T) {
+	setMockIntegrationEnv(t)
+
+	path := writeConfig(t, validConfigYAML)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.AI.Mode != AIModeOff {
+		t.Errorf("AI.Mode = %q, want %q", cfg.AI.Mode, AIModeOff)
+	}
+	if cfg.AI.TimeoutSeconds != 10 {
+		t.Errorf("AI.TimeoutSeconds = %d, want 10", cfg.AI.TimeoutSeconds)
+	}
+	if cfg.AI.BaseURL != "" || cfg.AI.APIKey != "" || cfg.AI.Model != "" {
+		t.Errorf("AI = %+v, want empty settings in off mode", cfg.AI)
+	}
+}
+
+func TestLoadAIOffModeNormalizes(t *testing.T) {
+	cases := []struct {
+		name string
+		mode string
+	}{
+		{name: "empty", mode: ""},
+		{name: "whitespace", mode: "   "},
+		{name: "explicit off with spaces", mode: " off "},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			setMockIntegrationEnv(t)
+			t.Setenv("AI_MODE", tt.mode)
+
+			path := writeConfig(t, validConfigYAML)
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.AI.Mode != AIModeOff {
+				t.Errorf("AI.Mode = %q, want %q", cfg.AI.Mode, AIModeOff)
+			}
+			if cfg.AI.TimeoutSeconds != 10 {
+				t.Errorf("AI.TimeoutSeconds = %d, want 10", cfg.AI.TimeoutSeconds)
+			}
+		})
+	}
+}
+
+func TestLoadAILiveRequiresValidSettings(t *testing.T) {
+	cases := []struct {
+		name    string
+		baseURL string
+		apiKey  string
+		model   string
+		wantErr bool
+	}{
+		{name: "all missing", wantErr: true},
+		{name: "missing base url", apiKey: "synthetic-ai-key", model: "demo-model", wantErr: true},
+		{name: "blank base url", baseURL: " ", apiKey: "synthetic-ai-key", model: "demo-model", wantErr: true},
+		{name: "missing api key", baseURL: "https://ai.example.invalid/v1", model: "demo-model", wantErr: true},
+		{name: "blank api key", baseURL: "https://ai.example.invalid/v1", apiKey: " \t", model: "demo-model", wantErr: true},
+		{name: "missing model", baseURL: "https://ai.example.invalid/v1", apiKey: "synthetic-ai-key", wantErr: true},
+		{name: "blank model", baseURL: "https://ai.example.invalid/v1", apiKey: "synthetic-ai-key", model: "  ", wantErr: true},
+		{name: "http base url", baseURL: "http://ai.example.invalid/v1", apiKey: "synthetic-ai-key", model: "demo-model", wantErr: true},
+		{name: "invalid base url", baseURL: "not-a-url", apiKey: "synthetic-ai-key", model: "demo-model", wantErr: true},
+		{name: "valid live", baseURL: "https://ai.example.invalid/v1", apiKey: "synthetic-ai-key", model: "demo-model"},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			setMockIntegrationEnv(t)
+			t.Setenv("AI_MODE", "live")
+			t.Setenv("AI_BASE_URL", tt.baseURL)
+			t.Setenv("AI_API_KEY", tt.apiKey)
+			t.Setenv("AI_MODEL", tt.model)
+
+			path := writeConfig(t, validConfigYAML)
+			cfg, err := Load(path)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("Load() error = nil, want error for invalid live AI settings")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.AI.Mode != AIModeLive {
+				t.Errorf("AI.Mode = %q, want %q", cfg.AI.Mode, AIModeLive)
+			}
+			if cfg.AI.BaseURL != tt.baseURL || cfg.AI.APIKey != tt.apiKey || cfg.AI.Model != tt.model {
+				t.Errorf("AI = %+v, want base_url=%q api_key=%q model=%q", cfg.AI, tt.baseURL, tt.apiKey, tt.model)
+			}
+		})
+	}
+}
+
+func TestLoadAILiveFromYAML(t *testing.T) {
+	setMockIntegrationEnv(t)
+
+	path := writeConfig(t, validConfigYAML+`ai:
+  mode: live
+  base_url: https://ai.example.invalid/v1
+  api_key: synthetic-ai-key
+  model: demo-model
+  timeout_seconds: 30
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.AI.Mode != AIModeLive {
+		t.Errorf("AI.Mode = %q, want %q", cfg.AI.Mode, AIModeLive)
+	}
+	if cfg.AI.BaseURL != "https://ai.example.invalid/v1" {
+		t.Errorf("AI.BaseURL = %q", cfg.AI.BaseURL)
+	}
+	if cfg.AI.APIKey != "synthetic-ai-key" {
+		t.Errorf("AI.APIKey = %q", cfg.AI.APIKey)
+	}
+	if cfg.AI.Model != "demo-model" {
+		t.Errorf("AI.Model = %q", cfg.AI.Model)
+	}
+	if cfg.AI.TimeoutSeconds != 30 {
+		t.Errorf("AI.TimeoutSeconds = %d, want 30", cfg.AI.TimeoutSeconds)
+	}
+}
+
+func TestLoadAITimeoutValidation(t *testing.T) {
+	cases := []struct {
+		name       string
+		envTimeout string
+		want       int
+		wantErr    bool
+	}{
+		{name: "zero defaults to 10", envTimeout: "0", want: 10},
+		{name: "minimum 1", envTimeout: "1", want: 1},
+		{name: "maximum 60", envTimeout: "60", want: 60},
+		{name: "negative rejected", envTimeout: "-1", wantErr: true},
+		{name: "above maximum rejected", envTimeout: "61", wantErr: true},
+		{name: "non numeric rejected", envTimeout: "ten", wantErr: true},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			setMockIntegrationEnv(t)
+			t.Setenv("AI_TIMEOUT_SECONDS", tt.envTimeout)
+
+			path := writeConfig(t, validConfigYAML)
+			cfg, err := Load(path)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("Load() error = nil, want error for AI_TIMEOUT_SECONDS=%q", tt.envTimeout)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.AI.TimeoutSeconds != tt.want {
+				t.Errorf("AI.TimeoutSeconds = %d, want %d", cfg.AI.TimeoutSeconds, tt.want)
+			}
+			if cfg.AI.Mode != AIModeOff {
+				t.Errorf("AI.Mode = %q, want %q", cfg.AI.Mode, AIModeOff)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidAIMode(t *testing.T) {
+	for _, mode := range []string{"mock", "staging", "LIVE"} {
+		t.Run(strings.ToLower(mode), func(t *testing.T) {
+			setMockIntegrationEnv(t)
+			t.Setenv("AI_MODE", mode)
+
+			path := writeConfig(t, validConfigYAML)
+			if _, err := Load(path); err == nil {
+				t.Fatalf("Load() error = nil, want error for AI_MODE %q", mode)
+			}
+		})
 	}
 }

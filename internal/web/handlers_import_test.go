@@ -665,7 +665,7 @@ func registryHandlerTestPool(t *testing.T) *pgxpool.Pool {
 		t.Fatalf("create registry test schema: %v", err)
 	}
 	schemaCreated = true
-	for _, name := range []string{"0001_schema.sql", "0002_seed_users_facilities.sql", "0003_gateway_schema.sql", "0004_review_dedup.sql"} {
+	for _, name := range []string{"0001_schema.sql", "0002_seed_users_facilities.sql", "0003_gateway_schema.sql", "0004_review_dedup.sql", "0005_ai_audit.sql"} {
 		data, err := os.ReadFile(filepath.Join("..", "db", "migrations", name))
 		if err != nil {
 			t.Fatal(err)

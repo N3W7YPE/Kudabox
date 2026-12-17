@@ -126,6 +126,7 @@ func prepareTestDatabase(ctx context.Context, pool *pgxpool.Pool) error {
 		filepath.Join("..", "db", "migrations", "0002_seed_users_facilities.sql"),
 		filepath.Join("..", "db", "migrations", "0003_gateway_schema.sql"),
 		filepath.Join("..", "db", "migrations", "0004_review_dedup.sql"),
+		filepath.Join("..", "db", "migrations", "0005_ai_audit.sql"),
 	}
 	for _, path := range paths {
 		sql, err := readMigrationUp(path)
