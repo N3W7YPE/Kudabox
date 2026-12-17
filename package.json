@@ -1,0 +1,15 @@
+{
+  "name": "kudabox-offline-deploy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Offline deployment helper for the Kudabox stack (PostgreSQL, mock-1C, app)",
+  "scripts": {
+    "deploy": "node scripts/deploy.mjs up",
+    "up": "node scripts/deploy.mjs up",
+    "hub": "node scripts/deploy.mjs up",
+    "down": "node scripts/deploy.mjs down",
+    "status": "node scripts/deploy.mjs status",
+    "logs": "node scripts/deploy.mjs logs",
+    "smoke": "node scripts/deploy.mjs smoke"
+  }
+}
